@@ -57,6 +57,32 @@ const SDK_BROWSER_PIN = (() => {
 })();
 
 export const BROWSER_CHROME_HEIGHT = Number(camouCoherence.BROWSER_CHROME_HEIGHT) || 86;
+export const QUOTA_FIXED_LIMIT_PREF = 'dom.quotaManager.temporaryStorage.fixedLimit';
+const QUOTA_INT32_MAX_KB = 2147483647;
+
+/**
+ * Deterministically compute Gecko's `dom.quotaManager.temporaryStorage.fixedLimit` (in KiB)
+ * from the spoofed hardware SKU's `storageGb` instead of `fs.statfsSync(os.homedir())`,
+ * preventing the host partition's block capacity from leaking into `CAMOU_PREFS_*` / `user.js`
+ * and keeping `navigator.storage.estimate().quota` coherent with `storageGb`.
+ *
+ * @param {number | null | undefined} storageGb
+ * @param {number} [fallbackStorageGb=512]
+ * @returns {number}
+ */
+export function computeSpoofedQuotaFixedLimitKb(storageGb, fallbackStorageGb = 512) {
+    const raw = Number(storageGb);
+    const fallback = Number(fallbackStorageGb);
+    const effectiveGb =
+        Number.isFinite(raw) && raw > 0
+            ? raw
+            : Number.isFinite(fallback) && fallback > 0
+              ? fallback
+              : 512;
+    // Gecko GetTemporaryStorageLimit() halves total volume capacity in KiB (1 GiB = 1048576 KiB -> half = 524288 KiB)
+    const halfKb = Math.floor(effectiveGb * 524288);
+    return Math.max(1024, Math.min(halfKb, QUOTA_INT32_MAX_KB));
+}
 
 const APPLE_SILICON_CORES_SET = new Set(SDK_LAUNCHER_CONSTANTS.appleSiliconCores || []);
 const PLAUSIBLE_CORE_COUNTS_SET = new Set(SDK_LAUNCHER_CONSTANTS.plausibleCoreCounts || []);
@@ -799,14 +825,33 @@ export function resolveEffectiveHardwareSpec(preset, overrides = {}, targetOs) {
         overrides?.maxTouchPoints ?? preset?.maxTouchPoints ?? 0,
         shortOs
     );
+    const rawRamGb = Number(
+        overrides?.memory_gb ?? overrides?.ramGb ?? effectiveGpuSource?.ramGb ?? preset?.ramGb
+    );
+    const effectiveRamGb = Number.isFinite(rawRamGb) && rawRamGb > 0 ? rawRamGb : null;
+    const rawStorageGb = Number(
+        overrides?.storage_gb ??
+            overrides?.storageGb ??
+            effectiveGpuSource?.storageGb ??
+            preset?.storageGb
+    );
+    const effectiveStorageGb =
+        Number.isFinite(rawStorageGb) && rawStorageGb > 0 ? rawStorageGb : 512;
+    const quotaFixedLimitKb = computeSpoofedQuotaFixedLimitKb(effectiveStorageGb);
 
     return {
         os: camoufoxOs,
         shortOs,
         presetId: preset?.presetId ?? null,
         gpuPresetId: gpuPreset?.presetId ?? preset?.presetId ?? null,
+        deviceModel: preset?.deviceModel ?? effectiveGpuSource?.deviceModel ?? null,
+        osVersion: preset?.osVersion ?? effectiveGpuSource?.osVersion ?? null,
         cpuModel: effectiveCpuModel,
         gpuModel: effectiveGpuSource.gpuModel ?? preset?.gpuModel ?? webglDonor.renderer,
+        ramGb: effectiveRamGb,
+        vramGb: effectiveGpuSource?.vramGb ?? preset?.vramGb ?? null,
+        storageGb: effectiveStorageGb,
+        quotaFixedLimitKb,
         cpuArch: webglDonor.cpuArch,
         cpuManufacturer: webglDonor.cpuManufacturer,
         cpu: {
@@ -1451,6 +1496,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
     const shouldBlockWebgpu =
         Boolean(headless) ||
         Boolean(cloudMode) ||
+        Boolean(canvasNoise) ||
         resolvedHardware.shortOs !== hostShort ||
         (hostShort === 'lin' && !hostGpu);
 
@@ -1486,6 +1532,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
     const firefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
         {
             ...geometry.firefox_user_prefs,
+            [QUOTA_FIXED_LIMIT_PREF]: resolvedHardware.quotaFixedLimitKb,
             ...(resolvedHardware.cpuIdentityPref
                 ? { 'general.cpu_identity': resolvedHardware.cpuIdentityPref }
                 : {}),

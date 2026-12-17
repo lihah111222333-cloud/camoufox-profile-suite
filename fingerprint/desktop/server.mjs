@@ -578,6 +578,8 @@ import { validateHardwareModelSpec } from '../src/camoufox/hardware-models.js';
 import {
     SDK_LAUNCHER_CONSTANTS,
     BROWSER_CHROME_HEIGHT,
+    QUOTA_FIXED_LIMIT_PREF,
+    computeSpoofedQuotaFixedLimitKb,
     getInstalledCamoufoxMajorVersion,
     normalizeShortOs,
     resolveCanonicalWebglDonor,
@@ -688,6 +690,7 @@ function getDefaultProfilesDirectory() {
     return getCanonicalProfilesDirectory();
 }
 import {
+    appendPrivateFile,
     ensurePrivateDirectory,
     readPrivateFile,
     removeCreatedPrivateFile,
@@ -1382,6 +1385,96 @@ process.on('unhandledRejection', (reason) => {
         // never throw from error logger
     }
 });
+
+const STUDIO_AUDIT_REDACTED_KEYS = new Set([
+    'password',
+    'passwd',
+    'proxypassword',
+    'accountpassword',
+    'secret',
+    'token',
+    'rpctoken',
+    'knocktoken',
+    'totp',
+    'accounttotp',
+    'otp',
+    'code',
+    'cookie',
+    'setcookie',
+    'authorization',
+    'email',
+    'accountemail',
+    'username',
+    'hostcpu',
+    'hostgpu',
+    'hostcpumodel',
+    'hostgpumodel',
+    'hostchipmodel',
+    'hostbaseline'
+]);
+
+function sanitizeStudioAuditValue(value, depth = 0) {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'boolean' || typeof value === 'number') return value;
+    if (typeof value === 'string') return sanitizeTelemetryText(value, 320);
+    if (depth > 4) return '[Truncated]';
+    if (Array.isArray(value)) {
+        return value.slice(0, 24).map((item) => sanitizeStudioAuditValue(item, depth + 1));
+    }
+    if (typeof value === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            const normKey = String(k || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (STUDIO_AUDIT_REDACTED_KEYS.has(normKey)) {
+                out[k] = '[Redacted]';
+            } else {
+                out[k] = sanitizeStudioAuditValue(v, depth + 1);
+            }
+        }
+        return out;
+    }
+    return String(value);
+}
+
+function appendStudioRuntimeLog(level, category, message, context = null, { forceInTest = false } = {}) {
+    if (
+        process.env.CAMOUFOX_TEST_MODE === '1' &&
+        !forceInTest &&
+        process.env.CAMOUFOX_ENABLE_TEST_RUNTIME_LOG !== '1'
+    ) {
+        return null;
+    }
+    try {
+        const ts = new Date().toISOString();
+        const logDir = path.join(ensureStateDirectory(), 'logs');
+        ensurePrivateDirectory(logDir, { requireOwner: true });
+        const logPath = path.join(logDir, `studio-audit-${ts.slice(0, 10)}.log`);
+        const safeMsg = sanitizeTelemetryText(String(message || ''), 480);
+        const safeCtx = context && typeof context === 'object' ? sanitizeStudioAuditValue(context) : null;
+        const line = `[${ts}] [${String(level || 'info').toUpperCase()}] [${String(category || 'studio')}] ${safeMsg}${safeCtx ? ` | ${JSON.stringify(safeCtx)}` : ''}\n`;
+        appendPrivateFile(logPath, line, { requireOwner: true, singleWrite: true });
+        return logPath;
+    } catch {
+        return null;
+    }
+}
+
+function persistProfileSelfAuditSnapshot(profilesDir, profileId, record) {
+    if (!profilesDir || !profileId || !record || typeof record !== 'object') return null;
+    try {
+        const location = locateProfile(profileId, profilesDir, true);
+        if (!location?.profileDir || !fs.existsSync(location.profileDir)) return null;
+        const outPath = path.join(location.profileDir, 'last-self-audit.json');
+        const sanitized = sanitizeStudioAuditValue({
+            checkedAt: new Date().toISOString(),
+            ...record
+        });
+        writePrivateFile(outPath, JSON.stringify(sanitized, null, 2) + '\n', { requireOwner: true });
+        return outPath;
+    } catch {
+        return null;
+    }
+}
 
 function getCamoufoxCacheRoot() {
     if (process.platform === 'win32') {
@@ -6342,7 +6435,8 @@ function resolveHostWebgpuBlacklistPolicy({
     cloudMode = false,
     headless = false,
     hostPlatform = process.platform,
-    hostAppleInfo = null
+    hostAppleInfo = null,
+    upstreamBlacklistCode = null
 } = {}) {
     const effectivePreset = effectiveGpuPreset || preset;
     const targetOs = preset?.os || 'macos';
@@ -6382,10 +6476,12 @@ function resolveHostWebgpuBlacklistPolicy({
 
     if (targetOs === 'windows') {
         // Cross-OS (macOS/Linux hosting a Windows preset) must ALWAYS block WebGPU (4).
-        // On a native Windows host, allow WebGPU (1) when not in software/noise mode.
+        // On a native Windows host, allow WebGPU (1) only when not in software/noise mode
+        // AND upstream Camoufox host GPU check did not block a mismatched host adapter (4).
+        const blockedByHostMismatch = webgpuMode !== 'enabled' && upstreamBlacklistCode === 4;
         return {
             webgpuShouldEnable,
-            webgpuBlacklistCode: hostPlatform === 'win32' ? 1 : 4
+            webgpuBlacklistCode: (hostPlatform === 'win32' && !blockedByHostMismatch) ? 1 : 4
         };
     }
 
@@ -6581,6 +6677,11 @@ async function buildCamoufoxLaunchBundle({
     const clampedTouchPoints = resolvedHardware.maxTouchPoints;
     const effectiveCores = resolvedHardware.cores;
     const donorTuple = resolvedHardware.webgl_config;
+    const rawOverrideStorageGb = Number(profile?.overrides?.storage_gb ?? profile?.overrides?.storageGb);
+    const effectiveStorageGb = Number.isFinite(rawOverrideStorageGb) && rawOverrideStorageGb > 0
+        ? rawOverrideStorageGb
+        : (resolvedHardware.storageGb || geoLocale?.effectiveGpuPreset?.storageGb || preset.storageGb || 512);
+    const spoofedQuotaFixedLimitKb = computeSpoofedQuotaFixedLimitKb(effectiveStorageGb);
 
     const explicitCanvasMode = profile?.overrides?.canvas === 'noise'
         ? 'noise'
@@ -6643,6 +6744,8 @@ async function buildCamoufoxLaunchBundle({
         'browser.tabs.warnOnClose': false,
         'browser.tabs.warnOnCloseOtherTabs': false,
         'browser.warnOnQuit': false,
+        // Pin TemporaryStorage volume limit to the spoofed SKU's SSD capacity instead of host statfsSync()
+        [QUOTA_FIXED_LIMIT_PREF]: spoofedQuotaFixedLimitKb,
         'browser.warnOnQuitShortcut': false,
         'browser.sessionstore.resume_from_crash': false,
         // Network DNS/predictor/ping leak blocking (preserve stock Firefox speculative-loading prefs
@@ -6821,13 +6924,18 @@ async function buildCamoufoxLaunchBundle({
                 const hostUsableMaxH = process.platform === 'darwin'
                     ? Math.max(600, screenCons.maxHeight - 124)
                     : screenCons.maxHeight;
-                // Avoid clamping window.outerWidth to the exact host display width (e.g. 1728 on a 16" MBP
-                // running a 1920x1200 Windows preset): choose a standard realistic desktop window width.
+                // Avoid clamping window.outerWidth / outerHeight to the exact host display dimensions
+                // (e.g. 1728x1117 on a 16" MBP -> outerHeight 993 / viewport 905 when running a
+                // 2560x1440 Mac Studio, 2240x1260 iMac, or 1920x1200 Windows preset): choose standard
+                // round desktop window dimensions whenever the spoofed preset overflows the host monitor.
                 if (requestedOuterW >= screenCons.maxWidth) {
                     const realisticMaxW = Math.max(960, screenCons.maxWidth - 80);
                     requestedOuterW = Math.min(1440, realisticMaxW);
                 }
-                requestedOuterH = Math.min(requestedOuterH, hostUsableMaxH);
+                if (requestedOuterH > hostUsableMaxH) {
+                    const realisticMaxH = Math.max(600, Math.floor((hostUsableMaxH - 13) / 20) * 20);
+                    requestedOuterH = Math.min(900, realisticMaxH);
+                }
                 requestedScreenX = Math.max(0, Math.min(requestedScreenX, Math.max(0, screenCons.maxWidth - requestedOuterW)));
                 requestedScreenY = Math.max(0, Math.min(requestedScreenY, Math.max(0, screenCons.maxHeight - requestedOuterH)));
             }
@@ -6867,7 +6975,7 @@ async function buildCamoufoxLaunchBundle({
         ? JSON.stringify(profile.overrides, Object.keys(profile.overrides).sort())
         : '';
     const bundleCoreCacheKey = JSON.stringify([
-        'v16',
+        'v18',
         process.platform,
         String(profile?.id || ''),
         String(executablePath || ''),
@@ -6894,6 +7002,7 @@ async function buildCamoufoxLaunchBundle({
         geoLocale.timezone || '',
         geoLocale.geolocation,
         effectiveCores,
+        effectiveStorageGb,
         geometry.screen.width,
         geometry.screen.height,
         geometry.window.outerWidth,
@@ -7224,7 +7333,8 @@ async function buildCamoufoxLaunchBundle({
         webgpuMode,
         canvasNoiseActive,
         cloudMode: Boolean(cloudMode),
-        headless: Boolean(headless)
+        headless: Boolean(headless),
+        upstreamBlacklistCode: cachedCore.builtPrefs?.['gfx.blacklist.webgpu'] ?? null
     });
     const preservedRequestedLocale = cachedCore.builtPrefs?.['intl.locale.requested'];
     const mergedPrefs = applyDeterministicCanvasNoisePrefs({
@@ -7382,10 +7492,67 @@ function syncDiskProfileMetadata(profilesDir, profile, preset, geoLocale, proxy 
                 writeProfileMetadata(path.join(location.profileDir, 'profile.json'), nextMeta);
                 return;
             }
-            const nextMeta = {
-                ...current,
+            const effectiveHwPreset = geoLocale?.effectiveGpuPreset || preset;
+            const deterministicDevice = resolveDeterministicDeviceProfile(profile.id, {
                 os: preset.os,
                 presetId: preset.presetId,
+                country: geoLocale?.country || undefined,
+                language: geoLocale?.languages,
+                timeZone: geoLocale?.timezone
+            });
+            const prevShortOs = current.os ? normalizeShortOs(current.os) : null;
+            const nextShortOs = normalizeShortOs(preset.os);
+            const preserveHostIdentity = prevShortOs === nextShortOs;
+            const resolvedDeviceName = (preserveHostIdentity && current.deviceName)
+                ? current.deviceName
+                : deterministicDevice.deviceName;
+            const resolvedMacAddress = (preserveHostIdentity && current.macAddress)
+                ? current.macAddress
+                : deterministicDevice.macAddress;
+            const rawOverrideRamGb = Number(profile?.overrides?.memory_gb ?? profile?.overrides?.ramGb);
+            const effectiveRamGb = Number.isFinite(rawOverrideRamGb) && rawOverrideRamGb > 0
+                ? rawOverrideRamGb
+                : preset.ramGb;
+            const rawOverrideStorage = Number(profile?.overrides?.storage_gb ?? profile?.overrides?.storageGb);
+            const effectiveStorageGb = Number.isFinite(rawOverrideStorage) && rawOverrideStorage > 0
+                ? rawOverrideStorage
+                : preset.storageGb;
+            const nextHardwareProfile = {
+                ...(current.hardwareProfile && typeof current.hardwareProfile === 'object' ? current.hardwareProfile : {}),
+                ...deterministicDevice.hardwareProfile,
+                deviceModel: preset.deviceModel,
+                deviceName: resolvedDeviceName,
+                productType: resolvedDeviceName,
+                cpuModel: geoLocale?.effectiveCpuModel || effectiveHwPreset.cpuModel || preset.cpuModel,
+                gpuModel: effectiveHwPreset.gpuModel || preset.gpuModel,
+                ramGb: effectiveRamGb,
+                vramGb: effectiveHwPreset.vramGb ?? preset.vramGb ?? null,
+                storageGb: effectiveStorageGb,
+                architecture: geoLocale?.effectiveArchitecture || effectiveHwPreset.architecture || preset.architecture,
+                osVersion: preset.osVersion,
+                macAddress: resolvedMacAddress,
+                webgpuAdapterInfo: effectiveHwPreset.webgl?.GPUAdapterInfo ?? preset.webgl?.GPUAdapterInfo ?? null
+            };
+            const nextTitle = typeof profile?.name === 'string' && profile.name.trim()
+                ? profile.name.trim()
+                : current.title;
+            const nextMeta = {
+                ...current,
+                ...(nextTitle ? { title: nextTitle } : {}),
+                os: preset.os,
+                presetId: preset.presetId,
+                deviceModel: preset.deviceModel,
+                deviceName: resolvedDeviceName,
+                macAddress: resolvedMacAddress,
+                hardwareProfile: nextHardwareProfile,
+                ...(current.storageEstimate && typeof current.storageEstimate === 'object'
+                    ? {
+                        storageEstimate: {
+                            ...current.storageEstimate,
+                            quotaBytes: Math.min(10, Math.floor(effectiveStorageGb * 0.1)) * (1024 ** 3)
+                        }
+                    }
+                    : {}),
                 locale: geoLocale.primaryLang,
                 timezoneId: geoLocale.timezone,
                 resolvedLocale: geoLocale.primaryLang,
@@ -7409,6 +7576,59 @@ function syncDiskProfileMetadata(profilesDir, profile, preset, geoLocale, proxy 
     } catch {
         // non-fatal metadata sync
     }
+}
+
+function healDriftedLocalProfilesMetadata(state, profilesDir = getCanonicalProfilesDirectory()) {
+    const healed = [];
+    if (!state || !Array.isArray(state.profiles) || !profilesDir) return healed;
+    const proxies = Array.isArray(state.proxies) ? state.proxies : [];
+    for (const profile of state.profiles) {
+        if (!profile?.id) continue;
+        try {
+            const location = locateProfile(profile.id, profilesDir, true);
+            if (!location?.profileDir || !fs.existsSync(path.join(location.profileDir, 'profile.json'))) continue;
+            const current = readProfileMetadata(location);
+            if (!current) continue;
+            const isImmutableLocked = Boolean(
+                Number(current.schemaVersion || 0) >= 2
+                || (current.immutable && typeof current.immutable === 'object' && !Array.isArray(current.immutable))
+                || current.vaultManaged === true
+            );
+            if (isImmutableLocked) continue;
+            const preset = findPreset(profile.persona_id);
+            if (!preset) continue;
+            const linkedProxy = profile.proxy_id
+                ? proxies.find((px) => px.id === profile.proxy_id) || null
+                : null;
+            const geoLocale = resolveProfileGeoAndLocale(profile, preset, linkedProxy, { allowUnverifiedProxyGeo: true });
+            const effectiveHwPreset = geoLocale?.effectiveGpuPreset || preset;
+            const expectedCpu = geoLocale?.effectiveCpuModel || effectiveHwPreset.cpuModel || preset.cpuModel;
+            const expectedGpu = effectiveHwPreset.gpuModel || preset.gpuModel;
+            const rawRam = Number(profile?.overrides?.memory_gb ?? profile?.overrides?.ramGb);
+            const expectedRam = Number.isFinite(rawRam) && rawRam > 0 ? rawRam : preset.ramGb;
+            const rawStorage = Number(profile?.overrides?.storage_gb ?? profile?.overrides?.storageGb);
+            const expectedStorage = Number.isFinite(rawStorage) && rawStorage > 0 ? rawStorage : preset.storageGb;
+            const hw = current.hardwareProfile || {};
+            const drifted = (
+                current.presetId !== preset.presetId ||
+                current.os !== preset.os ||
+                current.deviceModel !== preset.deviceModel ||
+                hw.deviceModel !== preset.deviceModel ||
+                hw.cpuModel !== expectedCpu ||
+                hw.gpuModel !== expectedGpu ||
+                hw.ramGb !== expectedRam ||
+                hw.storageGb !== expectedStorage ||
+                hw.osVersion !== preset.osVersion
+            );
+            if (drifted) {
+                syncDiskProfileMetadata(profilesDir, profile, preset, geoLocale, linkedProxy);
+                healed.push(profile.id);
+            }
+        } catch {
+            // non-fatal per-profile heal
+        }
+    }
+    return healed;
 }
 
 const DEFAULT_STUDIO_NECKO_MOZ_LOG_MODULES = process.env.CAMOUFOX_NECKO_MOZ_LOG_MODULES || 'timestamp,nsHostResolver:4';
@@ -10596,6 +10816,19 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             ipv4OnlyProxy: ipv4OnlyLaunch
         });
         if (!effectiveCloudMode) {
+            appendStudioRuntimeLog(vpnTelemetrySnapshot.level, 'vpn-effective', vpnTelemetrySnapshot.message, {
+                profileId: profile.id,
+                presetId: preset.presetId,
+                deviceModel: preset.deviceModel,
+                os: preset.os,
+                quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
+                webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive),
+                vpnEffective: vpnTelemetrySnapshot.context?.vpnEffective ?? null,
+                activeEngine: vpnTelemetrySnapshot.context?.activeEngine ?? null,
+                dnsMode: vpnTelemetrySnapshot.context?.dnsMode ?? null,
+                exitIpVerified: vpnTelemetrySnapshot.context?.exitIpVerified ?? null
+            });
             try {
                 const tel = getAdminTelemetry();
                 tel.capture({
@@ -10662,12 +10895,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 cpuManufacturer: geoLocale.effectiveCpuManufacturer || null,
                 gpuModel: effectiveHardwarePresetForAudit.gpuModel || preset.gpuModel || null,
                 ramGb: profile?.overrides?.memory_gb ?? preset.ramGb ?? null,
-                storageGb: preset.storageGb ?? null,
+                storageGb: profile?.overrides?.storage_gb ?? geoLocale.resolvedHardware?.storageGb ?? effectiveHardwarePresetForAudit.storageGb ?? preset.storageGb ?? null,
                 architecture: geoLocale.effectiveArchitecture || effectiveHardwarePresetForAudit.architecture || preset.architecture || null,
                 osVersion: preset.osVersion || null,
                 maxTouchPoints: typeof geoLocale.resolvedHardware?.maxTouchPoints === 'number'
                     ? geoLocale.resolvedHardware.maxTouchPoints
                     : (typeof preset.maxTouchPoints === 'number' ? preset.maxTouchPoints : null),
+                webgpuBlocked: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] === 4
+                    || launchBundle.firefoxUserPrefs?.['dom.webgpu.enabled'] === false,
                 webgpuAdapterInfo: effectiveHardwarePresetForAudit.webgl?.GPUAdapterInfo || preset.webgl?.GPUAdapterInfo || null
             }
         });
@@ -12050,6 +12285,23 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 vpnEffective: vpnCtx.vpnEffective,
                                 evalError: auditEvalError ? sanitizeTelemetryText(auditEvalError, 200) : null
                             };
+                            const incompleteMsg = `Self-audit incomplete (${auditOutcome}) after ${Date.now() - auditStartedAt}ms (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`;
+                            appendStudioRuntimeLog('warn', 'self-audit', `[${profile.id}] ${incompleteMsg}`, {
+                                profileId: profile.id,
+                                presetId: preset.presetId,
+                                os: preset.os,
+                                status: auditOutcome,
+                                durationMs: session.lastSelfAudit.durationMs,
+                                evalError: session.lastSelfAudit.evalError,
+                                vpnEffective: vpnCtx.vpnEffective
+                            });
+                            persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
+                                profileId: profile.id,
+                                presetId: preset.presetId,
+                                deviceModel: preset.deviceModel,
+                                os: preset.os,
+                                ...session.lastSelfAudit
+                            });
                             try {
                                 const tel = getAdminTelemetry();
                                 tel.capture({
@@ -12124,6 +12376,32 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         } else {
                             console.log(`[self-audit] [${profile.id}] ${summaryMsg}`);
                         }
+                        const auditLevel = summary.webrtcLeakDetected ? 'error' : (failedChecks.length > 0 ? 'warn' : 'info');
+                        appendStudioRuntimeLog(auditLevel, 'self-audit', `[${profile.id}] ${summaryMsg}`, {
+                            profileId: profile.id,
+                            presetId: preset.presetId,
+                            deviceModel: preset.deviceModel,
+                            os: preset.os,
+                            status: summary.status,
+                            passedCount: passed,
+                            totalCount: total,
+                            allPassed: summary.allPassed,
+                            fingerprintEffective: summary.fingerprintEffective,
+                            webrtcLeakDetected: summary.webrtcLeakDetected,
+                            vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                            quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
+                            webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                            failedChecks: session.lastSelfAudit.failedChecks
+                        });
+                        persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
+                            profileId: profile.id,
+                            presetId: preset.presetId,
+                            deviceModel: preset.deviceModel,
+                            os: preset.os,
+                            quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
+                            webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                            ...session.lastSelfAudit
+                        });
                         try {
                             const tel = getAdminTelemetry();
                             tel.capture({
@@ -17948,7 +18226,11 @@ function buildVaultEphemeralProfileLaunchConfig({
         || renderingPolicy?.blockWebgpu === true
     );
 
+    const vaultStorageGb = Number(hardwareProfile?.storageGb ?? cleanSpec.storageGb);
     const mergedFirefoxUserPrefs = {
+        ...(Number.isFinite(vaultStorageGb) && vaultStorageGb > 0
+            ? { [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(vaultStorageGb) }
+            : {}),
         ...(isPlainObjectVault(imm?.sessionPrefs) ? imm.sessionPrefs : {}),
         ...(isPlainObjectVault(cleanSpec.firefoxUserPrefs) ? cleanSpec.firefoxUserPrefs : {}),
         ...(isPlainObjectVault(cleanSpec.firefox_user_prefs) ? cleanSpec.firefox_user_prefs : {}),
@@ -25664,6 +25946,10 @@ export const __serverTestHooks = {
     buildCamoufoxLaunchBundle,
     writeFirefoxUserJs,
     writeCloudFirefoxPolicies,
+    syncDiskProfileMetadata,
+    healDriftedLocalProfilesMetadata,
+    appendStudioRuntimeLog,
+    persistProfileSelfAuditSnapshot,
     purgeLegacyAppGlobalExtensions,
     resolveRouteInterceptionEnabled,
     launchBundleCache,
@@ -25767,7 +26053,17 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
                     }
                 }).catch(() => {});
             }
-            try { loadState(); } catch {}
+            try {
+                const bootState = loadState();
+                if (!CLOUD_MODE) {
+                    const healedIds = healDriftedLocalProfilesMetadata(bootState);
+                    if (healedIds.length > 0) {
+                        appendStudioRuntimeLog('info', 'profile-heal', `Healed drifted hardwareProfile metadata for ${healedIds.length} profile(s)`, {
+                            healedProfileIds: healedIds
+                        });
+                    }
+                }
+            } catch {}
             if (!CLOUD_MODE) {
                 getAdminTelemetry().capture({
                     level: 'info',

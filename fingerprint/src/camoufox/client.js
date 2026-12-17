@@ -89,7 +89,9 @@ import {
     resolveDefaultCanvasNoise,
     applyDeterministicCanvasNoisePrefs,
     normalizeShortOs,
-    assertCoherentCamouConfig
+    assertCoherentCamouConfig,
+    QUOTA_FIXED_LIMIT_PREF,
+    computeSpoofedQuotaFixedLimitKb
 } from './launch-profile-builder.js';
 
 export {
@@ -1833,13 +1835,19 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 const sharedWebgl = resolvedWebglConfig || presetWebglPair;
                 const sharedCpu = resolvedCpu;
                 const hostShortOs = normalizeShortOs(process.platform);
-                const sharedPrefs =
+                const shouldBlockSharedWebgpu =
                     headless ||
                     cloudMode ||
+                    Boolean(resolvedCanvasNoise) ||
                     normalizeShortOs(targetOs) !== hostShortOs ||
-                    (hostShortOs === 'lin' && !mergedOptions.hostGpu)
-                        ? { 'gfx.blacklist.webgpu': 4 }
-                        : undefined;
+                    (hostShortOs === 'lin' && !mergedOptions.hostGpu);
+                const sharedPrefs = {
+                    [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(
+                        hardwareProfilePreset?.storageGb,
+                        512
+                    ),
+                    ...(shouldBlockSharedWebgpu ? { 'gfx.blacklist.webgpu': 4 } : {})
+                };
                 browser = await getOrCreateSharedBrowser({
                     os: targetOs,
                     headless,

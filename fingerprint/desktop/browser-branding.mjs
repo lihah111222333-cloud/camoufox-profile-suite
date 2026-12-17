@@ -2006,6 +2006,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       }
 
       // 17C. Live WebGPU AdapterInfo & GPUSupportedLimits Lockstep (Rule O & Rule H)
+      if (__expected.webgpuBlocked === true && liveWebgpuInfo) {
+        hwIssues.push('WebGPU 应处于硬件隔离阻断状态但仍暴露宿主适配器 (' + (liveWebgpuInfo.vendor || 'gpu') + ')');
+      }
       if (liveWebgpuInfo && hasLiveGl) {
         const wVendor = String(liveWebgpuInfo.vendor || '').trim().toLowerCase();
         const wArch = String(liveWebgpuInfo.architecture || '').trim().toLowerCase();
@@ -2118,6 +2121,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
               hwIssues.push('StorageManager usage 超过 quota');
             } else if (typeof __expected.storageGb === 'number' && __expected.storageGb > 0 && est.quota > (__expected.storageGb * 1073741824)) {
               hwIssues.push('StorageManager quota (' + (est.quota / 1073741824).toFixed(1) + 'GiB) 超过物理磁盘 ' + __expected.storageGb + 'GB');
+            } else if (typeof __expected.storageGb === 'number' && __expected.storageGb >= 100 && est.quota < (8 * 1073741824)) {
+              hwIssues.push('StorageManager quota (' + (est.quota / 1073741824).toFixed(1) + 'GiB) 低于 ' + __expected.storageGb + 'GB 磁盘预期配额');
             }
           }
         }
