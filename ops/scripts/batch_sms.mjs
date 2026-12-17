@@ -1109,7 +1109,7 @@ async function guardAndAdoptExitIpDrift(idx, exit, newIp) {
 }
 
 async function runOne(idx, exit) {
-  let A = null, B = null;
+  let A = null, B = null, pb = null;
   let acctProfileId = null;  // 账号专属 profileId（acct-…）；finally 里导出登录态要用
   let acctEmail = '';        // 账号邮箱；finally 里同步设备快照与未落账 phoneUsage 要用
   let exportWanted = false;  // 只有走到 2FA 之后的号才导出登录态（没建成的号导出的是空壳）

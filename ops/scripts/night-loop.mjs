@@ -67,7 +67,7 @@ async function postProcess(email, slot, label) {
   for (let a = 1; a <= 4 && Date.now() < END_TS; a += 1) {
     const vlog = path.join(LOGDIR, label + '-validate-' + a + '.log');
     log('slot' + slot + ' QR 验证 ' + label + ' attempt ' + a);
-    await runNode('ops/scripts/antigravity-validate-qr.mjs', [], { V_EMAIL: email }, vlog);
+    await runNode('ops/scripts/antigravity-validate-qr.mjs', [], { V_EMAIL: email, SEND_CONFIRM_MS: process.env.SEND_CONFIRM_MS || '240000' }, vlog);
     const tok = latestToken(email);
     if (tok && tok.eligibility === 'ready') { ready = true; break; }
     let txt = ''; try { txt = fs.readFileSync(vlog, 'utf8'); } catch {}

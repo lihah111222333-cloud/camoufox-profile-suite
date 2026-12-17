@@ -104,11 +104,13 @@ function selectAntigravitySmsDevices({
 
     const localUsage = new Map();
     const badDevs = new Set();
+    const deliveredDevs = new Set();
     for (const x of (Array.isArray(recentItems) ? recentItems : [])) {
         if (!x || typeof x !== 'object') continue;
         const key = String(x.device_number || x.sys_device_uid || '');
         if (!key) continue;
         localUsage.set(key, (localUsage.get(key) || 0) + 1);
+        if (String(x.status || x.taskStatus || '').toLowerCase() === 'delivered') deliveredDevs.add(key);
         if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
     }
 
@@ -255,7 +257,12 @@ function selectAntigravitySmsDevices({
         return Math.random() - 0.5;
     });
     const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
-    const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
+    const deliveredFirst = usable.filter((x) => !pref.includes(x) && devKeysOf(x).some((k) => deliveredDevs.has(k)));
+    const ordered = [
+        ...pref,
+        ...deliveredFirst,
+        ...usable.filter((x) => !pref.includes(x) && !deliveredFirst.includes(x)),
+    ];
     return { ordered, serverUsage, verifiedCountOf, keyOf, country, preferred, devWindowHours, devVerifyLimit };
 }
 
@@ -502,6 +509,17 @@ try {
                 const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));
                 const du = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000');
                 const recent = (await jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300')) || {};
+                // SMS 设备国家默认跟随账号出口国家；可用 AG_SIM_COUNTRY 显式覆盖。
+                let smsCountry = String(process.env.AG_SIM_COUNTRY || '').trim().toUpperCase();
+                if (!smsCountry) {
+                    smsCountry = String(ctx?.account?.exit?.country || ctx?.account?.exitCountry || '').trim().toUpperCase();
+                    if (!smsCountry) {
+                        const meta = await AP.exitMeta(exitIp);
+                        smsCountry = String(meta?.country || 'VN').trim().toUpperCase();
+                    }
+                }
+                if (!/^[A-Z]{2}$/.test(smsCountry)) smsCountry = 'VN';
+                const smsEnv = { ...process.env, AG_SIM_COUNTRY: smsCountry };
                 let devs = [];
                 for (let attempt = 1; attempt <= 6; attempt += 1) {
                     const sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400');
@@ -514,6 +532,7 @@ try {
                     devs,
                     duItems: du && Array.isArray(du.items) ? du.items : [],
                     recentItems: recent.items || recent.tasks || [],
+                    env: smsEnv,
                 });
                 if (serverUsage.size) log('服务端设备验证用量 ' + serverUsage.size + ' 个键（窗口 ' + hours + 'h，7d 成功验证上限 ' + devVerifyLimit + ' 次）');
                 log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额与 7d>=' + devVerifyLimit + ' 验证设备已排除，优先 ' + preferred.join(',') + '）');
