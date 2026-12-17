@@ -13796,7 +13796,7 @@ function normalizeProxyKind(rawKind) {
     const k = String(rawKind || '').trim().toLowerCase();
     if (k === 'wireguard') return 'wireguard';
     if (k === 'auto') return 'auto';
-    if (k === 'socks5h' || k === 'socks5') return 'socks5';
+    if (k === 'socks5h' || k === 'socks5' || k === 'socks') return 'socks5';
     if (k === 'socks4' || k === 'socks4a') return 'socks4';
     if (k === 'https') return 'https';
     if (k === 'http') return 'http';
@@ -13829,7 +13829,7 @@ function parseSingleProxyLine(rawLine) {
         if (lastAt !== -1) {
             const rawAuth = rest.slice(0, lastAt);
             const rawHostPart = rest.slice(lastAt + 1).replace(/\/+$/, '');
-            const hostPortMatch = rawHostPart.match(/^(\[[^\]]+\]|[^/:?#\\]+):(\d+)$/);
+            const hostPortMatch = rawHostPart.match(/^(\[[^\]]+\]|[^/:?#\\\[\]]+):(\d+)$/);
             if (hostPortMatch) {
                 const host = hostPortMatch[1].replace(/^\[|\]$/g, '');
                 const port = Number(hostPortMatch[2]);
@@ -13848,7 +13848,7 @@ function parseSingleProxyLine(rawLine) {
                 }
             }
             // Reversed @: scheme://host:port@user:pass
-            const leftHp = rawAuth.match(/^(\[[^\]]+\]|[^/:?#\\]+):(\d+)$/);
+            const leftHp = rawAuth.match(/^(\[[^\]]+\]|[^/:?#\\\[\]]+):(\d+)$/);
             if (leftHp) {
                 const host = leftHp[1].replace(/^\[|\]$/g, '');
                 const port = Number(leftHp[2]);
@@ -13867,7 +13867,7 @@ function parseSingleProxyLine(rawLine) {
         }
 
         // scheme://host:port:user:pass
-        const compactScheme = lastAt === -1 && rest.replace(/\/+$/, '').match(/^(\[[^\]]+\]|[^/:?#\\\s]+):(\d+):([^:\s]+):(.+)$/);
+        const compactScheme = lastAt === -1 && rest.replace(/\/+$/, '').match(/^(\[[^\]]+\]|[^/:?#\\\[\]\s]+):(\d+):([^:\s]+):(.+)$/);
         if (compactScheme) {
             const host = compactScheme[1].replace(/^\[|\]$/g, '');
             const port = Number(compactScheme[2]);
@@ -13966,7 +13966,7 @@ function parseSingleProxyLine(rawLine) {
             return { kind, host: parts[2].replace(/^\[|\]$/g, ''), port: Number(parts[3]), username: parts[0] || null, password: parts[1] || null, shape: hasScheme ? 'Url' : 'UserPassHostPort' };
         }
         // "host:port user:pass" or "host:port user pass"
-        const hp0 = parts[0]?.match(/^(\[[^\]]+\]|[^:\s]+):(\d+)$/);
+        const hp0 = parts[0]?.match(/^(\[[^\]]+\]|[^:\[\]\s]+):(\d+)$/);
         if (hp0 && isHost(hp0[1]) && isPort(hp0[2]) && (parts.length === 2 || parts.length === 3)) {
             const auth = parts.length === 2 ? parts[1].split(':') : [parts[1], parts[2]];
             return { kind, host: hp0[1].replace(/^\[|\]$/g, ''), port: Number(hp0[2]), username: auth[0] || null, password: auth.slice(1).join(':') || null, shape: hasScheme ? 'Url' : 'HostPortUserPass' };
@@ -17678,7 +17678,7 @@ function buildVaultEphemeralProfileLaunchConfig({
         } else if (!screen && !hardwareProfile?.screen) {
             const originId = String(deviceId || cleanSpec.id || cleanSpec.profileId || '').trim();
             const originTitle = String(cleanSpec.title || '').trim();
-            if (/^acct-/i.test(originId) || /^acct_/i.test(originTitle)) {
+            if (/^acct[-_]/i.test(originId) || /^acct[-_]/i.test(originTitle)) {
                 windowSpec = [1360, 900];
             }
         }
@@ -20343,10 +20343,18 @@ if res.returncode != 0:
 
         case 'accounts_set_used': {
             const store = getAccountManagerStore();
+            const rawUsed = params?.used;
+            const normalizedUsed = typeof rawUsed === 'boolean'
+                ? rawUsed
+                : typeof rawUsed === 'number'
+                    ? (Number.isFinite(rawUsed) && rawUsed !== 0)
+                    : typeof rawUsed === 'string'
+                        ? /^(1|true|yes|on)$/i.test(rawUsed.trim())
+                        : false;
             try {
                 return await store.setUsed({
                     email: params?.email,
-                    used: params?.used !== false
+                    used: normalizedUsed
                 });
             } catch (err) {
                 throw new RpcError(

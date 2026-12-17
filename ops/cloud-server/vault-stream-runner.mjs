@@ -374,7 +374,7 @@ export function resolveLockedViewportFromSpec(profileSpec, options = {}) {
     }
     const specId = String(profileSpec.id || profileSpec.profileId || options?.deviceId || '').trim();
     const specTitle = String(profileSpec.title || '').trim();
-    if (/^acct-/i.test(specId) || /^acct_/i.test(specTitle)) {
+    if (/^acct-/i.test(specId) || /^acct[-_]/i.test(specTitle)) {
         return { width: LEGACY_ACCOUNT_VIEWPORT_WIDTH, height: LEGACY_ACCOUNT_VIEWPORT_HEIGHT };
     }
     return { width: DEFAULT_VIEWPORT_WIDTH, height: DEFAULT_VIEWPORT_HEIGHT };

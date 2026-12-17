@@ -2,6 +2,7 @@
 // 用途：收码路径中断/不适合时，保留已建好的账号，按扫码方式重试 Gmail upleveling。
 // 用法：V_EMAIL=xxx@gmail.com [G_LOG=/tmp/...log] [AG_PREFERRED_SIM=...] node ops/scripts/gmail-upleveling-qr.mjs
 const fs = await import('node:fs');
+const nodePath = await import('node:path');
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 const EMAIL = String(process.env.V_EMAIL || '').trim();
@@ -27,10 +28,216 @@ const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
 const CRED = await import(ROOT + '/farm/core/credentials.mjs');
 const ST = await import(ROOT + '/farm/core/signup-tracker.mjs');
 const L = await import(ROOT + '/farm/core/resource-lock.mjs');
+const { resolveFarmStateFile } = await import(ROOT + '/farm/core/state-dir.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 
+const LEDGER_FILE = resolveFarmStateFile('accounts-qr.jsonl');
+const PHONE_USAGE_FILE = String(process.env.PHONE_USAGE_FILE || '').trim()
+  ? nodePath.resolve(String(process.env.PHONE_USAGE_FILE).trim())
+  : resolveFarmStateFile('phone-usage.jsonl');
+const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
+  ? nodePath.resolve(String(process.env.SIGNUP_EVENT_SPOOL).trim())
+  : resolveFarmStateFile('verification-events.jsonl');
+
+function appendLocalVerificationEvent(spoolFile, body) {
+  try {
+    const occurredAt = body?.occurred_at || new Date().toISOString();
+    fs.mkdirSync(nodePath.dirname(spoolFile), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(spoolFile, JSON.stringify({ ts: occurredAt, kind: 'event', run_id: '', ...body, occurred_at: occurredAt }) + '\n', { mode: 0o600 });
+  } catch { /* 本地审计写失败不改变主流程 */ }
+}
+
+function selectUplevelingSmsDevices({
+  devs = [],
+  duItems = [],
+  recentItems = [],
+  env = process.env,
+  phoneUsageFile = String(env?.PHONE_USAGE_FILE || '').trim()
+    ? nodePath.resolve(String(env.PHONE_USAGE_FILE).trim())
+    : resolveFarmStateFile('phone-usage.jsonl', env),
+  verifyEventsFile = String(env?.SIGNUP_EVENT_SPOOL || '').trim()
+    ? nodePath.resolve(String(env.SIGNUP_EVENT_SPOOL).trim())
+    : resolveFarmStateFile('verification-events.jsonl', env),
+  nowMs = Date.now(),
+} = {}) {
+  const devWindowHours = Math.max(1, Math.min(24 * 365, Number(env.SMS_DEVICE_WINDOW_HOURS || env.SIGNUP_USAGE_HOURS || 168) || 168));
+  const devVerifyLimit = Math.max(1, Number(env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
+  const devCutoff = nowMs - devWindowHours * 3600 * 1000;
+
+  const serverUsage = new Map();
+  if (Array.isArray(duItems)) {
+    const add = (key, v) => {
+      if (key !== undefined && key !== null && String(key).trim()) {
+        serverUsage.set(String(key).trim(), v);
+      }
+    };
+    for (const item of duItems) {
+      if (!item || typeof item !== 'object') continue;
+      const byFlow = Array.isArray(item.by_flow) ? item.by_flow : [];
+      const flowVerified = byFlow.reduce((sum, z) => sum + Number(z?.verified ?? z?.page_advanced ?? z?.verified_count ?? 0), 0);
+      const flowQuota = byFlow.reduce((sum, z) => sum + Number(z?.quota || 0), 0);
+      const topVerified = Number(item.verified ?? item.page_advanced ?? item.verified_count ?? 0);
+      const v = {
+        sent: Number(item.sent || 0),
+        received: Number(item.received || 0),
+        quota: Math.max(Number(item.quota || 0), flowQuota),
+        verified: Math.max(topVerified, flowVerified),
+        by_flow: byFlow,
+      };
+      add(item.device_number, v);
+      add(item.sys_device_uid, v);
+      add(item.device_id, v);
+      add(item.sn, v);
+    }
+  }
+
+  const localUsage = new Map();
+  const badDevs = new Set();
+  for (const x of (Array.isArray(recentItems) ? recentItems : [])) {
+    if (!x || typeof x !== 'object') continue;
+    const key = String(x.device_number || x.sys_device_uid || '');
+    if (!key) continue;
+    localUsage.set(key, (localUsage.get(key) || 0) + 1);
+    if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
+  }
+
+  const quota7d = new Set();
+  const spoolEventsByKey = new Map();
+  const usageEventsByKey = new Map();
+  const seenEventIds = new Set();
+
+  try {
+    for (const line of fs.readFileSync(verifyEventsFile, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
+        const evId = String(j.event_id || j.eventId || '').trim();
+        if (evId) {
+          if (seenEventIds.has(evId)) continue;
+          seenEventIds.add(evId);
+        }
+        const ts = Date.parse(String(j.occurred_at || j.occurredAt || j.ts || ''));
+        if (!Number.isFinite(ts) || ts < devCutoff || ts > nowMs + 60_000) continue;
+        const keys = [...new Set(
+          [j.device_id, j.deviceId, j.sender_device_id, j.senderDeviceId, j.scan_device_sn, j.scanDeviceSn, j.device]
+            .map((v) => String(v || '').trim())
+            .filter(Boolean)
+        )];
+        if (!keys.length) continue;
+        const evType = String(j.event_type || j.eventType || '').trim();
+        const reason = String(j.reason || '').trim();
+        if (evType === 'quota') {
+          for (const k of keys) quota7d.add(k);
+        } else if (evType === 'page_advanced' && reason === 'verified') {
+          const evObj = {
+            tsMs: ts,
+            taskId: String(j.sms_task_id || j.taskId || '').trim(),
+            target: String(j.target_number || j.targetNumber || '').trim(),
+          };
+          for (const k of keys) {
+            if (!spoolEventsByKey.has(k)) spoolEventsByKey.set(k, []);
+            spoolEventsByKey.get(k).push(evObj);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+
+  try {
+    for (const line of fs.readFileSync(phoneUsageFile, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
+        if (j.kind === 'send' && j.device) {
+          localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1);
+        }
+        const keys = [...new Set(
+          [j.device_id, j.deviceId, j.device]
+            .map((v) => String(v || '').trim())
+            .filter(Boolean)
+        )];
+        if (!keys.length) continue;
+        const ts = Date.parse(String(j.occurred_at || j.occurredAt || j.ts || ''));
+        if (Number.isFinite(ts) && (ts < devCutoff || ts > nowMs + 60_000)) continue;
+        const kind = String(j.kind || '').trim();
+        const resStr = String(j.result || '').trim();
+        if (kind === 'quota' || resStr === 'device-quota') {
+          for (const k of keys) quota7d.add(k);
+        } else if (
+          (kind === 'page_advanced' && (!j.reason || String(j.reason) === 'verified'))
+          || resStr === 'page-advanced'
+          || resStr === 'delivered'
+        ) {
+          const taskId = String(j.task_id || j.taskId || '').trim();
+          const target = String(j.target || j.phone || j.phoneE164 || '').trim();
+          const isDup = keys.some((k) => (spoolEventsByKey.get(k) || []).some((sp) => {
+            if (taskId && sp.taskId && taskId === sp.taskId) return true;
+            if (Number.isFinite(ts) && Math.abs(ts - sp.tsMs) <= 5000) {
+              if (!target || !sp.target || target === sp.target) return true;
+            }
+            return false;
+          }));
+          if (!isDup) {
+            const evObj = { tsMs: ts, taskId, target };
+            for (const k of keys) {
+              if (!usageEventsByKey.has(k)) usageEventsByKey.set(k, []);
+              usageEventsByKey.get(k).push(evObj);
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+
+  const keyOf = (x) => String(x.device_number || x.sys_device_uid || x.sn || x.device_id || '');
+  const devKeysOf = (x) => [...new Set([x.device_id, x.device_number, x.sys_device_uid, x.sn].map((v) => String(v || '').trim()).filter(Boolean))];
+  const verifiedCountOf = (x) => {
+    const distinctLocal = new Set();
+    let maxSrv = 0;
+    for (const k of devKeysOf(x)) {
+      for (const ev of (spoolEventsByKey.get(k) || [])) distinctLocal.add(ev);
+      for (const ev of (usageEventsByKey.get(k) || [])) distinctLocal.add(ev);
+      const s = serverUsage.get(k);
+      if (s && Number(s.verified || 0) > maxSrv) maxSrv = Number(s.verified || 0);
+    }
+    return Math.max(distinctLocal.size, maxSrv);
+  };
+
+  const preferred = String(env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const excluded = new Set(String(env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
+  const country = String(env.AG_SIM_COUNTRY || 'VN').toUpperCase();
+  const maxUses = Number(env.SMS_MAX_USES || 5);
+
+  const usable = (Array.isArray(devs) ? devs : []).filter((x) => {
+    if (!x || typeof x !== 'object') return false;
+    const k = keyOf(x);
+    const keys = devKeysOf(x);
+    if (!k || keys.some((dk) => excluded.has(dk)) || x.online === false || x.frozen === true) return false;
+    if (!String(x.sim_phone_number || '').trim()) return false;
+    if (country && String(x.country_code || '').toUpperCase() !== country) return false;
+    if (keys.some((dk) => badDevs.has(dk) || quota7d.has(dk))) return false;
+    if (keys.some((dk) => Number(serverUsage.get(dk)?.quota || 0) > 0)) return false;
+    if (verifiedCountOf(x) >= devVerifyLimit) return false;
+    const localCnt = Math.max(0, ...keys.map((dk) => localUsage.get(dk) || 0));
+    if (localCnt >= maxUses) return false;
+    return true;
+  });
+
+  usable.sort((a, b) => {
+    const av = verifiedCountOf(a), bv = verifiedCountOf(b);
+    if (av !== bv) return av - bv;
+    const aK = keyOf(a), bK = keyOf(b), as = serverUsage.get(aK) || {}, bs = serverUsage.get(bK) || {};
+    return ((as.sent || 0) + (as.received || 0) + (localUsage.get(aK) || 0)) - ((bs.sent || 0) + (bs.received || 0) + (localUsage.get(bK) || 0));
+  });
+  const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
+  const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
+  return { ordered, serverUsage, verifiedCountOf, keyOf, devWindowHours, devVerifyLimit };
+}
+
 const rec = {};
-for (const line of fs.readFileSync(ROOT + '/farm/state/accounts-qr.jsonl', 'utf8').split('\n')) {
+for (const line of fs.readFileSync(LEDGER_FILE, 'utf8').split('\n')) {
   if (!line.trim()) continue;
   try { const j = JSON.parse(line); if (j.email === EMAIL) Object.assign(rec, j); } catch {}
 }
@@ -104,7 +311,7 @@ try {
   }
   if (/\/mail\/u\//.test(path)) {
     CRED.persistCredentials({ email: EMAIL, password, totpSecret: totp, exit: exitSn, profileId, via: 'gmail-upleveling-browser-qr' });
-    fs.appendFileSync(ROOT + '/farm/state/accounts-qr.jsonl', JSON.stringify({
+    fs.appendFileSync(LEDGER_FILE, JSON.stringify({
       ts: new Date().toISOString(), email: EMAIL, password, exit: exitSn, exitIp: rec.exitIp || '', exitOrg: rec.exitOrg || '', exitCity: rec.exitCity || '', exitRegion: rec.exitRegion || '',
       stage: 'final', gmailOk: true, gmailPending: false, totpSecret: totp, via: 'gmail-upleveling-browser-qr', profileId, nativeProfile: profileId, upleveling: { ok: true, via: 'already-inbox' }, identity: rec.identity || undefined,
     }) + '\n', { mode: 0o600 });
@@ -140,59 +347,26 @@ try {
   if (!target) throw new Error('浏览器 B 未抓到目标号码/正文');
   log('目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
 
-  // 设备用量：排除 server quota 和本地坏卡。
-  const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
-  const serverUsage = new Map();
+  // 设备用量（默认 168h = 7 天）：排除 server/本地 quota、本地坏卡，以及 7 天内已达 2 次成功验证（page_advanced, reason=verified）的设备。
+  const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));
   let du = null;
   for (let i = 0; i < 6 && !du; i += 1) {
     du = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000');
     if (!du) { log('设备用量接口暂不可用，重试 ' + (i + 1)); await sleep(3000); }
   }
-  if (du && Array.isArray(du.items)) {
-    const add = (key, v) => { if (key !== undefined && key !== null && String(key).trim()) serverUsage.set(String(key).trim(), v); };
-    for (const item of du.items) {
-      const v = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), by_flow: item.by_flow || [] };
-      add(item.device_number, v); add(item.sys_device_uid, v); add(item.device_id, v);
-    }
-  }
   const recent = (await jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300')) || {};
-  const localUsage = new Map();
-  const badDevs = new Set();
-  for (const x of (recent.items || recent.tasks || [])) {
-    const key = String(x.device_number || x.sys_device_uid || '');
-    if (!key) continue;
-    localUsage.set(key, (localUsage.get(key) || 0) + 1);
-    if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
-  }
   let devs = [];
   for (let i = 0; i < 8 && !devs.length; i += 1) {
     const dj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400');
     devs = dj?.devices || [];
     if (!devs.length) { log('发信设备列表暂不可用，重试 ' + (i + 1)); await sleep(3000); }
   }
-  const keyOf = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
-  const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
-  const excluded = new Set(String(process.env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
-  const country = String(process.env.AG_SIM_COUNTRY || 'VN').toUpperCase();
-  const maxUses = Number(process.env.SMS_MAX_USES || 5);
-  const usable = devs.filter((x) => {
-    const k = keyOf(x);
-    if (!k || excluded.has(k) || x.online === false || x.frozen === true) return false;
-    if (!String(x.sim_phone_number || '').trim()) return false;
-    if (country && String(x.country_code || '').toUpperCase() !== country) return false;
-    if (badDevs.has(k)) return false;
-    const s = serverUsage.get(k);
-    if (s && Number(s.quota || 0) > 0) return false;
-    if ((localUsage.get(k) || 0) >= maxUses) return false;
-    return true;
+  const { ordered, keyOf, devVerifyLimit } = selectUplevelingSmsDevices({
+    devs,
+    duItems: du && Array.isArray(du.items) ? du.items : [],
+    recentItems: recent.items || recent.tasks || [],
   });
-  usable.sort((a, b) => {
-    const aK = keyOf(a), bK = keyOf(b), as = serverUsage.get(aK) || {}, bs = serverUsage.get(bK) || {};
-    return ((as.sent || 0) + (as.received || 0) + (localUsage.get(aK) || 0)) - ((bs.sent || 0) + (bs.received || 0) + (localUsage.get(bK) || 0));
-  });
-  const pref = preferred.map((sn) => usable.find((x) => keyOf(x) === sn)).filter(Boolean);
-  const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
-  log('可用设备 ' + ordered.length + ' 台');
+  log('可用设备 ' + ordered.length + ' 台（窗口 ' + hours + 'h，7d 成功验证上限 ' + devVerifyLimit + ' 次）');
   if (!ordered.length) throw new Error('没有可用发送设备');
   let dev = null, rr = null;
   for (const cand of ordered.slice(0, 10)) {
@@ -222,12 +396,49 @@ try {
   }
   if (!landed) {
     log('upleveling 未通过: ' + (reason || 'timeout') + ' | ' + path);
-    if (reason === 'device-quota' && tracker && tracker.enabled) tracker.quota({ deviceId: dev.device_id || undefined, senderDeviceId: dev.device_id || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: 'gmail_upleveling', exitIp: rec.exitIp || '', taskId: rr.data && (rr.data.task_id || rr.data.id) ? String(rr.data.task_id || rr.data.id) : undefined });
+    if (reason === 'device-quota') {
+      const quotaAt = new Date().toISOString();
+      const quotaDevId = dev.device_id || keyOf(dev);
+      const tid = rr.data && (rr.data.task_id || rr.data.id) ? String(rr.data.task_id || rr.data.id) : undefined;
+      if (tracker && tracker.enabled) {
+        tracker.quota({ deviceId: quotaDevId || undefined, senderDeviceId: quotaDevId || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: 'gmail_upleveling', exitIp: rec.exitIp || '', taskId: tid, occurredAt: quotaAt });
+      } else {
+        appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
+          event_type: 'quota',
+          flow_type: 'gmail_upleveling',
+          device_id: quotaDevId || undefined,
+          sender_device_id: quotaDevId || undefined,
+          sms_task_id: tid,
+          target_number: target.number,
+          scope: 'unknown',
+          reason: 'device_quota',
+          exit_ip: rec.exitIp || '',
+          occurred_at: quotaAt,
+        });
+      }
+    }
     process.exitCode = 6;
   } else {
     log('Gmail upleveling 通过 → ' + landed);
+    const verifiedAt = new Date().toISOString();
+    const verifiedDevId = dev.device_id || keyOf(dev);
+    const tid = rr.data && (rr.data.task_id || rr.data.id) ? String(rr.data.task_id || rr.data.id) : undefined;
     if (tracker && tracker.enabled) {
-      tracker.event({ eventType: 'page_advanced', deviceId: dev.device_id || undefined, senderDeviceId: dev.device_id || undefined, targetNumber: target.number, scope: 'target', reason: 'verified', flowType: 'gmail_upleveling', exitIp: rec.exitIp || '', taskId: rr.data && (rr.data.task_id || rr.data.id) ? String(rr.data.task_id || rr.data.id) : undefined, evidenceExcerpt: ('landed: ' + landed).slice(0, 500), occurredAt: new Date().toISOString() });
+      tracker.event({ eventType: 'page_advanced', deviceId: verifiedDevId || undefined, senderDeviceId: verifiedDevId || undefined, targetNumber: target.number, scope: 'target', reason: 'verified', flowType: 'gmail_upleveling', exitIp: rec.exitIp || '', taskId: tid, evidenceExcerpt: ('landed: ' + landed).slice(0, 500), occurredAt: verifiedAt });
+    } else {
+      appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
+        event_type: 'page_advanced',
+        flow_type: 'gmail_upleveling',
+        device_id: verifiedDevId || undefined,
+        sender_device_id: verifiedDevId || undefined,
+        sms_task_id: tid,
+        target_number: target.number,
+        scope: 'target',
+        reason: 'verified',
+        exit_ip: rec.exitIp || '',
+        evidence_excerpt: ('landed: ' + landed).slice(0, 500),
+        occurred_at: verifiedAt,
+      });
     }
     CRED.persistCredentials({ email: EMAIL, password, totpSecret: totp, exit: exitSn, profileId, via: 'gmail-upleveling-browser-qr' });
     const row = {
@@ -235,7 +446,7 @@ try {
       stage: 'final', gmailOk: true, gmailPending: false, totpSecret: totp, via: 'gmail-upleveling-browser-qr', profileId,
       nativeProfile: profileId, upleveling: { ok: true, via: 'browser-b-qr', phone: target.number, device: keyOf(dev) }, identity: rec.identity || undefined,
     };
-    fs.appendFileSync(ROOT + '/farm/state/accounts-qr.jsonl', JSON.stringify(row) + '\n', { mode: 0o600 });
+    fs.appendFileSync(LEDGER_FILE, JSON.stringify(row) + '\n', { mode: 0o600 });
     log('账号 final 已写入，凭据已保存');
   }
   try { await AP.saveLoginState(session); } catch {}

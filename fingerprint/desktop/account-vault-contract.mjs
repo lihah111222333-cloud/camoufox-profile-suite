@@ -176,15 +176,53 @@ export function buildVaultAad({ table, entityId, recordId, kekVersion }) {
     );
 }
 
-const VOLATILE_PROFILE_KEYS = new Set([
+const LOCAL_PATH_PROFILE_KEYS = new Set([
     'profileDir',
     'storageStatePath',
+    'userDataDir',
+    'nativeDir',
+    'trafficDir'
+]);
+
+const VOLATILE_PROFILE_KEYS = new Set([
+    ...LOCAL_PATH_PROFILE_KEYS,
     'proxy',
     'updatedAt',
     'createdAt',
     'lastStartedAt',
     '_storageGeneration'
 ]);
+
+const FORBIDDEN_PROFILE_SECRET_KEYS = new Set(
+    [
+        'password',
+        'passwd',
+        'totpSecret',
+        'totp_secret',
+        'otpauthUri',
+        'otpauth_uri',
+        'refresh_token',
+        'refreshToken',
+        'access_token',
+        'accessToken',
+        'id_token',
+        'idToken',
+        'token',
+        'cookies',
+        'storageState',
+        'storage_state',
+        'secret',
+        'apiKey',
+        'api_key',
+        'leaseToken',
+        'lease_token',
+        'machineToken',
+        'knockToken',
+        'kek',
+        'dek',
+        ...FORBIDDEN_EVENT_SECRET_KEYS
+    ].map((k) => String(k).toLowerCase())
+);
 
 const STABLE_SESSION_PREF_KEYS = Object.freeze([
     'privacy.purge_trackers.enabled',
@@ -218,7 +256,7 @@ function stableSortValue(value) {
     }
     if (value && typeof value === 'object') {
         if (value instanceof Date) {
-            return value.toISOString();
+            return Number.isFinite(value.getTime()) ? value.toISOString() : null;
         }
         const out = {};
         for (const key of Object.keys(value).sort()) {
@@ -236,21 +274,24 @@ export function canonicalJsonStringify(value) {
     return JSON.stringify(stableSortValue(value));
 }
 
-function sanitizeStableValue(value, depth = 0) {
-    if (depth > 16 || value === null || value === undefined) return null;
-    if (Array.isArray(value)) {
-        return value.map((item) => (item === undefined ? null : sanitizeStableValue(item, depth + 1)));
-    }
+function sanitizeStableValue(value, depth = 0, seen = new WeakSet()) {
+    if (depth > 20 || value === null || value === undefined) return null;
     if (value instanceof Date) {
         return Number.isFinite(value.getTime()) ? value.toISOString() : null;
     }
     if (typeof value === 'object') {
+        if (seen.has(value)) return null;
+        seen.add(value);
+        if (Array.isArray(value)) {
+            return value.map((item) => (item === undefined ? null : sanitizeStableValue(item, depth + 1, seen)));
+        }
         const out = {};
         for (const key of Object.keys(value).sort()) {
             if (VOLATILE_PROFILE_KEYS.has(key)) continue;
+            if (FORBIDDEN_PROFILE_SECRET_KEYS.has(String(key).toLowerCase())) continue;
             const v = value[key];
             if (v === undefined) continue;
-            out[key] = sanitizeStableValue(v, depth + 1);
+            out[key] = sanitizeStableValue(v, depth + 1, seen);
         }
         return out;
     }

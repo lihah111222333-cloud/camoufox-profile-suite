@@ -23,12 +23,23 @@ const json = (res, code, obj) => {
   res.end(body);
 };
 
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
 async function mgmt(path) {
   const r = await fetch(MGMT + path, { signal: AbortSignal.timeout(15000) });
   const text = await r.text();
-  let data = null;
-  try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  return { status: r.status, data };
+  let parsed = null;
+  let validObject = false;
+  try {
+    parsed = JSON.parse(text);
+    validObject = isPlainObject(parsed);
+  } catch {
+    validObject = false;
+  }
+  const data = validObject ? parsed : { raw: text, invalidPayload: true };
+  return { status: r.status, data, validObject };
 }
 
 async function resolveClient() {
@@ -36,10 +47,19 @@ async function resolveClient() {
   // Sekiro 客户端空闲约 60s 自己断开重连，中间有 ~5s 空窗；等它回来再继续
   const deadline = Date.now() + Number(process.env.SEKIRO_WAIT_MS || 20000);
   for (;;) {
-    const { data } = await mgmt('/clients');
-    const clients = (data.clients || []).filter(c => c.group === GROUP);
+    let data = {};
+    try {
+      const res = await mgmt('/clients');
+      if (isPlainObject(res.data)) data = res.data;
+    } catch (e) {
+      if (Date.now() < deadline) { await new Promise(r => setTimeout(r, 1000)); continue; }
+      throw e;
+    }
+    const rawClients = Array.isArray(data.clients) ? data.clients : [];
+    const clients = rawClients.filter(c => isPlainObject(c) && c.group === GROUP && c.client_id);
     if (WANT_SN) {
-      const binding = Object.values(data.bindings || {}).find(b => String(b.sn) === WANT_SN);
+      const rawBindings = isPlainObject(data.bindings) ? Object.values(data.bindings) : [];
+      const binding = rawBindings.find(b => isPlainObject(b) && String(b.sn) === WANT_SN);
       const cid = binding && binding.client_id ? binding.client_id : `ios-${WANT_SN}`;
       if (clients.some(c => c.client_id === cid)) return cid;
       if (Date.now() < deadline) { await new Promise(r => setTimeout(r, 1000)); continue; }
@@ -59,14 +79,24 @@ async function resolveClient() {
 }
 
 async function invoke(action, params = {}) {
-  const cid = await resolveClient();
-  const q = new URLSearchParams({ group: GROUP, action, bind_client: cid });
-  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, v);
-  const { status, data } = await mgmt('/business/invoke?' + q);
-  if (status >= 400 || data.ok === false) {
-    return { ok: false, error: (data && (data.error || data.raw)) || ('http ' + status), client_id: cid };
+  const deadline = Date.now() + Number(process.env.SEKIRO_WAIT_MS || 20000);
+  for (;;) {
+    const cid = await resolveClient();
+    const q = new URLSearchParams({ group: GROUP, action, bind_client: cid });
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, v);
+    const { status, data, validObject } = await mgmt('/business/invoke?' + q);
+    if (!validObject) {
+      if (status < 400 && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 500));
+        continue;
+      }
+      return { ok: false, error: (data && data.raw) ? String(data.raw).slice(0, 120) : ('http ' + status), client_id: cid };
+    }
+    if (status >= 400 || data.ok === false) {
+      return { ok: false, error: (data && (data.error || data.raw)) || ('http ' + status), client_id: cid };
+    }
+    return data;
   }
-  return data;
 }
 
 const server = http.createServer(async (req, res) => {

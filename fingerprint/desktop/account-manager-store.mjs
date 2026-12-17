@@ -491,6 +491,10 @@ function pickTimestamp(row) {
     );
 }
 
+function isValidTimestamp(val) {
+    return typeof val === 'string' && val.length > 0 && Number.isFinite(Date.parse(val));
+}
+
 function latestIso(a, b) {
     if (!a) return b || null;
     if (!b) return a;
@@ -499,6 +503,8 @@ function latestIso(a, b) {
     if (Number.isFinite(ta) && Number.isFinite(tb)) {
         return tb >= ta ? b : a;
     }
+    if (Number.isFinite(tb)) return b;
+    if (Number.isFinite(ta)) return a;
     return b > a ? b : a;
 }
 
@@ -510,6 +516,8 @@ function earliestIso(a, b) {
     if (Number.isFinite(ta) && Number.isFinite(tb)) {
         return tb <= ta ? b : a;
     }
+    if (Number.isFinite(tb)) return b;
+    if (Number.isFinite(ta)) return a;
     return b < a ? b : a;
 }
 
@@ -761,6 +769,7 @@ export function createAccountManagerStore({
                     exit: null,
                     profileId: null,
                     createdAt: null,
+                    firstAt: null,
                     at: null,
                     via: null
                 };
@@ -771,8 +780,19 @@ export function createAccountManagerStore({
             if (!rec.has2fa && Boolean(raw?.totpSecret || raw?.otpauthUri)) rec.has2fa = true;
             rec.exit = pickNonEmptyString(raw?.exit, rec.exit);
             rec.profileId = pickNonEmptyString(raw?.profileId, rec.profileId);
-            rec.createdAt = rec.createdAt || pickNonEmptyString(raw?.createdAt);
-            rec.at = latestIso(rec.at, pickTimestamp(raw));
+            const rawCreatedAt = pickNonEmptyString(raw?.createdAt);
+            if (isValidTimestamp(rawCreatedAt)) {
+                rec.createdAt = isValidTimestamp(rec.createdAt)
+                    ? earliestIso(rec.createdAt, rawCreatedAt)
+                    : rawCreatedAt;
+            } else if (!rec.createdAt && rawCreatedAt) {
+                rec.createdAt = rawCreatedAt;
+            }
+            const rowTs = pickTimestamp(raw);
+            if (isValidTimestamp(rowTs)) {
+                rec.firstAt = earliestIso(rec.firstAt, rowTs);
+            }
+            rec.at = latestIso(rec.at, rowTs);
             rec.via = pickNonEmptyString(raw?.via, rec.via);
         }
 
@@ -938,7 +958,7 @@ export function createAccountManagerStore({
             const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
             const inCooldown = Boolean(Number.isFinite(cooldownTs) && cooldownTs > nowMs);
             const cooldownRemainingMs = inCooldown ? Math.max(0, cooldownTs - nowMs) : 0;
-            const createdAt = cred?.createdAt || cred?.at || ledger?.firstSeenAt || tok?.firstAt || null;
+            const createdAt = cred?.createdAt || cred?.firstAt || ledger?.firstSeenAt || tok?.firstAt || cred?.at || null;
             const usedMark = usedMarks.get(email) || null;
 
             const hasDevice = Boolean(device.primaryNativeProfileId);
@@ -1072,6 +1092,8 @@ export function createAccountManagerStore({
         const f = String(filter || 'all').trim().toLowerCase();
         if (f === 'has_2fa') items = items.filter((x) => x.has2fa);
         else if (f === 'has_rt') items = items.filter((x) => x.hasRt);
+        else if (f === 'unused') items = items.filter((x) => !x.used);
+        else if (f === 'has_rt_unused') items = items.filter((x) => Boolean(x.hasRt) && !x.used);
         else if (f === 'has_device') items = items.filter((x) => Boolean(x.device?.primaryNativeProfileId));
         else if (f === 'good_login') items = items.filter((x) => x.device?.hasGoodState || (x.device?.loginCookieCount || 0) >= 6);
         else if (f === 'risk') items = items.filter((x) => Boolean(x.risk || x.inCooldown));

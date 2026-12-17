@@ -14,7 +14,7 @@
 //   BATCH_N=1         本轮跑几个号（默认 1；一个出口 IP 只开一个号）
 //   HOLD_AFTER_2FA=1  绑完 2FA 后停住、不关浏览器、不开 Gmail；Ctrl+C 优雅退出保存登录态
 //   SKIP_GMAIL=1      绑完 2FA 就优雅收尾（不开 Gmail），之后用 uplevel-receive2.mjs 补 Gmail
-//   RECEIVE_UPLEVEL=1 ★完整流程：绑完 2FA 不关浏览器；Gmail upleveling 优先收码，失败再扫码发 SMS 两次，
+//   RECEIVE_UPLEVEL=1 ★完整流程：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，
 //                     然后 graceful 收尾并把登录态导出到账号专属路径 + 备份（RECEIVE_MAX_NUMBERS 默认 3，RECEIVE_WAIT_S 默认 150）
 //   RECOVERY_PHONE=1  号建成（Gmail 可用）之后，从号池取一个和出口同运营商的越南号码绑成恢复手机号；
 //                     验证码从那台设备读回（RECOVERY_WAIT_S 默认 150）。绑成功的号码归该账号专用，以后不再分配
@@ -234,7 +234,6 @@ console.log('STATE_PATH=' + LEDGER + ' CWD=' + process.cwd());
 let activeTracker = null;
 let serverSmsDeviceUsage = new Map();
 let vaultSmsDeviceUsage = new Map();
-let verified7d = new Map(); // deviceKey -> 7d 成功验证次数（按成功验证事件计数；同一账号多次也计次）
 async function startActiveSignupTracker(meta) {
   if (process.env.SIGNUP_TRACKING !== '1') return;
   try {
@@ -308,28 +307,14 @@ async function curlJson(url, timeoutSec = 20) {
   try { return JSON.parse(out); } catch { return null; }
 }
 
-/** 建一批新隧道并探活，返回可用出口列表 */
-/** 从现成隧道里挑，逐条用隔离端口实探，直到探到能出网的
- *  ★ 关键筛选：必须 device_online === true
- *    控制面板里的「设备」列显示「离线」的隧道，状态仍是 running、relay_ok 仍是 true，
- *    但流量出不去（SOCKS5 reply=1）。2026-12-11 实测：按 running 挑 8 条只 0 条通，
- *    按 device_online 挑 8 条有 7 条通。这是今晚反复「中继挂了」的真正原因。 */
-async function provisionExits(want = 3) {
-  if (!(await ensureEdge())) return [];  // 入口没恢复就不探活、不开浏览器
-  const list = await curlJson(EDGE + '/api/v1/frontend/tunnels?limit=400', 40);
-  // 若云手机已经按某条隧道设好代理，浏览器必须走同一条，才能保证同出口 IP
-  // FRESH_EXIT_PER_ORDER：一个出口 IP 只开一个号。
-  // 只有 VPHONE_GATE=1（虚机参与出码）时才需要跟随虚机代理的 SN；
-  // DPV 单端模式下让 runner 自己挑新出口，避免同一 IP 连开多个号被 Google 硬拒。
-  let forceSn = process.env.FORCE_SN || null;
-  if (!forceSn && process.env.VPHONE_GATE === '1') {
-    try { forceSn = JSON.parse(fs.readFileSync('/tmp/.cloudphone_exit.json', 'utf8')).sn; } catch { /* 自由选 */ }
-  }
-  // 同一实际出口 IP，滚动 7 天内最多成功创建 2 个账号（2026-12-16 用户定）。
-  // 计数按账号邮箱去重，来源：本地账本 final/2fa-done + 服务端 browser_sms succeeded。
+/**
+ * 统计滚动 7 天（IP_ACCOUNT_WINDOW_HOURS，默认 168h）每个实际 exitIp 已成功创建的账号集合（AGENTS.md §7）。
+ * 选出口（provisionExits）与运行时隧道动态漂移复检（runOne switchProxy）共用同一套口径。
+ */
+async function collectRollingExitIpAccountSets({ refreshDeviceUsage = false, nowMs = Date.now() } = {}) {
   const ipWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.IP_ACCOUNT_WINDOW_HOURS || 168) || 168));
   const ipAccountLimit = Math.max(1, Number(process.env.IP_ACCOUNT_LIMIT || 2) || 2);
-  const ipCutoff = Date.now() - ipWindowHours * 3600 * 1000;
+  const ipCutoff = nowMs - ipWindowHours * 3600 * 1000;
   const ipAccountSets = new Map();
   const addIpAccount = (ip, email, when) => {
     const key = String(ip || '').trim();
@@ -353,7 +338,6 @@ async function provisionExits(want = 3) {
     }
   } catch { /* 账本不存在 */ }
   // 追踪开启时，把服务端其他运行器已成功的账号也纳入同 IP 计数。
-  // 只在 SIGNUP_TRACKING=1 时联网，追踪关闭时完全保持原有选路。
   if (process.env.SIGNUP_TRACKING === '1') {
     try {
       const runs = await curlJson(EDGE + '/api/v1/frontend/signup-runs?flow_type=browser_sms&status=succeeded&limit=200', 20);
@@ -362,17 +346,22 @@ async function provisionExits(want = 3) {
         if (row && row.exit_ip && row.account_email && addIpAccount(row.exit_ip, row.account_email, row.started_at)) added += 1;
       }
       if (added) log('服务端补充同 IP 账号 ' + added + ' 个（窗口 ' + ipWindowHours + 'h）');
-      const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
-      const du = await curlJson(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000', 20);
-      if (du && Array.isArray(du.items)) {
-        serverSmsDeviceUsage = new Map();
-        for (const item of du.items) {
-          const rec = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), by_flow: item.by_flow || [] };
-          for (const k of [item.device_number, item.sys_device_uid, item.device_id]) {
-            if (k !== undefined && k !== null && String(k).trim()) serverSmsDeviceUsage.set(String(k).trim(), rec);
+      if (refreshDeviceUsage) {
+        const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));
+        const du = await curlJson(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000', 20);
+        if (du && Array.isArray(du.items)) {
+          serverSmsDeviceUsage = new Map();
+          for (const item of du.items) {
+            const byFlow = Array.isArray(item.by_flow) ? item.by_flow : [];
+            const flowVerified = byFlow.reduce((sum, z) => sum + Number(z?.verified ?? z?.page_advanced ?? 0), 0);
+            const verified = Math.max(Number(item.verified ?? item.page_advanced ?? 0), flowVerified);
+            const rec = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), verified, by_flow: byFlow };
+            for (const k of [item.device_number, item.sys_device_uid, item.device_id]) {
+              if (k !== undefined && k !== null && String(k).trim()) serverSmsDeviceUsage.set(String(k).trim(), rec);
+            }
           }
+          log('服务端设备验证用量: ' + serverSmsDeviceUsage.size + ' 个键（窗口 ' + hours + 'h）');
         }
-        log('服务端设备验证用量: ' + serverSmsDeviceUsage.size + ' 个键（窗口 ' + hours + 'h）');
       }
     } catch { /* 追踪接口不可用不阻塞选路 */ }
   }
@@ -398,10 +387,10 @@ async function provisionExits(want = 3) {
             log('Vault listAccounts 不可用，沿用本地同 IP 计数: ' + String((e && e.message) || e).slice(0, 100));
           }
         }
-        if (typeof vaultClient.listPhoneUsage === 'function') {
+        if (refreshDeviceUsage && typeof vaultClient.listPhoneUsage === 'function') {
           try {
             const devWinHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 168) || 168));
-            const devCutoff = Date.now() - devWinHours * 3600 * 1000;
+            const devCutoff = nowMs - devWinHours * 3600 * 1000;
             const puRes = await vaultClient.listPhoneUsage();
             const puItems = Array.isArray(puRes) ? puRes : (Array.isArray(puRes?.items) ? puRes.items : []);
             vaultSmsDeviceUsage = new Map();
@@ -423,14 +412,12 @@ async function provisionExits(want = 3) {
                   .map((v) => String(v || '').trim())
                   .filter(Boolean)
               );
-              const acct = String(row?.email || row?.accountId || detail.account || detail.email || detail.account_id || '').trim().toLowerCase();
               for (const k of keys) {
                 if (kind === 'send') bumpDev(k, 'sent');
                 if (kind === 'receive') bumpDev(k, 'received');
                 if (kind === 'quota' || resStr === 'device-quota') bumpDev(k, 'quota');
-                if (acct && (kind === 'page_advanced' || resStr === 'page-advanced' || resStr === 'delivered' || (kind === 'send' && row?.ok === true))) {
+                if (kind === 'page_advanced' || resStr === 'page-advanced' || resStr === 'delivered' || (kind === 'send' && row?.ok === true)) {
                   bumpDev(k, 'verified');
-                  verified7d.set(k, (verified7d.get(k) || 0) + 1);
                 }
               }
             }
@@ -442,6 +429,29 @@ async function provisionExits(want = 3) {
       }
     } catch { /* Vault 离线不阻塞选路 */ }
   }
+  return { ipWindowHours, ipAccountLimit, ipAccountSets };
+}
+
+/** 建一批新隧道并探活，返回可用出口列表 */
+/** 从现成隧道里挑，逐条用隔离端口实探，直到探到能出网的
+ *  ★ 关键筛选：必须 device_online === true
+ *    控制面板里的「设备」列显示「离线」的隧道，状态仍是 running、relay_ok 仍是 true，
+ *    但流量出不去（SOCKS5 reply=1）。2026-12-11 实测：按 running 挑 8 条只 0 条通，
+ *    按 device_online 挑 8 条有 7 条通。这是今晚反复「中继挂了」的真正原因。 */
+async function provisionExits(want = 3) {
+  if (!(await ensureEdge())) return [];  // 入口没恢复就不探活、不开浏览器
+  const list = await curlJson(EDGE + '/api/v1/frontend/tunnels?limit=400', 40);
+  // 若云手机已经按某条隧道设好代理，浏览器必须走同一条，才能保证同出口 IP
+  // FRESH_EXIT_PER_ORDER：一个出口 IP 只开一个号。
+  // 只有 VPHONE_GATE=1（虚机参与出码）时才需要跟随虚机代理的 SN；
+  // DPV 单端模式下让 runner 自己挑新出口，避免同一 IP 连开多个号被 Google 硬拒。
+  let forceSn = process.env.FORCE_SN || null;
+  if (!forceSn && process.env.VPHONE_GATE === '1') {
+    try { forceSn = JSON.parse(fs.readFileSync('/tmp/.cloudphone_exit.json', 'utf8')).sn; } catch { /* 自由选 */ }
+  }
+  // 同一实际出口 IP，滚动 7 天内最多成功创建 2 个账号（2026-12-16 用户定）。
+  // 计数按账号邮箱去重，来源：本地账本 final/2fa-done + 服务端 browser_sms succeeded + Vault 账户快照。
+  const { ipWindowHours, ipAccountLimit, ipAccountSets } = await collectRollingExitIpAccountSets({ refreshDeviceUsage: true });
   const all = (list?.items || []).filter((x) => x.status === 'running' && x.scanner_entry && x.device_online === true
     && (!forceSn || x.sn === forceSn));
   if (forceSn) log('跟随云手机隧道 ' + forceSn + '（同出口要求）');
@@ -619,6 +629,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   const devWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 168) || 168));
   const devVerifyLimit = Math.max(1, Number(process.env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
   const devCutoff = Date.now() - devWindowHours * 3600 * 1000;
+  const verified7d = new Map();
   const quota7d = new Set();
   try {
     for (const line of fs.readFileSync(PHONE_USAGE, 'utf8').split('\n')) {
@@ -626,16 +637,12 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
       try {
         const j = JSON.parse(line);
         const dKey = String(j.device || j.device_id || '').trim();
-        const dKeys = [j.device, j.device_id, j.sn, j.device_number].map((v) => String(v || '').trim()).filter(Boolean);
         if (j.kind === 'send' && dKey) usageCount.set(dKey, (usageCount.get(dKey) || 0) + 1);
         const ts = Date.parse(j.ts || '');
-        if (!Number.isFinite(ts) || ts >= devCutoff) {
-          for (const dk of dKeys) {
-            if (j.result === 'device-quota' || j.kind === 'quota') quota7d.add(dk);
-          }
-          const acct = String(j.account || j.email || j.accountId || '').trim().toLowerCase();
-          if (acct && (j.result === 'page-advanced' || j.result === 'delivered' || j.kind === 'page_advanced')) {
-            for (const dk of dKeys) verified7d.set(dk, (verified7d.get(dk) || 0) + 1);
+        if (dKey && (!Number.isFinite(ts) || ts >= devCutoff)) {
+          if (j.result === 'device-quota' || j.kind === 'quota') quota7d.add(dKey);
+          if (j.result === 'page-advanced' || j.result === 'delivered' || j.kind === 'page_advanced') {
+            verified7d.set(dKey, (verified7d.get(dKey) || 0) + 1);
           }
         }
       } catch { /* ignore */ }
@@ -652,8 +659,9 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     for (const [key, rec] of vaultSmsDeviceUsage) {
       usageCount.set(key, Math.max(usageCount.get(key) || 0, Number(rec.sent || 0) + Number(rec.received || 0)));
       if (Number(rec.quota || 0) > 0) quota7d.add(key);
+      if (Number(rec.verified || 0) > 0) verified7d.set(key, Math.max(verified7d.get(key) || 0, Number(rec.verified || 0)));
     }
-    log('[' + label + '] 已合并 Vault 设备验证用量（7d 成功验证上限 ' + devVerifyLimit + ' 次）');
+    log('[' + label + '] 已合并 Vault 设备验证用量（7d 上限 ' + devVerifyLimit + ' 次）');
   }
   log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次（7d 成功验证上限 ' + devVerifyLimit + ' 次）');
   log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 好卡 ' + goodDevs.size + ' 台（仅本时段）');
@@ -1034,27 +1042,90 @@ function holdUntilQuit(page, profileId, saveState, log) {
   });
 }
 
-async function runOne(idx, exit) {
-  const started = Date.now();
-  const ip = await switchProxy(exit.entry);
-  if (!ip) { log('出口不可用，跳过：' + exit.sn); return { ok: false, reason: 'exit-dead' }; }
-  // 入口探测时使用的出口 IP 可能与真正切代理后拿到的 IP 不同（同一隧道会漂移）。
-  // 建号账号必须落实际建号 IP，否则后续 Antigravity 的 judgeExit 会把同一隧道的城市漂移误判成 foreign。
-  if (ip !== exit.ip) {
-    try {
-      const info = await AP.exitMeta(ip);
-      exit.ip = ip;
-      if (info) { exit.org = info.org || exit.org || ''; exit.city = info.city || exit.city || ''; exit.region = info.region || exit.region || ''; exit.country = info.country || exit.country || ''; }
-      log('#' + idx + ' 出口探活 IP 更新: ' + exit.ip + '（' + (exit.org || '') + ' / ' + (exit.city || '') + '）');
-    } catch { exit.ip = ip; }
-  }
-  log('#' + idx + ' 出口 ' + exit.sn + ' → ' + ip);
+/**
+ * 隧道动态出口 IP 漂移守卫（AGENTS.md §7 + §10）：
+ *   1) 校验漂移后的新 exitIp 滚动 7 天内 final 账号数 < ipAccountLimit（默认 2）；
+ *   2) 先获取新 `exit-ip:<new_ip>` 租约锁，成功后立即释放旧 `exit-ip:<old_ip>` 锁（保留 `tunnel:<SN>`）；
+ *   3) 若新 IP 已达 7d 2 号上限或被其他并发运行器占用，拒绝采用该出口并由调用方 finally 统一释放原锁。
+ */
+async function guardAndAdoptExitIpDrift(idx, exit, newIp) {
+  const prevIp = String(exit?.ip || '').trim();
+  const ip = String(newIp || '').trim();
+  if (!ip || ip === prevIp) return { ok: true, drifted: false, ip: ip || prevIp, prevIp };
 
-  let A = null, B = null, pb = null;
+  const { ipWindowHours, ipAccountLimit, ipAccountSets } = await collectRollingExitIpAccountSets({ refreshDeviceUsage: false });
+  const ipCount = ipAccountSets.get(ip)?.size || 0;
+  if (ipCount >= ipAccountLimit) {
+    log('#' + idx + ' 隧道 ' + exit.sn + ' 出口漂移 ' + (prevIp || '(空)') + ' → ' + ip + '：' + ipWindowHours + 'h 内已有 ' + ipCount + ' 个账号，达到上限 ' + ipAccountLimit + '，放弃该出口');
+    return { ok: false, drifted: true, reason: 'exit-ip-cap-exceeded', ip, prevIp, count: ipCount, limit: ipAccountLimit };
+  }
+
+  const newLockKey = L.lockKeys.exitIp(ip);
+  const oldLockKey = prevIp ? L.lockKeys.exitIp(prevIp) : '';
+  const currentLocks = Array.isArray(exit.locks) ? exit.locks : [];
+  const alreadyHeld = currentLocks.some((h) => h && h.key === newLockKey);
+  let newIpLock = null;
+  if (!alreadyHeld) {
+    newIpLock = await L.acquireResource(newLockKey, {
+      ttlMs: 2 * 60 * 60 * 1000,
+      meta: { role: 'exit', sn: exit.sn, ip, prevIp, country: exit.country || '', city: exit.city || '', account: 'batch-drift' },
+    });
+    if (!newIpLock) {
+      log('#' + idx + ' 隧道 ' + exit.sn + ' 出口漂移 ' + (prevIp || '(空)') + ' → ' + ip + ' 正被其他并发任务占用，放弃该出口');
+      return { ok: false, drifted: true, reason: 'exit-ip-locked', ip, prevIp };
+    }
+  }
+
+  const nextLocks = [];
+  for (const h of currentLocks) {
+    if (!h) continue;
+    const k = String(h.key || '');
+    if ((oldLockKey && k === oldLockKey) || (k.startsWith('exit-ip:') && k !== newLockKey)) {
+      try { await h.release(); } catch { /* ignore */ }
+    } else {
+      nextLocks.push(h);
+    }
+  }
+  if (newIpLock) nextLocks.push(newIpLock);
+  exit.locks = nextLocks;
+
+  try {
+    let info = await curlJson('https://ipinfo.io/' + ip + '/json', 10);
+    if (!info || info.bogons || (!info.org && !info.city && !info.country)) {
+      info = await AP.exitMeta(ip);
+    }
+    exit.ip = ip;
+    if (info) {
+      exit.org = info.org || exit.org || '';
+      exit.city = info.city || exit.city || '';
+      exit.region = info.region || exit.region || '';
+      exit.country = String(info.country || exit.country || '').toUpperCase() || exit.country || '';
+    }
+    log('#' + idx + ' 出口探活 IP 更新（已验 7d 上限并换锁）: ' + (prevIp || '(空)') + ' → ' + exit.ip + '（' + (exit.org || '') + ' / ' + (exit.city || '') + '）');
+  } catch {
+    exit.ip = ip;
+  }
+  return { ok: true, drifted: true, ip, prevIp };
+}
+
+async function runOne(idx, exit) {
+  let A = null, B = null;
   let acctProfileId = null;  // 账号专属 profileId（acct-…）；finally 里导出登录态要用
   let acctEmail = '';        // 账号邮箱；finally 里同步设备快照与未落账 phoneUsage 要用
   let exportWanted = false;  // 只有走到 2FA 之后的号才导出登录态（没建成的号导出的是空壳）
   try {
+    const started = Date.now();
+    const ip = await switchProxy(exit.entry);
+    if (!ip) { log('出口不可用，跳过：' + exit.sn); return { ok: false, reason: 'exit-dead' }; }
+    // 入口探测时使用的出口 IP 可能与真正切代理后拿到的 IP 不同（同一隧道会漂移）。
+    // 漂移后必须重新校验滚动 7 天同 IP 最多 2 个 final 账号上限，并原子切换 exit-ip:<ip> 排他锁！
+    if (ip !== exit.ip) {
+      const driftRes = await guardAndAdoptExitIpDrift(idx, exit, ip);
+      if (!driftRes.ok) {
+        return { ok: false, reason: driftRes.reason, ip: driftRes.ip, prevIp: driftRes.prevIp };
+      }
+    }
+    log('#' + idx + ' 出口 ' + exit.sn + ' → ' + ip);
     // 先算账号再开浏览器：profileId 由账号推导，保证「同一账号永远同一设备」
     // 用户名 4 个字母 + 6 位数字；密码不带固定前缀（生成规则统一放在 qr-signup.mjs）
     const presetUser = S.randomUsername();
@@ -1147,7 +1218,7 @@ async function runOne(idx, exit) {
     for (let cAttempt = 1; cAttempt <= 3; cAttempt += 1) {
       if (B) { try { await B.stop(); } catch { /* ignore */ } B = null; }
       B = await createAndStartProfile('bsmsB' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...PROFILE_OPTS, headless: B_HEADLESS });
-      pb = await B.getPage();
+      const pb = await B.getPage();
       g1 = await passGateBySms(pb, url, { label: cAttempt === 1 ? 'crossflow' : 'crossflow-' + cAttempt, exitIp: ip, pageA: pa, advanceRe: /crossflowverification/, account: presetEmail });
       if (g1.ok || !g1.quota) break;
       log('#' + idx + ' Google 设备配额限制，准备点击 Try another device 重新出码');
@@ -1370,17 +1441,20 @@ async function runOne(idx, exit) {
     await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
     await pa.waitForTimeout(12000);
     let path = String(await pa.evaluate(() => location.pathname).catch(() => ''));
-    let viaUsed = 'sms-dpv';
-    let upleveling = null;
     if (/uplevelingstep|challenge\/iap/.test(path)) {
-      const upRx = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
-      upleveling = upRx;
-      if (upRx.ok) {
-        viaUsed = 'sms-dpv+pool-receive-code';
+      // ★ upleveling 也必须走 DPV 短信路径（不扫码）：
+      //   选 Scan QR code → 取 URL → 第二个浏览器点 Send SMS 抓号码正文 → 发信 → 等推进
+      const QRm = await import(ROOT + '/farm/core/qr-verify.mjs');
+      const qrOpt = pa.getByText('Scan QR code', { exact: false }).first();
+      if (await qrOpt.count().catch(() => 0)) { await qrOpt.click().catch(() => {}); await pa.waitForTimeout(6000); }
+      const uurl = await QRm.waitForQr(pa, { log });
+      if (uurl) {
+        const g2 = await passGateBySms(pb, uurl, { label: 'upleveling', exitIp: ip, pageA: pa, advanceRe: /uplevelingstep|challenge\/iap/, account: email });
+        if (!g2.ok) log('#' + idx + ' upleveling 短信未过: ' + g2.reason);
+        const advanced2 = await QRm.waitForPhoneScan(pa, { log, blockedRe: /uplevelingstep|challenge\/iap|termsofservice/, shotPath: '/tmp/uplevel_final.png' });
+        log('#' + idx + ' upleveling 推进: ' + (advanced2 || '超时'));
       } else {
-        log('#' + idx + ' 收码未通过，回退到扫码发 SMS 两次');
-        const qrUp = await runQrUplevel(2);
-        if (qrUp.ok) { upleveling = qrUp; viaUsed = 'sms-dpv+qr'; }
+        log('#' + idx + ' 没取到 upleveling URL');
       }
       await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
       await pa.waitForTimeout(12000);
@@ -1410,7 +1484,7 @@ async function runOne(idx, exit) {
       }
     } catch (e) { log('#' + idx + ' profile 保存失败: ' + String(e.message).slice(0, 80)); }
 
-    appendLedgerRow({ email, password, exit: exit.sn, exitIp: ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk, totpSecret: totp, via: viaUsed, profileId, profileDir: savedProfileDir, upleveling, identity, ms: Date.now() - started });
+    appendLedgerRow({ email, password, exit: exit.sn, exitIp: ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, identity, ms: Date.now() - started });
     try {
       CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
     } catch (e) {
@@ -1423,21 +1497,24 @@ async function runOne(idx, exit) {
       exit: { ...exit, ip },
       stage: 'final',
       gmailOk,
-      via: viaUsed,
+      via: 'sms-dpv',
       profileId: A.profileId || profileId,
       eventType: 'final',
-      eventDetail: { uplevelOk: Boolean(upleveling && upleveling.ok), uplevelReason: (upleveling && upleveling.reason) || '' },
       ms: Date.now() - started,
     });
     log('#' + idx + ' === ' + email + ' Gmail=' + (gmailOk ? '可用' : '未进') + ' 2FA=' + (totp ? '已绑' : '未绑') + ' ===');
     return { ok: gmailOk, email, gmailOk };
   } finally {
-    // 优雅收尾：先落盘登录态再关浏览器（由持有它的进程自己执行，不靠外部信号）
+    // 优雅收尾：先落盘登录态再关浏览器（由持有它的进程自己执行，不靠外部信号），最后统一释放出口租约锁
     try { if (A) { await AP.saveLoginState(A, { profilesDir: ACCT_STATE_DIR }).catch(() => null); await A.stop(); AP.trackGoodStorageState(A.profileId, { profilesDir: ACCT_STATE_DIR }); } } catch { /* ignore */ }
     try { if (B) await B.stop(); } catch { /* ignore */ }
     if (exportWanted && acctProfileId && A) exportLoginState(acctProfileId, A.profileId, log);
     if (exportWanted && acctEmail && A) await syncDeviceSnapshotToVault(acctEmail, A.profileId || acctProfileId);
     if (acctEmail) await syncPendingPhoneUsageToVault(acctEmail, exit);
+    if (exit && Array.isArray(exit.locks) && exit.locks.length) {
+      await L.releaseResources(exit.locks);
+      exit.locks = [];
+    }
   }
 }
 

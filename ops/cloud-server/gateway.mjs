@@ -2800,15 +2800,58 @@ export function createCloudGateway({
             const isAdminReq = rawEdition === 'admin' || rawEdition === 'studio';
             const fullManifest = updater.getLatestClientRelease();
             if (legacyUpdaterBootstrap) {
-                const legacyRelease = rawEdition ? updater.getLatestClientRelease({ edition: rawEdition }) : fullManifest;
-                if (!isLegacyUpdaterVersionAllowed(legacyRelease?.version)) {
+                if (rawEdition) {
+                    const legacyRelease = updater.getLatestClientRelease({ edition: rawEdition });
+                    if (!isLegacyUpdaterVersionAllowed(legacyRelease?.version)) {
+                        sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
+                        return;
+                    }
+                    const canonicalEdition = String(legacyRelease?.edition || rawEdition).trim().toLowerCase();
+                    sendJson(res, 200, {
+                        ok: true,
+                        release: legacyRelease,
+                        editions: { [canonicalEdition]: legacyRelease }
+                    });
+                    return;
+                }
+                const rawEditions = (fullManifest?.editions && typeof fullManifest.editions === 'object' && !Array.isArray(fullManifest.editions))
+                    ? fullManifest.editions
+                    : null;
+                const hasExplicitEditions = Boolean(rawEditions && Object.keys(rawEditions).length > 0);
+                const legacyEditions = {};
+                if (rawEditions) {
+                    for (const [edKey, edInfo] of Object.entries(rawEditions)) {
+                        if (edInfo && typeof edInfo === 'object' && isLegacyUpdaterVersionAllowed(edInfo.version)) {
+                            legacyEditions[edKey] = edInfo;
+                        }
+                    }
+                }
+                if (hasExplicitEditions && Object.keys(legacyEditions).length === 0) {
                     sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
                     return;
                 }
-                const legacyEditions = rawEdition
-                    ? { [rawEdition]: legacyRelease }
-                    : (fullManifest?.editions || {});
-                sendJson(res, 200, { ok: true, release: legacyRelease, editions: legacyEditions });
+                const topAllowed = isLegacyUpdaterVersionAllowed(fullManifest?.version);
+                const baseRelease = topAllowed
+                    ? fullManifest
+                    : (hasExplicitEditions ? (legacyEditions.client || Object.values(legacyEditions)[0] || null) : null);
+                if (!baseRelease || !isLegacyUpdaterVersionAllowed(baseRelease.version)) {
+                    sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
+                    return;
+                }
+                const sanitizedRelease = { ...baseRelease };
+                if ('editions' in sanitizedRelease) {
+                    sanitizedRelease.editions = legacyEditions;
+                }
+                if (sanitizedRelease.assets && typeof sanitizedRelease.assets === 'object' && !Array.isArray(sanitizedRelease.assets)) {
+                    const safeAssets = {};
+                    for (const [assetName, assetMeta] of Object.entries(sanitizedRelease.assets)) {
+                        if (assetMeta && typeof assetMeta === 'object' && isLegacyUpdaterVersionAllowed(assetMeta.version)) {
+                            safeAssets[assetName] = assetMeta;
+                        }
+                    }
+                    sanitizedRelease.assets = safeAssets;
+                }
+                sendJson(res, 200, { ok: true, release: sanitizedRelease, editions: legacyEditions });
                 return;
             }
             const memberCanFetchStudio = isAdminReq && !isAdminUser && isMemberStudioReleaseEnabled();

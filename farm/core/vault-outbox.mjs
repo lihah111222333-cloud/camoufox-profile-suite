@@ -109,16 +109,32 @@ function readJsonSafe(filePath) {
 export function redactVaultOutboxError(input) {
     let text = String(input || '');
     text = text
-        .replace(/cfx_m_[A-Za-z0-9_-]+/g, 'cfx_m_<redacted>')
+        .replace(/cfx_m_[A-Za-z0-9_-]+/gi, 'cfx_m_<redacted>')
         .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer <redacted>')
         .replace(/eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, 'jwt.<redacted>')
         .replace(/1\/\/[A-Za-z0-9_-]+/g, '1//<redacted>')
         .replace(/ya29\.[A-Za-z0-9_.-]+/g, 'ya29.<redacted>')
-        .replace(/otpauth:\/\/[^\s"']+/gi, 'otpauth://<redacted>');
-    for (const key of FORBIDDEN_EVENT_SECRET_KEYS) {
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, 'otpauth://<redacted>')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1<redacted>$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1<redacted>'
+        );
+    const secretKeys = new Set([
+        ...FORBIDDEN_EVENT_SECRET_KEYS,
+        'passwd',
+        'totp_code',
+        'machineToken',
+        'machine_token',
+        'knockToken',
+        'knock_token',
+    ]);
+    for (const key of secretKeys) {
         const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`(["']?${escaped}["']?\\s*[:=]\\s*["']?)([^"',\\s}]+)`, 'gi');
-        text = text.replace(re, '$1<redacted>');
+        const quotedRe = new RegExp(`(["']?${escaped}["']?\\s*[:=]\\s*["'])([^"']*)(["'])`, 'gi');
+        text = text.replace(quotedRe, '$1<redacted>$3');
+        const bareRe = new RegExp(`(["']?${escaped}["']?\\s*[:=]\\s*)(?!["']|<redacted>)([^"',;\\s}\\]]+)`, 'gi');
+        text = text.replace(bareRe, '$1<redacted>');
     }
     return text.slice(0, 600);
 }

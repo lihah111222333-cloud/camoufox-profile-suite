@@ -1227,12 +1227,14 @@ export function parseIpqsResponse(body, targetIp = null, ms = null) {
             const proxy = Boolean(data.proxy);
             const tor = Boolean(data.tor || data.active_tor);
             const recentAbuse = Boolean(data.recent_abuse);
+            const bot = Boolean(data.bot_status || data.bot);
             const tags = [
                 `欺诈分 ${fraudScore}/100`,
                 vpn ? 'VPN' : null,
                 proxy ? 'Proxy' : null,
                 tor ? 'Tor' : null,
-                recentAbuse ? '近期滥用' : null
+                recentAbuse ? '近期滥用' : null,
+                bot ? 'Bot' : null
             ].filter(Boolean);
             return {
                 id: 'ipqs',
@@ -1242,9 +1244,9 @@ export function parseIpqsResponse(body, targetIp = null, ms = null) {
                 score: clampScore(100 - fraudScore, 50),
                 riskScore: fraudScore,
                 summaryZh: tags.join(' · '),
-                summaryEn: `Fraud ${fraudScore}/100${vpn ? ' · VPN' : ''}${proxy ? ' · Proxy' : ''}${tor ? ' · Tor' : ''}`,
+                summaryEn: `Fraud ${fraudScore}/100${vpn ? ' · VPN' : ''}${proxy ? ' · Proxy' : ''}${tor ? ' · Tor' : ''}${bot ? ' · Bot' : ''}`,
                 ms,
-                details: { ip: targetIp, fraudScore, vpn, proxy, tor, recentAbuse, isp: data.ISP || null, asn: data.ASN ? `AS${data.ASN}` : null }
+                details: { ip: targetIp, fraudScore, vpn, proxy, tor, recentAbuse, bot, isp: data.ISP || null, asn: data.ASN ? `AS${data.ASN}` : null }
             };
         }
     } catch {
@@ -1260,6 +1262,7 @@ export function parseIpqsResponse(body, targetIp = null, ms = null) {
     const proxy = flagYes('Proxy');
     const tor = flagYes('Tor');
     const recentAbuse = flagYes('Recent\\s*Abuse');
+    const bot = flagYes('Bot');
     return {
         id: 'ipqs',
         name: 'IPQS',
@@ -1267,10 +1270,10 @@ export function parseIpqsResponse(body, targetIp = null, ms = null) {
         status: 'ok',
         score: clampScore(100 - fraudScore, 50),
         riskScore: fraudScore,
-        summaryZh: [`欺诈分 ${fraudScore}/100`, vpn ? 'VPN' : null, proxy ? 'Proxy' : null, tor ? 'Tor' : null].filter(Boolean).join(' · '),
+        summaryZh: [`欺诈分 ${fraudScore}/100`, vpn ? 'VPN' : null, proxy ? 'Proxy' : null, tor ? 'Tor' : null, bot ? 'Bot' : null].filter(Boolean).join(' · '),
         summaryEn: `Fraud ${fraudScore}/100`,
         ms,
-        details: { ip: targetIp, fraudScore, vpn, proxy, tor, recentAbuse }
+        details: { ip: targetIp, fraudScore, vpn, proxy, tor, recentAbuse, bot }
     };
 }
 
@@ -1473,14 +1476,18 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
 
     let overallScore = totalWeight > 0 ? clampScore(weightedSum / totalWeight, 50) : null;
 
-    // Extract consolidated boolean flags
+    // Extract consolidated boolean flags across all 9 providers
     const explicitDatacenter = Boolean(
         ippure?.details?.isResidential === false ||
-        ping0?.details?.ipType === 'datacenter'
+        ping0?.details?.ipType === 'datacenter' ||
+        trustip?.details?.hosting === true ||
+        trustip?.details?.isHosting === true ||
+        browserleaks?.details?.isHosting === true
     );
     const hasResidentialClaim = Boolean(
         ippure?.details?.isResidential === true ||
-        ping0?.details?.ipType === 'residential'
+        ping0?.details?.ipType === 'residential' ||
+        browserleaks?.details?.isResidential === true
     );
     const confirmedResidential = hasResidentialClaim && !explicitDatacenter;
     const explicitBroadcast = Boolean(
@@ -1497,6 +1504,37 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         : (typeof ping0?.details?.riskPercent === 'number' && Number.isFinite(ping0.details.riskPercent)
             ? ping0.details.riskPercent
             : null);
+    const ipqsRisk = typeof ipqs?.riskScore === 'number' && Number.isFinite(ipqs.riskScore)
+        ? ipqs.riskScore
+        : (typeof ipqs?.details?.fraudScore === 'number' && Number.isFinite(ipqs.details.fraudScore)
+            ? ipqs.details.fraudScore
+            : null);
+    const ipqsBot = Boolean(ipqs?.details?.bot === true || ipqs?.details?.bot_status === true || ipqs?.details?.isBot === true);
+    const ipqsRecentAbuse = Boolean(ipqs?.details?.recentAbuse === true || ipqs?.details?.recent_abuse === true);
+    const anyTor = Boolean(
+        scamalytics?.details?.flags?.tor === true ||
+        ipqs?.details?.tor === true ||
+        trustip?.details?.torListed === true ||
+        trustip?.details?.tor === true ||
+        browserleaks?.details?.isTor === true
+    );
+    const anyVpn = Boolean(
+        scamalytics?.details?.flags?.vpn === true ||
+        ipqs?.details?.vpn === true ||
+        trustip?.details?.vpn === true ||
+        browserleaks?.details?.isVpn === true
+    );
+    const openPublicProxy = Boolean(
+        scamalytics?.details?.flags?.publicProxy === true ||
+        scamalytics?.details?.flags?.webProxy === true
+    );
+    const secondaryProxySignal = Boolean(
+        ipqs?.details?.proxy === true ||
+        trustip?.details?.proxy === true ||
+        browserleaks?.details?.isProxy === true
+    );
+    const trustipBlacklistedCount = Number(trustip?.details?.blacklistedCount) || 0;
+    const trustipBlacklisted = Boolean(trustipBlacklistedCount > 0 || trustip?.details?.listed === true);
     const hasValidOkScore = (p) => Boolean(
         p &&
         p.status === 'ok' &&
@@ -1512,7 +1550,9 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     const hasElevatedFraudRisk = Boolean(
         (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) ||
         (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) ||
-        (typeof ipqs?.riskScore === 'number' && ipqs.riskScore >= 65) ||
+        (ipqsRisk !== null && ipqsRisk >= 65) ||
+        ipqsRecentAbuse ||
+        ipqsBot ||
         (ping0Risk !== null && ping0Risk >= 65)
     );
     // Scamalytics frequently labels residential ISP fiber ranges (e.g. JP/KR/EU ISPs) as Server=Yes while giving Fraud Score 0.
@@ -1530,14 +1570,15 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         ? false
         : (confirmedResidential ? true : null);
     const isProxyOrVpn = Boolean(
-        scamalytics?.details?.flags?.vpn === true ||
-        scamalytics?.details?.flags?.tor === true ||
-        scamalytics?.details?.flags?.publicProxy === true ||
-        scamalytics?.details?.flags?.webProxy === true
+        anyTor ||
+        anyVpn ||
+        openPublicProxy ||
+        secondaryProxySignal
     );
     const isBlacklisted = Boolean(
         spamhaus?.details?.listed === true ||
-        scamalytics?.details?.isBlacklistedExternal === true
+        scamalytics?.details?.isBlacklistedExternal === true ||
+        trustipBlacklisted
     );
     const splitRoutingMismatch = Boolean(skk?.details?.splitRoutingMismatch);
     const googleReachable = skk?.details?.googleReachable ?? null;
@@ -1546,7 +1587,7 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     // Subtle bonus/penalty adjustments on overallScore for clear residential/native vs datacenter/broadcast
     if (overallScore !== null) {
         if (isBlacklisted) overallScore = Math.min(overallScore, 20);
-        if (scamalytics?.details?.flags?.tor || scamalytics?.details?.flags?.publicProxy) overallScore = Math.min(overallScore, 15);
+        if (anyTor || openPublicProxy) overallScore = Math.min(overallScore, 15);
         if (googleReachable === false) overallScore = Math.min(overallScore, 35);
         if (isDatacenter && isNative === false) {
             overallScore = Math.min(clampScore(overallScore - 15, overallScore), 78);
@@ -1574,11 +1615,15 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         rejectReasonsZh.push('Scamalytics 标记外部黑名单');
         rejectReasonsEn.push('Scamalytics external blacklist');
     }
-    if (scamalytics?.details?.flags?.tor) {
+    if (trustipBlacklisted) {
+        rejectReasonsZh.push(`TrustIP DNSBL 黑名单命中${trustipBlacklistedCount > 0 ? ` (${trustipBlacklistedCount})` : ''}`);
+        rejectReasonsEn.push(`Listed on TrustIP DNSBL${trustipBlacklistedCount > 0 ? ` (${trustipBlacklistedCount})` : ''}`);
+    }
+    if (anyTor) {
         rejectReasonsZh.push('检测到 Tor 出口节点');
         rejectReasonsEn.push('Tor exit node detected');
     }
-    if (scamalytics?.details?.flags?.publicProxy || scamalytics?.details?.flags?.webProxy) {
+    if (openPublicProxy) {
         rejectReasonsZh.push('检测到公共/开放代理');
         rejectReasonsEn.push('Public/open proxy detected');
     }
@@ -1596,6 +1641,21 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         cautionReasonsZh.push(`IPPure 风险值中等 (${ippure.riskScore})`);
         cautionReasonsEn.push(`Moderate IPPure risk (${ippure.riskScore})`);
     }
+    if (ipqsRisk !== null && ipqsRisk >= 85) {
+        rejectReasonsZh.push(`IPQS 欺诈分过高 (${ipqsRisk})`);
+        rejectReasonsEn.push(`IPQS fraud score too high (${ipqsRisk})`);
+    } else if (ipqsRisk !== null && ipqsRisk >= 65) {
+        cautionReasonsZh.push(`IPQS 欺诈分偏高 (${ipqsRisk})`);
+        cautionReasonsEn.push(`Elevated IPQS fraud score (${ipqsRisk})`);
+    }
+    if (ipqsRecentAbuse) {
+        cautionReasonsZh.push('IPQS 标记近期滥用记录');
+        cautionReasonsEn.push('IPQS flagged recent abuse');
+    }
+    if (ipqsBot) {
+        cautionReasonsZh.push('IPQS 标记自动化/Bot 行为');
+        cautionReasonsEn.push('IPQS flagged bot activity');
+    }
     if (ping0Risk !== null && ping0Risk >= 85) {
         rejectReasonsZh.push(`Ping0 风控值极高 (${ping0Risk}%)`);
         rejectReasonsEn.push(`Ping0 risk score too high (${ping0Risk}%)`);
@@ -1611,9 +1671,13 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         cautionReasonsZh.push('分流出口 IP 不一致');
         cautionReasonsEn.push('Split-routing exit IP mismatch');
     }
-    if (scamalytics?.details?.flags?.vpn) {
+    if (anyVpn) {
         cautionReasonsZh.push('识别为商业 VPN');
         cautionReasonsEn.push('Flagged as VPN');
+    }
+    if (secondaryProxySignal && !openPublicProxy) {
+        cautionReasonsZh.push('检测到代理特征');
+        cautionReasonsEn.push('Proxy characteristics detected');
     }
     if (isDatacenter) {
         cautionReasonsZh.push('机房/非住宅 IP');
@@ -1658,15 +1722,26 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         recommendation = 'caution';
     }
 
-    if (overallScore !== null && recommendation === 'reject' && rejectReasonsZh.length > 0) {
+    if (recommendation === 'caution' && cautionReasonsZh.length === 0) {
+        if (overallScore === null) {
+            cautionReasonsZh.push('部分检测源未返回有效评分');
+            cautionReasonsEn.push('No valid score returned by providers');
+        } else {
+            cautionReasonsZh.push(`综合纯净度评分偏低 (${overallScore}/100)`);
+            cautionReasonsEn.push(`Moderate overall purity score (${overallScore}/100)`);
+        }
+    }
+
+    if (overallScore !== null && recommendation === 'reject') {
         overallScore = Math.min(overallScore, 44);
-    } else if (overallScore !== null && recommendation === 'caution' && cautionReasonsZh.length > 0) {
+    } else if (overallScore !== null && recommendation === 'caution') {
         overallScore = Math.min(overallScore, 89);
     }
 
-    const grade = overallScore === null
+    const rawGrade = overallScore === null
         ? '?'
         : overallScore >= 85 ? 'A' : overallScore >= 70 ? 'B' : overallScore >= 45 ? 'C' : 'D';
+    const grade = (rawGrade === 'A' && recommendation !== 'adopt') ? 'B' : rawGrade;
 
     const labelMap = {
         adopt: { zh: '建议采用', en: 'Adopt IP' },
@@ -1677,21 +1752,26 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     const shortTagsZh = [];
     const shortTagsEn = [];
     if (recommendation === 'reject') {
-        if (spamhaus?.details?.listed || scamalytics?.details?.isBlacklistedExternal) { shortTagsZh.push('黑名单'); shortTagsEn.push('Blacklisted'); }
-        if (scamalytics?.details?.flags?.tor) { shortTagsZh.push('Tor'); shortTagsEn.push('Tor'); }
-        if (scamalytics?.details?.flags?.publicProxy || scamalytics?.details?.flags?.webProxy) { shortTagsZh.push('公共代理'); shortTagsEn.push('Open proxy'); }
+        if (isBlacklisted) { shortTagsZh.push('黑名单'); shortTagsEn.push('Blacklisted'); }
+        if (anyTor) { shortTagsZh.push('Tor'); shortTagsEn.push('Tor'); }
+        if (openPublicProxy) { shortTagsZh.push('公共代理'); shortTagsEn.push('Open proxy'); }
         if (googleReachable === false) { shortTagsZh.push('Google不通'); shortTagsEn.push('No Google'); }
         if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 75) { shortTagsZh.push(`欺诈${scamalytics.riskScore}`); shortTagsEn.push(`Fraud ${scamalytics.riskScore}`); }
         if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 75) { shortTagsZh.push(`风险${ippure.riskScore}`); shortTagsEn.push(`Risk ${ippure.riskScore}`); }
+        if (ipqsRisk !== null && ipqsRisk >= 85) { shortTagsZh.push(`IPQS欺诈${ipqsRisk}`); shortTagsEn.push(`IPQS ${ipqsRisk}`); }
         if (ping0Risk !== null && ping0Risk >= 85) { shortTagsZh.push(`Ping0风控${ping0Risk}%`); shortTagsEn.push(`Ping0 ${ping0Risk}%`); }
     } else if (recommendation === 'caution') {
         if (isDatacenter) { shortTagsZh.push('机房IP'); shortTagsEn.push('Datacenter'); }
         if (isNative === false) { shortTagsZh.push('广播IP'); shortTagsEn.push('Broadcast'); }
-        if (scamalytics?.details?.flags?.vpn) { shortTagsZh.push('VPN'); shortTagsEn.push('VPN'); }
+        if (anyVpn) { shortTagsZh.push('VPN'); shortTagsEn.push('VPN'); }
+        if (secondaryProxySignal && !openPublicProxy) { shortTagsZh.push('代理特征'); shortTagsEn.push('Proxy'); }
+        if (ipqsRecentAbuse) { shortTagsZh.push('近期滥用'); shortTagsEn.push('Recent abuse'); }
+        if (ipqsBot) { shortTagsZh.push('Bot行为'); shortTagsEn.push('Bot'); }
         if (splitRoutingMismatch) { shortTagsZh.push('分流不一致'); shortTagsEn.push('Split IP'); }
         if (tzMismatch) { shortTagsZh.push('时区偏差'); shortTagsEn.push('TZ mismatch'); }
         if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) { shortTagsZh.push(`IPPure风险${ippure.riskScore}`); shortTagsEn.push(`IPPure ${ippure.riskScore}`); }
         if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) { shortTagsZh.push(`欺诈${scamalytics.riskScore}`); shortTagsEn.push(`Fraud ${scamalytics.riskScore}`); }
+        if (ipqsRisk !== null && ipqsRisk >= 65) { shortTagsZh.push(`IPQS欺诈${ipqsRisk}`); shortTagsEn.push(`IPQS ${ipqsRisk}`); }
         if (ping0Risk !== null && ping0Risk >= 65) { shortTagsZh.push(`Ping0风控${ping0Risk}%`); shortTagsEn.push(`Ping0 ${ping0Risk}%`); }
         if (!hasPrimaryFraudScore) { shortTagsZh.push('风控源受限'); shortTagsEn.push('Limited sources'); }
     } else {

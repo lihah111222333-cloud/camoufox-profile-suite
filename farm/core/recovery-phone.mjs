@@ -15,15 +15,33 @@ import { isPhoneBlocked } from './phone-dedupe.mjs';
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 const POOL_COUNTRY = process.env.POOL_COUNTRY || 'VN';
-const PHONE_USAGE = ROOT + '/farm/state/phone-usage.jsonl';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let _resolveFarmStateFile = null;
+try {
+    const sd = await import('./state-dir.mjs');
+    if (typeof sd.resolveFarmStateFile === 'function') {
+        _resolveFarmStateFile = sd.resolveFarmStateFile;
+    }
+} catch { /* standalone isolated module copy without sibling state-dir.mjs */ }
+
+/** 动态解析 phone-usage.jsonl（优先 PHONE_USAGE_FILE，其次 state-dir.mjs 的 CAMOUFOX_FARM_STATE_DIR） */
+export function resolvePhoneUsageFile(env = process.env) {
+    const explicit = env && typeof env === 'object' ? String(env.PHONE_USAGE_FILE || '').trim() : '';
+    if (explicit) return path.resolve(explicit);
+    if (_resolveFarmStateFile) return _resolveFarmStateFile('phone-usage.jsonl', env);
+    const overrideDir = env && typeof env === 'object' ? String(env.CAMOUFOX_FARM_STATE_DIR || '').trim() : '';
+    const baseDir = overrideDir ? path.resolve(overrideDir) : path.join(ROOT, 'farm', 'state');
+    return path.join(baseDir, 'phone-usage.jsonl');
+}
 
 /** 用过的号都记在这里（600，farm/state 已 gitignore） */
 export function recordPhone(row) {
     try {
-        fs.mkdirSync(path.dirname(PHONE_USAGE), { recursive: true, mode: 0o700 });
-        fs.appendFileSync(PHONE_USAGE, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 });
-        try { fs.chmodSync(PHONE_USAGE, 0o600); } catch { /* ignore */ }
+        const usageFile = resolvePhoneUsageFile();
+        fs.mkdirSync(path.dirname(usageFile), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(usageFile, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 });
+        try { fs.chmodSync(usageFile, 0o600); } catch { /* ignore */ }
     } catch { /* ignore */ }
 }
 
@@ -31,7 +49,8 @@ export function recordPhone(row) {
 export function recoveryPhones() {
     const set = new Set();
     try {
-        const raw = fs.readFileSync(PHONE_USAGE, 'utf8').replace(/^\uFEFF/, '');
+        const usageFile = resolvePhoneUsageFile();
+        const raw = fs.readFileSync(usageFile, 'utf8').replace(/^\uFEFF/, '');
         for (const line of raw.split(/\r\n|\r|\n/)) {
             const trimmed = line.trim().replace(/^\uFEFF/, '');
             if (!trimmed || !trimmed.includes('recovery-phone')) continue;
@@ -61,21 +80,23 @@ export async function edgeJson(method, p, body = null, budgetMs = 110000) {
     }
 }
 
-export async function releaseNumber(lease, reason, log) {
+export async function releaseNumber(lease, reason, log = () => {}) {
     if (!lease || !lease.lease_id) return null;
+    const safeLog = typeof log === 'function' ? log : () => {};
     const j = await edgeJson('POST', '/api/v1/sms/pool/release', { lease_id: lease.lease_id, device_id: lease.device_id, phone: lease.phone, country: lease.country || POOL_COUNTRY, reason }, null, 60000);
-    log('  释放 ' + lease.phone + '（' + reason + '）: ' + JSON.stringify(j).slice(0, 90));
+    safeLog('  释放 ' + lease.phone + '（' + reason + '）: ' + JSON.stringify(j).slice(0, 90));
     return j;
 }
 
 const pickLease = (j) => (j && j.phone) ? { lease_id: j.lease_id, device_id: j.device_id, phone: j.phone, country: j.country || POOL_COUNTRY, expires_at: j.expires_at } : null;
 
-/** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用），不新鲜就退掉重取 */
-export async function allocateFreshNumber(log) {
-    const tries = Number(process.env.RECEIVE_ALLOC_TRIES || 5);
+/** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用）且非已绑定专号，不满足就退掉重取；尝试耗尽 fail-closed 返回 null */
+export async function allocateFreshNumber(log = () => {}) {
+    const safeLog = typeof log === 'function' ? log : () => {};
+    const tries = Math.max(1, Number(process.env.RECEIVE_ALLOC_TRIES || 5) || 5);
     for (let i = 1; i <= tries; i += 1) {
         const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
-        if (!lease) { log('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
+        if (!lease) { safeLog('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
         const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=100', null, 30000);
         const msgs = (m && m.messages) || [];
         const newest = msgs.map((x) => String(x.created_at || '')).sort().pop() || '';
@@ -86,21 +107,14 @@ export async function allocateFreshNumber(log) {
         const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
         // 已经绑成某个账号「恢复手机号」的号码专号专用，不再分配给别的账号
         const reserved = recoveryPhones().has(String(lease.phone));
-        // 历史已被 Google 判定 used too many / 明确拒绝的号码，不能再选来接收验证码。
         const blocked = isPhoneBlocked(lease.phone);
-        log('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : '') + (blocked ? ' | 历史 Google 拒绝/使用过多，排除' : ''));
+        safeLog('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : '') + (blocked ? ' | 历史 Google 拒绝/使用过多，排除' : ''));
         recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : blocked ? 'skipped-blocked' : 'ok' });
         if (!stale && !reserved && !blocked) return lease;
-        await releaseNumber(lease, 'cancelled', log);
+        await releaseNumber(lease, 'cancelled', safeLog);
     }
-    // 都不新鲜：再取一个；但历史被 Google 拒绝/使用过多的号码仍必须排除。
-    const fallback = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
-    if (fallback && (isPhoneBlocked(fallback.phone) || recoveryPhones().has(String(fallback.phone)))) {
-        log('  最后一个候选 ' + fallback.phone + ' 属于历史拒绝/专用号码，释放并不使用');
-        await releaseNumber(fallback, 'cancelled', log);
-        return null;
-    }
-    return fallback;
+    safeLog('  连续 ' + tries + ' 次未取到符合 48h 来件与专号去重规则的可用号码（fail-closed）');
+    return null;
 }
 
 const VN_CARRIERS = [

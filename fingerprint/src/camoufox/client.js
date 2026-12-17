@@ -712,8 +712,9 @@ export async function createProfile(profileName, proxy = null, options = {}) {
 
 function normalizePersistedWindowOption(raw) {
     if (Array.isArray(raw) && raw.length >= 2) {
-        const w = Math.trunc(Number(raw[0]));
-        const h = Math.trunc(Number(raw[1]));
+        if (typeof raw[0] === 'boolean' || typeof raw[1] === 'boolean') return null;
+        const w = Math.round(Number(raw[0]));
+        const h = Math.round(Number(raw[1]));
         if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
             return [w, h];
         }
@@ -732,18 +733,18 @@ function normalizePersistedWindowOption(raw) {
             'devicePixelRatio'
         ];
         for (const key of keys) {
-            if (raw[key] === undefined || raw[key] === null) continue;
+            if (raw[key] === undefined || raw[key] === null || typeof raw[key] === 'boolean') continue;
             const n = Number(raw[key]);
             if (Number.isFinite(n)) {
-                out[key] = key === 'devicePixelRatio' ? n : Math.trunc(n);
+                out[key] = key === 'devicePixelRatio' ? n : Math.round(n);
             }
         }
-        if (!(out.outerWidth > 0) && raw.width !== undefined && raw.width !== null) {
-            const w = Math.trunc(Number(raw.width));
+        if (!(out.outerWidth > 0) && raw.width !== undefined && raw.width !== null && typeof raw.width !== 'boolean') {
+            const w = Math.round(Number(raw.width));
             if (Number.isFinite(w) && w > 0) out.outerWidth = w;
         }
-        if (!(out.outerHeight > 0) && raw.height !== undefined && raw.height !== null) {
-            const h = Math.trunc(Number(raw.height));
+        if (!(out.outerHeight > 0) && raw.height !== undefined && raw.height !== null && typeof raw.height !== 'boolean') {
+            const h = Math.round(Number(raw.height));
             if (Number.isFinite(h) && h > 0) out.outerHeight = h;
         }
         return out.outerWidth > 0 && out.outerHeight > 0 ? out : null;
@@ -767,11 +768,11 @@ function normalizePersistedScreenOption(raw) {
         'device_pixel_ratio'
     ];
     for (const key of keys) {
-        if (raw[key] === undefined || raw[key] === null) continue;
+        if (raw[key] === undefined || raw[key] === null || typeof raw[key] === 'boolean') continue;
         const n = Number(raw[key]);
         if (Number.isFinite(n)) {
             const targetKey = key === 'device_pixel_ratio' ? 'devicePixelRatio' : key;
-            out[targetKey] = targetKey === 'devicePixelRatio' ? n : Math.trunc(n);
+            out[targetKey] = targetKey === 'devicePixelRatio' ? n : Math.round(n);
         }
     }
     return out.width > 0 && out.height > 0 ? out : null;
@@ -779,6 +780,59 @@ function normalizePersistedScreenOption(raw) {
 
 const CAMOUFOX_MONITOR_FIT_ERROR_RE =
     /window\.outer(Width|Height)\s+(\d+(?:\.\d+)?)\s+at display scale\s+(\d+(?:\.\d+)?)\s+needs\s+(\d+(?:\.\d+)?)\s+pixels,\s*but this monitor has\s+(\d+(?:\.\d+)?)/i;
+
+const PRE_SPAWN_CAMOUFOX_ERROR_NAMES = new Set([
+    'TypeError',
+    'RangeError',
+    'SyntaxError',
+    'ValueError',
+    'KeyError',
+    'InvalidPropertyType',
+    'InvalidAddonPath',
+    'LocaleError',
+    'InvalidIP',
+    'InvalidProxy',
+    'UnknownIPLocation',
+    'InvalidLocale',
+    'UnknownTerritory',
+    'UnknownLanguage',
+    'NotInstalledGeoIPExtra',
+    'NonFirefoxFingerprint',
+    'InvalidOS',
+    'UnsupportedVersion',
+    'MissingRelease',
+    'CorruptedDownload',
+    'UnsupportedArchitecture',
+    'UnsupportedOS',
+    'CamoufoxNotInstalled',
+    'FileNotFoundError',
+    'ProfileDirectoryError',
+    'VirtualDisplayError',
+    'CannotFindXvfb',
+    'CannotExecuteXvfb',
+    'VirtualDisplayNotSupported',
+    'GpuDisplayError',
+    'NoGpuFound',
+    'AmbiguousGpuSelection',
+    'GpuNotFound',
+    'CannotFindXorg',
+    'CannotExecuteXorg'
+]);
+
+function isPreSpawnCamoufoxValidationError(error) {
+    if (!error || typeof error !== 'object') return false;
+    if (error.preSpawnValidation === true || error.nativeSpawned === false) return true;
+    if (error.code === 'ERR_CAMOUFOX_MONITOR_TOO_SMALL') return true;
+    if (error.code === 'ENOENT' || error.code === 'EACCES') return true;
+    const name = String(error.name || '');
+    if (PRE_SPAWN_CAMOUFOX_ERROR_NAMES.has(name)) return true;
+    const msg = String(error.message || '');
+    return (
+        CAMOUFOX_MONITOR_FIT_ERROR_RE.test(msg) ||
+        /Executable doesn't exist/i.test(msg) ||
+        /^Unknown OS for fingerprint generation:/i.test(msg)
+    );
+}
 
 function annotateMonitorConstraintError(error, { profileId, effectiveWindow, effectiveScreen } = {}) {
     const rawMsg = String(error?.message || '');
@@ -1881,11 +1935,17 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 try {
                     browser = await launchFn(launchOpts);
                 } catch (launchError) {
-                    throw annotateMonitorConstraintError(launchError, {
+                    const annotatedError = annotateMonitorConstraintError(launchError, {
                         profileId,
                         effectiveWindow: effectiveWindowOption,
                         effectiveScreen: effectiveScreenOption
                     });
+                    if (isPreSpawnCamoufoxValidationError(annotatedError)) {
+                        nativeLaunchAttempted = false;
+                        confirmProfileLeaseNativeExit(lease);
+                        nativeExitGuarded = false;
+                    }
+                    throw annotatedError;
                 }
                 ownsBrowser = true;
                 signal?.throwIfAborted();
