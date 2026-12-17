@@ -8258,10 +8258,16 @@ export function createSessionTabTracker({
     };
 }
 
-function openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort = 443, timeoutMs = 10_000) {
+function openTunnelViaHttpConnectRelay(
+    relayPort,
+    targetHost,
+    targetPort = 443,
+    timeoutMs = 10_000,
+    { relayHost = '127.0.0.1', proxyAuth = null } = {}
+) {
     return new Promise((resolve, reject) => {
         let settled = false;
-        const rawSocket = net.connect({ host: '127.0.0.1', port: Number(relayPort), noDelay: true });
+        const rawSocket = net.connect({ host: relayHost || '127.0.0.1', port: Number(relayPort), noDelay: true });
         const finishError = (err) => {
             if (settled) return;
             settled = true;
@@ -8299,8 +8305,11 @@ function openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort = 443, 
 
         rawSocket.once('connect', () => {
             rawSocket.on('data', onData);
+            const authLine = proxyAuth
+                ? `Proxy-Authorization: Basic ${Buffer.from(String(proxyAuth), 'utf8').toString('base64')}\r\n`
+                : '';
             rawSocket.write(
-                `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\nProxy-Connection: close\r\n\r\n`
+                `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${authLine}Proxy-Connection: close\r\n\r\n`
             );
         });
         rawSocket.once('end', () => finishError(new Error('Proxy relay closed connection during HTTP CONNECT')));
@@ -8309,7 +8318,13 @@ function openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort = 443, 
     });
 }
 
-function openTunnelViaSocks5Relay(relayPort, targetHost, targetPort = 443, timeoutMs = 10_000) {
+function openTunnelViaSocks5Relay(
+    relayPort,
+    targetHost,
+    targetPort = 443,
+    timeoutMs = 10_000,
+    { relayHost = '127.0.0.1' } = {}
+) {
     return new Promise((resolve, reject) => {
         const hostBuf = Buffer.from(String(targetHost || ''), 'utf8');
         if (hostBuf.length === 0 || hostBuf.length > 255) {
@@ -8319,7 +8334,7 @@ function openTunnelViaSocks5Relay(relayPort, targetHost, targetPort = 443, timeo
         let settled = false;
         let stage = 'greeting';
         let buf = Buffer.alloc(0);
-        const rawSocket = net.connect({ host: '127.0.0.1', port: Number(relayPort), noDelay: true });
+        const rawSocket = net.connect({ host: relayHost || '127.0.0.1', port: Number(relayPort), noDelay: true });
         const finishError = (err) => {
             if (settled) return;
             settled = true;
@@ -8436,11 +8451,11 @@ async function openHttpsSocketViaLocalRelay(
     targetHost,
     targetPort = 443,
     timeoutMs = 10_000,
-    { relayKind = null, relayEngine = null } = {}
+    { relayHost = '127.0.0.1', relayKind = null, relayEngine = null, proxyAuth = null } = {}
 ) {
     const kind = String(relayKind || '').trim().toLowerCase();
     const isSocks5 = kind === 'socks5' || kind === 'socks5h';
-    const isMixed = relayEngine === 'xfrpc-netd';
+    const isMixed = relayEngine === 'xfrpc-netd' || relayEngine === 'system-proxy';
     const protocols = isSocks5
         ? (isMixed ? ['socks5', 'http'] : ['socks5'])
         : (isMixed ? ['http', 'socks5'] : ['http']);
@@ -8450,8 +8465,8 @@ async function openHttpsSocketViaLocalRelay(
         const startedAt = Date.now();
         try {
             const rawSocket = proto === 'socks5'
-                ? await openTunnelViaSocks5Relay(relayPort, targetHost, targetPort, timeoutMs)
-                : await openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort, timeoutMs);
+                ? await openTunnelViaSocks5Relay(relayPort, targetHost, targetPort, timeoutMs, { relayHost })
+                : await openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort, timeoutMs, { relayHost, proxyAuth });
             const elapsed = Date.now() - startedAt;
             const remainingMs = Math.max(2500, timeoutMs - elapsed);
             return await upgradeRawSocketToTls(rawSocket, targetHost, remainingMs);
@@ -8460,6 +8475,109 @@ async function openHttpsSocketViaLocalRelay(
         }
     }
     throw lastErr || new Error('Proxy relay tunnel failed');
+}
+
+function parseTranslateProxyUrlSpec(rawSpec) {
+    const raw = String(rawSpec || '').trim();
+    if (!raw) return null;
+    if (/^(?:direct|none|off|false|0)$/i.test(raw)) {
+        return { disabled: true };
+    }
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `http://${raw}`;
+    let parsed;
+    try {
+        parsed = new URL(withScheme);
+    } catch {
+        return null;
+    }
+    const proto = parsed.protocol.replace(/:$/, '').toLowerCase();
+    const kind = (proto === 'socks5' || proto === 'socks5h' || proto === 'socks')
+        ? 'socks5'
+        : ((proto === 'http' || proto === 'https') ? 'http' : null);
+    if (!kind) return null;
+    const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').trim();
+    const defaultPort = proto === 'https' ? 443 : (kind === 'socks5' ? 1080 : 8080);
+    const port = Number(parsed.port || defaultPort);
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const auth = (parsed.username || parsed.password)
+        ? `${decodeURIComponent(parsed.username || '')}:${decodeURIComponent(parsed.password || '')}`
+        : null;
+    return { host, port, kind, auth };
+}
+
+function parseMacOsScutilProxyOutput(output) {
+    const text = String(output || '');
+    if (!text) return null;
+    const readField = (key) => {
+        const m = text.match(new RegExp(`^\\s*${key}\\s*:\\s*(.+?)\\s*$`, 'm'));
+        return m ? m[1].trim() : '';
+    };
+    if (readField('HTTPSEnable') === '1') {
+        const host = readField('HTTPSProxy');
+        const port = Number(readField('HTTPSPort'));
+        if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+            return { host, port, kind: 'http', auth: null };
+        }
+    }
+    if (readField('HTTPEnable') === '1') {
+        const host = readField('HTTPProxy');
+        const port = Number(readField('HTTPPort'));
+        if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+            return { host, port, kind: 'http', auth: null };
+        }
+    }
+    if (readField('SOCKSEnable') === '1') {
+        const host = readField('SOCKSProxy');
+        const port = Number(readField('SOCKSPort'));
+        if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+            return { host, port, kind: 'socks5', auth: null };
+        }
+    }
+    return null;
+}
+
+let cachedNeutralSystemProxy = { expiresAt: 0, value: null };
+
+function invalidateNeutralSystemProxyCache() {
+    cachedNeutralSystemProxy = { expiresAt: 0, value: null };
+}
+
+async function resolveNeutralSystemProxy({ env = process.env, platform = process.platform } = {}) {
+    const envCandidates = [
+        env?.CAMOUFOX_TRANSLATE_PROXY,
+        env?.HTTPS_PROXY,
+        env?.https_proxy,
+        env?.HTTP_PROXY,
+        env?.http_proxy,
+        env?.ALL_PROXY,
+        env?.all_proxy
+    ];
+    for (const raw of envCandidates) {
+        if (!raw || !String(raw).trim()) continue;
+        const parsed = parseTranslateProxyUrlSpec(raw);
+        if (parsed?.disabled) return null;
+        if (parsed) return parsed;
+    }
+
+    if (platform !== 'darwin' || CLOUD_MODE) return null;
+    const now = Date.now();
+    if (now < cachedNeutralSystemProxy.expiresAt) {
+        return cachedNeutralSystemProxy.value;
+    }
+    const detected = await new Promise((resolve) => {
+        execFile('/usr/sbin/scutil', ['--proxy'], { timeout: 1200, maxBuffer: 64 * 1024 }, (err, stdout) => {
+            if (err) {
+                resolve(null);
+                return;
+            }
+            resolve(parseMacOsScutilProxyOutput(stdout));
+        });
+    });
+    cachedNeutralSystemProxy = {
+        expiresAt: Date.now() + 15_000,
+        value: detected
+    };
+    return detected;
 }
 
 const GOOGLE_TRANSLATE_ENDPOINTS = [
@@ -8473,6 +8591,72 @@ const GOOGLE_TRANSLATE_ENDPOINTS = [
     }
 ];
 
+async function sendGoogleTranslateHttpsPost(targetHost, targetPath, bodyBuf, { preopenedTls = null, timeoutMs = 8_500 } = {}) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let req = null;
+        const done = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(wallTimer);
+            fn(val);
+        };
+        // Hard wall-clock deadline: Node https.request({ timeout }) only sets socket idle timeout
+        // and can stall indefinitely under Fake-IP TUN / half-open TLS handshakes.
+        const wallTimer = setTimeout(() => {
+            const err = new Error('Google Translate request timed out');
+            err.code = 'translate_timeout';
+            done(reject, err);
+            try { req?.destroy(err); } catch {}
+            if (preopenedTls && !preopenedTls.destroyed) {
+                try { preopenedTls.destroy(); } catch {}
+            }
+        }, timeoutMs);
+        wallTimer.unref?.();
+
+        req = https.request(
+            {
+                hostname: targetHost,
+                port: 443,
+                path: targetPath,
+                method: 'POST',
+                timeout: timeoutMs,
+                ...(preopenedTls ? { createConnection: () => preopenedTls, agent: false } : {}),
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                    'Content-Length': bodyBuf.length,
+                    'Accept': 'application/json,text/plain,*/*',
+                    'User-Agent': 'CamoufoxStudioTranslate/1.0',
+                    'Connection': 'close'
+                }
+            },
+            (res) => {
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => {
+                    const txt = Buffer.concat(chunks).toString('utf8');
+                    if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                        done(resolve, txt);
+                    } else {
+                        const err = new Error(`Google Translate HTTP ${res.statusCode || 0}`);
+                        err.httpStatus = res.statusCode || 0;
+                        done(reject, err);
+                    }
+                });
+                res.on('error', (err) => done(reject, err));
+            }
+        );
+        req.on('timeout', () => {
+            const err = new Error('Google Translate request timed out');
+            err.code = 'translate_timeout';
+            done(reject, err);
+            try { req.destroy(err); } catch {}
+        });
+        req.on('error', (err) => done(reject, err));
+        req.end(bodyBuf);
+    });
+}
+
 async function requestGoogleTranslateEndpoint(
     texts,
     {
@@ -8481,6 +8665,7 @@ async function requestGoogleTranslateEndpoint(
         relayKind = null,
         relayEngine = null,
         useProfileRelay = false,
+        timeoutMs = 8_500,
         endpoint = GOOGLE_TRANSLATE_ENDPOINTS[0]
     } = {}
 ) {
@@ -8488,64 +8673,62 @@ async function requestGoogleTranslateEndpoint(
     const bodyBuf = Buffer.from(formBody, 'utf8');
     const targetHost = endpoint.host;
     const targetPath = endpoint.buildPath(targetLang);
+
     // Isolate HUD translation from the target profile's residential proxy exit IP by default so
     // Node/OpenSSL TLS traffic never co-mingles with the browser's Gecko TLS fingerprint on the same exit IP.
-    const preopenedTls = (useProfileRelay && relayPort)
-        ? await openHttpsSocketViaLocalRelay(relayPort, targetHost, 443, 12_000, { relayKind, relayEngine })
-        : null;
-
+    // When isolated (useProfileRelay=false), route through the host's neutral system/env proxy (e.g. macOS
+    // scutil --proxy 127.0.0.1:1082) if configured, falling back to direct HTTPS with a hard wall-clock deadline.
     let rawJson;
-    try {
-        rawJson = await new Promise((resolve, reject) => {
-            let settled = false;
-            const done = (fn, val) => {
-                if (settled) return;
-                settled = true;
-                fn(val);
-            };
-            const req = https.request(
-                {
-                    hostname: targetHost,
-                    port: 443,
-                    path: targetPath,
-                    method: 'POST',
-                    timeout: 14_000,
-                    ...(preopenedTls ? { createConnection: () => preopenedTls, agent: false } : {}),
-                    headers: {
-                        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-                        'Content-Length': bodyBuf.length,
-                        'Accept': 'application/json,text/plain,*/*',
-                        'User-Agent': 'CamoufoxStudioTranslate/1.0',
-                        'Connection': 'close'
+    if (useProfileRelay && relayPort) {
+        const preopenedTls = await openHttpsSocketViaLocalRelay(
+            relayPort,
+            targetHost,
+            443,
+            Math.min(10_000, timeoutMs),
+            { relayKind, relayEngine }
+        );
+        try {
+            rawJson = await sendGoogleTranslateHttpsPost(targetHost, targetPath, bodyBuf, { preopenedTls, timeoutMs });
+        } finally {
+            if (preopenedTls && !preopenedTls.destroyed) {
+                try { preopenedTls.destroy(); } catch {}
+            }
+        }
+    } else {
+        const sysProxy = await resolveNeutralSystemProxy();
+        if (sysProxy) {
+            let preopenedTls = null;
+            try {
+                preopenedTls = await openHttpsSocketViaLocalRelay(
+                    sysProxy.port,
+                    targetHost,
+                    443,
+                    Math.min(7_500, timeoutMs),
+                    {
+                        relayHost: sysProxy.host,
+                        relayKind: sysProxy.kind,
+                        relayEngine: 'system-proxy',
+                        proxyAuth: sysProxy.auth
                     }
-                },
-                (res) => {
-                    const chunks = [];
-                    res.on('data', (c) => chunks.push(c));
-                    res.on('end', () => {
-                        const txt = Buffer.concat(chunks).toString('utf8');
-                        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-                            done(resolve, txt);
-                        } else {
-                            const err = new Error(`Google Translate HTTP ${res.statusCode || 0}`);
-                            err.httpStatus = res.statusCode || 0;
-                            done(reject, err);
-                        }
-                    });
-                    res.on('error', (err) => done(reject, err));
+                );
+                rawJson = await sendGoogleTranslateHttpsPost(targetHost, targetPath, bodyBuf, { preopenedTls, timeoutMs });
+            } catch (proxyErr) {
+                invalidateNeutralSystemProxyCache();
+                if (proxyErr?.httpStatus) {
+                    throw proxyErr;
                 }
-            );
-            req.on('timeout', () => {
-                const err = new Error('Google Translate request timed out');
-                err.code = 'translate_timeout';
-                req.destroy(err);
-            });
-            req.on('error', (err) => done(reject, err));
-            req.end(bodyBuf);
-        });
-    } finally {
-        if (preopenedTls && !preopenedTls.destroyed) {
-            try { preopenedTls.destroy(); } catch {}
+                // System proxy unreachable/stale (e.g. local VPN client quit without clearing scutil): try direct once.
+                rawJson = await sendGoogleTranslateHttpsPost(targetHost, targetPath, bodyBuf, {
+                    preopenedTls: null,
+                    timeoutMs: Math.min(5_500, timeoutMs)
+                });
+            } finally {
+                if (preopenedTls && !preopenedTls.destroyed) {
+                    try { preopenedTls.destroy(); } catch {}
+                }
+            }
+        } else {
+            rawJson = await sendGoogleTranslateHttpsPost(targetHost, targetPath, bodyBuf, { preopenedTls: null, timeoutMs });
         }
     }
 
@@ -8571,12 +8754,13 @@ async function googleTranslateBatch(texts, { targetLang = 'zh-CN', relayPort = n
                 relayKind,
                 relayEngine,
                 useProfileRelay,
+                timeoutMs: attempt === 0 ? 8_500 : 6_500,
                 endpoint
             });
         } catch (err) {
             lastErr = err;
             if (attempt + 1 < GOOGLE_TRANSLATE_ENDPOINTS.length) {
-                await new Promise((r) => setTimeout(r, 250));
+                await new Promise((r) => setTimeout(r, 200));
             }
         }
     }
@@ -8690,16 +8874,34 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     const prevState = session.translatedPages.get(targetPage) || null;
     const activeReversePairs = prevState?.active && prevState.url === currentUrl ? prevState.reversePairs : [];
 
-    // Include the main frame plus live child frames (e.g. embedded Google Account / OAuth / payment iframes)
+    // Include the main frame plus live content child frames (e.g. embedded Google Account / OAuth / payment iframes),
+    // skipping empty/sandboxed/non-document frames that can stall Playwright Firefox Juggler evaluate().
+    const mainFrameRef = (() => {
+        try {
+            return typeof targetPage.mainFrame === 'function' ? targetPage.mainFrame() : targetPage;
+        } catch {
+            return targetPage;
+        }
+    })();
     const candidateFrames = (() => {
         try {
-            const all = typeof targetPage.frames === 'function' ? targetPage.frames() : [targetPage.mainFrame()];
+            const all = typeof targetPage.frames === 'function' ? targetPage.frames() : [mainFrameRef];
             return all
                 .filter((f) => {
                     try {
                         if (!f || (typeof f.isDetached === 'function' && f.isDetached())) return false;
                         const u = f.url() || '';
-                        return !u.startsWith('about:') && !u.startsWith('moz-extension:');
+                        if (f === mainFrameRef) {
+                            return !u.startsWith('about:') && !u.startsWith('moz-extension:');
+                        }
+                        if (!u) return false;
+                        return (
+                            !u.startsWith('about:') &&
+                            !u.startsWith('moz-extension:') &&
+                            !u.startsWith('javascript:') &&
+                            !u.startsWith('data:') &&
+                            !u.startsWith('blob:')
+                        );
                     } catch {
                         return false;
                     }
@@ -8801,23 +9003,31 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     const mergedSeen = new Set();
     let totalAlreadyTranslatedHits = 0;
     const activeFrames = [];
-    for (const frame of liveFrames) {
-        try {
-            const scan = await withTranslateStepTimeout(
-                frame.evaluate(domScanEval, activeReversePairs),
-                3500,
-                'dom-scan'
-            );
-            activeFrames.push(frame);
-            totalAlreadyTranslatedHits += Number(scan?.alreadyTranslatedHits || 0);
-            for (const s of scan?.uniqueForeign || []) {
-                if (!mergedSeen.has(s) && mergedUniqueForeign.length < 320) {
-                    mergedSeen.add(s);
-                    mergedUniqueForeign.push(s);
-                }
+    const scanResults = await Promise.all(
+        liveFrames.map(async (frame) => {
+            const isMain = frame === mainFrameRef || frame === targetPage;
+            try {
+                const scan = await withTranslateStepTimeout(
+                    frame.evaluate(domScanEval, activeReversePairs),
+                    isMain ? 3500 : 1500,
+                    'dom-scan'
+                );
+                return { frame, scan };
+            } catch {
+                // Skip cross-origin / stalled / detached frame
+                return null;
             }
-        } catch {
-            // Skip cross-origin / stalled / detached frame
+        })
+    );
+    for (const entry of scanResults) {
+        if (!entry) continue;
+        activeFrames.push(entry.frame);
+        totalAlreadyTranslatedHits += Number(entry.scan?.alreadyTranslatedHits || 0);
+        for (const s of entry.scan?.uniqueForeign || []) {
+            if (!mergedSeen.has(s) && mergedUniqueForeign.length < 320) {
+                mergedSeen.add(s);
+                mergedUniqueForeign.push(s);
+            }
         }
     }
 
@@ -8864,14 +9074,23 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
             return count;
         };
 
-        let restoredCount = 0;
-        for (const frame of activeFrames) {
-            try {
-                restoredCount += Number(
-                    await withTranslateStepTimeout(frame.evaluate(restoreEval, prevState.reversePairs), 3500, 'dom-restore')
-                ) || 0;
-            } catch {}
-        }
+        const restoreCounts = await Promise.all(
+            activeFrames.map(async (frame) => {
+                const isMain = frame === mainFrameRef || frame === targetPage;
+                try {
+                    return Number(
+                        await withTranslateStepTimeout(
+                            frame.evaluate(restoreEval, prevState.reversePairs),
+                            isMain ? 3500 : 1500,
+                            'dom-restore'
+                        )
+                    ) || 0;
+                } catch {
+                    return 0;
+                }
+            })
+        );
+        const restoredCount = restoreCounts.reduce((acc, n) => acc + n, 0);
         prevState.active = false;
         return { ok: true, mode: 'restored', translatedCount: restoredCount, url: currentUrl };
     }
@@ -8977,14 +9196,23 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         return count;
     };
 
-    let replacedNodes = 0;
-    for (const frame of activeFrames) {
-        try {
-            replacedNodes += Number(
-                await withTranslateStepTimeout(frame.evaluate(applyEval, forwardPairs), 3500, 'dom-apply')
-            ) || 0;
-        } catch {}
-    }
+    const applyCounts = await Promise.all(
+        activeFrames.map(async (frame) => {
+            const isMain = frame === mainFrameRef || frame === targetPage;
+            try {
+                return Number(
+                    await withTranslateStepTimeout(
+                        frame.evaluate(applyEval, forwardPairs),
+                        isMain ? 3500 : 1500,
+                        'dom-apply'
+                    )
+                ) || 0;
+            } catch {
+                return 0;
+            }
+        })
+    );
+    const replacedNodes = applyCounts.reduce((acc, n) => acc + n, 0);
 
     session.translatedPages.set(targetPage, {
         url: currentUrl,
@@ -25465,6 +25693,10 @@ export const __serverTestHooks = {
     getCloudProtectedPorts,
     launchLocalBrowserWindowImpl,
     openHttpsSocketViaLocalRelay,
+    parseTranslateProxyUrlSpec,
+    parseMacOsScutilProxyOutput,
+    resolveNeutralSystemProxy,
+    invalidateNeutralSystemProxyCache,
     googleTranslateBatch,
     translateProfileActivePage,
     captureProfilePageDiagnostic,

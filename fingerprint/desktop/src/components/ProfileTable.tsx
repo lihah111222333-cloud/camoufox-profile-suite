@@ -216,9 +216,11 @@ export function ProfileTable({
       const res = await api.translateProfilePage(profileId, "zh-CN");
       const doneText = res.mode === "restored"
         ? (isZh ? "↩ 已还原" : "↩ Restored")
-        : res.translatedCount === 0
-          ? (isZh ? "✓ 已是中文" : "✓ Chinese")
-          : (isZh ? "✓ 已译中文" : "✓ Translated");
+        : res.mode === "empty"
+          ? (isZh ? "⚠ 无网页" : "⚠ Empty")
+          : res.translatedCount === 0
+            ? (isZh ? "✓ 已是中文" : "✓ Chinese")
+            : (isZh ? "✓ 已译中文" : "✓ Translated");
       setTranslateBadge((prev) => ({ ...prev, [profileId]: doneText }));
     } catch {
       setTranslateBadge((prev) => ({ ...prev, [profileId]: isZh ? "⚠ 失败" : "⚠ Failed" }));

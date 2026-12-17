@@ -272,6 +272,38 @@ def shorten_label(text: str, limit: int = 16) -> str:
     return cleaned if len(cleaned) <= limit else f"{cleaned[: limit - 1]}…"
 
 
+def extract_finish_payload(payload, default_label: str):
+    """Extract (label, detail) from an onFinish* payload across PyObjC versions.
+
+    PyObjC 12+ (Python 3.13/3.14) unwraps OC_PythonDictionary back to a native Python
+    dict when invoking Python methods via performSelectorOnMainThread, where
+    hasattr(payload, "objectForKey_") is False. Older PyObjC bridges pass NSDictionary.
+    """
+    label = default_label
+    detail = ""
+    if payload is None:
+        return label, detail
+    try:
+        if isinstance(payload, dict):
+            raw_lbl = payload.get("label")
+            raw_det = payload.get("detail")
+            label = str(raw_lbl).strip() if raw_lbl else default_label
+            detail = str(raw_det).strip() if raw_det else ""
+            return label, detail
+        if hasattr(payload, "objectForKey_"):
+            raw_lbl = payload.objectForKey_("label")
+            raw_det = payload.objectForKey_("detail")
+            label = str(raw_lbl).strip() if raw_lbl else default_label
+            detail = str(raw_det).strip() if raw_det else ""
+            return label, detail
+        text = str(payload).strip()
+        if text:
+            label = text
+    except Exception:
+        pass
+    return label, detail
+
+
 def qr_failure_label(res_json: dict) -> str:
     """Map a bridge RPC response to a *specific* button label (never a blanket "转换失败")."""
     result = res_json.get("result") if isinstance(res_json, dict) else None
@@ -535,7 +567,9 @@ class HudController(Foundation.NSObject):
             self._set_btn_text(self.qr_btn, "⏳ 处理中", (0.96, 0.92, 0.55, 1.0), 11.2, False)
             return
         if time.time() < self.qr_flash_until and self.qr_flash_text:
-            self._set_btn_text(self.qr_btn, self.qr_flash_text, (0.68, 0.99, 0.85, 1.0), 11.2, False)
+            is_err = self.qr_flash_text.startswith(("⚠", "⛔"))
+            fg = (1.0, 0.78, 0.52, 1.0) if is_err else (0.68, 0.99, 0.85, 1.0)
+            self._set_btn_text(self.qr_btn, self.qr_flash_text, fg, 11.2, False)
             return
         self._set_btn_text(self.qr_btn, "📲 转短信", (1.0, 1.0, 1.0, 0.96), 11.5, False)
 
@@ -582,16 +616,7 @@ class HudController(Foundation.NSObject):
         return urllib.request.Request(url, data=body, headers=headers, method="POST")
 
     def onFinishTranslate_(self, payload):
-        label = "✓ 已译中文"
-        detail = ""
-        try:
-            if hasattr(payload, "objectForKey_"):
-                label = str(payload.objectForKey_("label") or label)
-                detail = str(payload.objectForKey_("detail") or "")
-            else:
-                label = str(payload or label)
-        except Exception:
-            label = str(payload or label)
+        label, detail = extract_finish_payload(payload, "✓ 已译中文")
         self.translate_busy = False
         self.translate_started_at = 0.0
         self.translate_flash_text = label
@@ -671,25 +696,22 @@ class HudController(Foundation.NSObject):
                 detail = str(err)
                 print(f"[browser-hud] Translate failed: {err}", file=sys.stderr, flush=True)
             finally:
-                self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "onFinishTranslate:",
-                    {"label": label, "detail": detail},
-                    False,
-                )
+                try:
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "onFinishTranslate:",
+                        {"label": label, "detail": detail},
+                        False,
+                    )
+                except Exception:
+                    self.translate_busy = False
+                    self.translate_started_at = 0.0
+                    self.translate_flash_text = label
+                    self.translate_flash_until = time.time() + 2.4
 
         threading.Thread(target=worker, daemon=True).start()
 
     def onFinishQrToSms_(self, payload):
-        label = "✓ 已转短信"
-        detail = ""
-        try:
-            if hasattr(payload, "objectForKey_"):
-                label = str(payload.objectForKey_("label") or label)
-                detail = str(payload.objectForKey_("detail") or "")
-            else:
-                label = str(payload or label)
-        except Exception:
-            label = str(payload or label)
+        label, detail = extract_finish_payload(payload, "✓ 已转短信")
         self.qr_busy = False
         self.qr_started_at = 0.0
         self.qr_flash_text = label
@@ -765,25 +787,22 @@ class HudController(Foundation.NSObject):
                 qr_detail = str(err)
                 print(f"[browser-hud] QR downgrade failed: {err}", file=sys.stderr, flush=True)
             finally:
-                self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "onFinishQrToSms:",
-                    {"label": label, "detail": qr_detail},
-                    False,
-                )
+                try:
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "onFinishQrToSms:",
+                        {"label": label, "detail": qr_detail},
+                        False,
+                    )
+                except Exception:
+                    self.qr_busy = False
+                    self.qr_started_at = 0.0
+                    self.qr_flash_text = label
+                    self.qr_flash_until = time.time() + 2.2
 
         threading.Thread(target=worker, daemon=True).start()
 
     def onFinishDiagnostic_(self, payload):
-        label = "✓ 已上报"
-        detail = ""
-        try:
-            if hasattr(payload, "objectForKey_"):
-                label = str(payload.objectForKey_("label") or label)
-                detail = str(payload.objectForKey_("detail") or "")
-            else:
-                label = str(payload or label)
-        except Exception:
-            label = str(payload or label)
+        label, detail = extract_finish_payload(payload, "✓ 已上报")
         self.diag_busy = False
         self.diag_started_at = 0.0
         self.diag_flash_text = label
@@ -897,11 +916,17 @@ class HudController(Foundation.NSObject):
                 detail = str(err)
                 print(f"[browser-hud] Diagnostic failed: {err}", file=sys.stderr, flush=True)
             finally:
-                self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "onFinishDiagnostic:",
-                    {"label": label, "detail": detail},
-                    False,
-                )
+                try:
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "onFinishDiagnostic:",
+                        {"label": label, "detail": detail},
+                        False,
+                    )
+                except Exception:
+                    self.diag_busy = False
+                    self.diag_started_at = 0.0
+                    self.diag_flash_text = label
+                    self.diag_flash_until = time.time() + 3.2
 
         threading.Thread(target=worker, daemon=True).start()
 

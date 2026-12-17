@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -710,5 +711,138 @@ test('Translate relay: supports SOCKS5 local relay, fails fast on closed socket,
     assert.match(hudSrc, /urllib\.request\.ProxyHandler\(\{\}\)/);
     assert.match(hudSrc, /DEFAULT_TRANSLATE_RPC_TIMEOUT = 35\.0/);
     assert.match(hudSrc, /def translate_result_label\(/);
+    assert.match(hudSrc, /def extract_finish_payload\(/);
     assert.match(hudSrc, /X-Camoufox-Internal-Token/);
+
+    // 4. PyObjC 12+ (Python 3.13/3.14) unwraps dict payloads back to native Python dict where hasattr(payload, "objectForKey_") is False.
+    const pyProbe = `
+import json, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+start = src.index("DEFAULT_QR_RPC_TIMEOUT")
+end = src.index("class DraggableHudView")
+ns = {"json": json, "os": __import__("os"), "sys": sys}
+exec(src[start:end], ns)
+fn = ns["extract_finish_payload"]
+class FakeNSDict:
+    def __init__(self, d): self._d = d
+    def objectForKey_(self, k): return self._d.get(k)
+out = {
+    "native_dict": list(fn({"label": "⚠ 翻译超时", "detail": "RPC 超时（35s）"}, "✓ 已译中文")),
+    "ns_dict": list(fn(FakeNSDict({"label": "✓ 已译中文", "detail": "ok"}), "⚠ 翻译失败")),
+    "empty_dict": list(fn({}, "✓ 已转短信")),
+    "none_val": list(fn(None, "✓ 已上报")),
+    "plain_str": list(fn("↩ 已还原", "✓ 已译中文")),
+}
+print(json.dumps(out, ensure_ascii=False))
+`;
+    const pyOut = JSON.parse(execFileSync('python3', ['-c', pyProbe, path.resolve('desktop/browser-hud.py')], { encoding: 'utf8' }).trim());
+    assert.deepEqual(pyOut.native_dict, ['⚠ 翻译超时', 'RPC 超时（35s）']);
+    assert.deepEqual(pyOut.ns_dict, ['✓ 已译中文', 'ok']);
+    assert.deepEqual(pyOut.empty_dict, ['✓ 已转短信', '']);
+    assert.deepEqual(pyOut.none_val, ['✓ 已上报', '']);
+    assert.deepEqual(pyOut.plain_str, ['↩ 已还原', '']);
+    execFileSync('python3', ['-m', 'py_compile', path.resolve('desktop/browser-hud.py')], { stdio: 'ignore' });
+});
+
+test('P0 #18: Neutral system proxy parsing (scutil --proxy + env) and empty/sandboxed iframe fast skip in translateProfileActivePage', async () => {
+    const scutilHttpsSample = [
+        '<dictionary> {',
+        '  HTTPEnable : 1',
+        '  HTTPPort : 1082',
+        '  HTTPProxy : 127.0.0.1',
+        '  HTTPSEnable : 1',
+        '  HTTPSPort : 1082',
+        '  HTTPSProxy : 127.0.0.1',
+        '  SOCKSEnable : 0',
+        '}'
+    ].join('\n');
+    assert.deepEqual(H.parseMacOsScutilProxyOutput(scutilHttpsSample), {
+        host: '127.0.0.1',
+        port: 1082,
+        kind: 'http',
+        auth: null
+    });
+
+    const scutilSocksOnly = [
+        '<dictionary> {',
+        '  HTTPEnable : 0',
+        '  HTTPSEnable : 0',
+        '  SOCKSEnable : 1',
+        '  SOCKSPort : 1080',
+        '  SOCKSProxy : 127.0.0.1',
+        '}'
+    ].join('\n');
+    assert.deepEqual(H.parseMacOsScutilProxyOutput(scutilSocksOnly), {
+        host: '127.0.0.1',
+        port: 1080,
+        kind: 'socks5',
+        auth: null
+    });
+
+    const scutilDisabled = '<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}';
+    assert.equal(H.parseMacOsScutilProxyOutput(scutilDisabled), null);
+
+    assert.deepEqual(
+        await H.resolveNeutralSystemProxy({
+            env: { HTTPS_PROXY: 'http://user:pass@127.0.0.1:7890' },
+            platform: 'linux'
+        }),
+        { host: '127.0.0.1', port: 7890, kind: 'http', auth: 'user:pass' }
+    );
+    assert.equal(
+        await H.resolveNeutralSystemProxy({
+            env: { CAMOUFOX_TRANSLATE_PROXY: 'direct', HTTPS_PROXY: 'http://127.0.0.1:7890' },
+            platform: 'darwin'
+        }),
+        null
+    );
+
+    // Empty-URL / javascript: / blob: child iframes must be skipped immediately without invoking evaluate() or stalling 3.5s per frame!
+    let hungFrameEvaluated = 0;
+    const makeHungSpecialFrame = (u) => ({
+        url: () => u,
+        isDetached: () => false,
+        evaluate: () => {
+            hungFrameEvaluated += 1;
+            return new Promise(() => {});
+        }
+    });
+    const mainCjkFrame = {
+        url: () => 'https://chatgpt.com/settings/account',
+        isDetached: () => false,
+        async evaluate(fn) {
+            const src = Function.prototype.toString.call(fn);
+            if (src.includes('visibilityState')) return { visible: true, focused: true };
+            return { uniqueForeign: [], alreadyTranslatedHits: 0 };
+        }
+    };
+    const fakePage = {
+        url: () => 'https://chatgpt.com/settings/account',
+        evaluate: (fn, arg) => mainCjkFrame.evaluate(fn, arg),
+        mainFrame: () => mainCjkFrame,
+        frames: () => [
+            mainCjkFrame,
+            makeHungSpecialFrame(''),
+            makeHungSpecialFrame('about:blank'),
+            makeHungSpecialFrame('javascript:void(0)'),
+            makeHungSpecialFrame('blob:https://chatgpt.com/1234')
+        ]
+    };
+    const profId = 'prof-translate-fast-frames';
+    H.activeLocalProcesses.set(profId, {
+        pid: process.pid,
+        closing: false,
+        pwContext: { pages: () => [fakePage] }
+    });
+    try {
+        const t0 = Date.now();
+        const res = await H.translateProfileActivePage(H.loadState(), { profileId: profId });
+        const elapsed = Date.now() - t0;
+        assert.equal(res.ok, true);
+        assert.equal(res.mode, 'already_zh');
+        assert.equal(hungFrameEvaluated, 0, 'empty/javascript/blob child iframes must not be evaluated');
+        assert.ok(elapsed < 500, `expected <500ms without iframe timeouts, took ${elapsed}ms`);
+    } finally {
+        H.activeLocalProcesses.delete(profId);
+    }
 });
