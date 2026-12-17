@@ -6,6 +6,13 @@
 //       auth_success 则回读资格；要求密码则停手报人工（账本无密码）
 import fs from 'node:fs';
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
+
+// 优先使用自动二维码 + SMS 发码验证；需要人工扫码时设 ANTIGRAVITY_VALIDATE_MODE=manual。
+if (process.env.ANTIGRAVITY_VALIDATE_MODE !== 'manual') {
+    const { spawnSync } = await import('node:child_process');
+    const child = spawnSync(process.execPath, [ROOT + '/ops/scripts/antigravity-validate-qr.mjs'], { stdio: 'inherit', env: process.env });
+    process.exit(child.status ?? 1);
+}
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 const EMAIL = String(process.env.V_EMAIL || '').trim();
 if (!EMAIL) { console.error('用法: V_EMAIL=xxx@gmail.com node ops/scripts/antigravity-validate.mjs'); process.exit(2); }

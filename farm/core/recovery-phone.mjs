@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { isPhoneBlocked } from './phone-dedupe.mjs';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
@@ -106,9 +107,10 @@ export async function allocateFreshNumber(log = () => {}) {
         const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
         // 已经绑成某个账号「恢复手机号」的号码专号专用，不再分配给别的账号
         const reserved = recoveryPhones().has(String(lease.phone));
-        safeLog('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : ''));
-        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : 'ok' });
-        if (!stale && !reserved) return lease;
+        const blocked = isPhoneBlocked(lease.phone);
+        safeLog('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : '') + (blocked ? ' | 历史 Google 拒绝/使用过多，排除' : ''));
+        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : blocked ? 'skipped-blocked' : 'ok' });
+        if (!stale && !reserved && !blocked) return lease;
         await releaseNumber(lease, 'cancelled', safeLog);
     }
     safeLog('  连续 ' + tries + ' 次未取到符合 48h 来件与专号去重规则的可用号码（fail-closed）');

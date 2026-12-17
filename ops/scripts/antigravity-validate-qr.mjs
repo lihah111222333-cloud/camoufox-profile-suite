@@ -104,11 +104,13 @@ function selectAntigravitySmsDevices({
 
     const localUsage = new Map();
     const badDevs = new Set();
+    const deliveredDevs = new Set();
     for (const x of (Array.isArray(recentItems) ? recentItems : [])) {
         if (!x || typeof x !== 'object') continue;
         const key = String(x.device_number || x.sys_device_uid || '');
         if (!key) continue;
         localUsage.set(key, (localUsage.get(key) || 0) + 1);
+        if (String(x.status || x.taskStatus || '').toLowerCase() === 'delivered') deliveredDevs.add(key);
         if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
     }
 
@@ -255,7 +257,12 @@ function selectAntigravitySmsDevices({
         return Math.random() - 0.5;
     });
     const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
-    const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
+    const deliveredFirst = usable.filter((x) => !pref.includes(x) && devKeysOf(x).some((k) => deliveredDevs.has(k)));
+    const ordered = [
+        ...pref,
+        ...deliveredFirst,
+        ...usable.filter((x) => !pref.includes(x) && !deliveredFirst.includes(x)),
+    ];
     return { ordered, serverUsage, verifiedCountOf, keyOf, country, preferred, devWindowHours, devVerifyLimit };
 }
 
@@ -334,7 +341,7 @@ try {
             const exitSn = vaultExitSn || tok.exit || '';
             let tunnels = [];
             for (let i = 0; i < 6 && !tunnels.length; i += 1) {
-                tunnels = (await jsonFetch(EDGE + '/api/v1/frontend/tunnels?limit=400'))?.items || [];
+                tunnels = (await jsonFetch(EDGE + '/api/v1/frontend/tunnels?limit=1000'))?.items || [];
                 if (!tunnels.length) await sleep(3000);
             }
             let t = tunnels.find((x) => x.sn === exitSn);
@@ -344,7 +351,7 @@ try {
             }
             if (!t || !t.scanner_entry) { console.error('账号出口不可用: ' + (exitSn || '(空)')); process.exitCode = 3; return; }
             const proxy = t.scanner_entry.replace('socks5h://', 'socks5://');
-            const exitIp = (await curl(['-s', '--max-time', '10', '-x', proxy, 'https://api.ipify.org'])).trim();
+            const exitIp = (await curl(['-s', '--max-time', '10', '-x', t.scanner_entry, 'https://api.ipify.org'])).trim();
 
             const profilesDir = ctx?.profileDir ? path.dirname(ctx.profileDir) : resolveAccountProfilesDir();
             const vaultPrimaryDev = String(ctx?.account?.primary_device_id || ctx?.account?.primaryDeviceId || ctx?.account?.device?.primaryNativeProfileId || '').trim();
@@ -390,7 +397,8 @@ try {
             let nativeId = targetNativeId || ACCT_PROFILE_ID;
             let sendLock = null;
             try {
-                if (!tok.access_token && tok.refresh_token) {
+                const nowSec = Math.floor(Date.now() / 1000);
+                if (tok.refresh_token && (!tok.access_token || (Number(tok.expires_at || 0) > 0 && Number(tok.expires_at) <= nowSec + 60))) {
                     const refreshed = await AO.refreshAccessToken({ refreshToken: tok.refresh_token, proxy: apiProxy });
                     tok = {
                         ...tok,
@@ -466,10 +474,16 @@ try {
                 }
                 if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) throw new Error('不是预期的验证选择页: ' + info.path);
                 const scan = pa.getByText('Scan QR code', { exact: false }).first();
-                if (!(await scan.count().catch(() => 0))) throw new Error('找不到 Scan QR code');
-                await scan.click().catch(() => {});
-                log('已点 Scan QR code');
-                await pa.waitForTimeout(7000);
+                const atQr = /challenge\/iap\/qrcode/i.test(info.path);
+                if (await scan.count().catch(() => 0)) {
+                    await scan.click().catch(() => {});
+                    log('已点 Scan QR code');
+                    await pa.waitForTimeout(7000);
+                } else if (atQr) {
+                    log('已在二维码页，直接提取二维码');
+                } else {
+                    throw new Error('找不到 Scan QR code');
+                }
                 const qrUrl = await QR.waitForQr(pa, { log });
                 if (!qrUrl) throw new Error('没有解出验证二维码');
                 log('二维码已解出，准备用浏览器 B 打开');
@@ -495,6 +509,17 @@ try {
                 const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));
                 const du = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000');
                 const recent = (await jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300')) || {};
+                // SMS 设备国家默认跟随账号出口国家；可用 AG_SIM_COUNTRY 显式覆盖。
+                let smsCountry = String(process.env.AG_SIM_COUNTRY || '').trim().toUpperCase();
+                if (!smsCountry) {
+                    smsCountry = String(ctx?.account?.exit?.country || ctx?.account?.exitCountry || '').trim().toUpperCase();
+                    if (!smsCountry) {
+                        const meta = await AP.exitMeta(exitIp);
+                        smsCountry = String(meta?.country || 'VN').trim().toUpperCase();
+                    }
+                }
+                if (!/^[A-Z]{2}$/.test(smsCountry)) smsCountry = 'VN';
+                const smsEnv = { ...process.env, AG_SIM_COUNTRY: smsCountry };
                 let devs = [];
                 for (let attempt = 1; attempt <= 6; attempt += 1) {
                     const sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400');
@@ -507,6 +532,7 @@ try {
                     devs,
                     duItems: du && Array.isArray(du.items) ? du.items : [],
                     recentItems: recent.items || recent.tasks || [],
+                    env: smsEnv,
                 });
                 if (serverUsage.size) log('服务端设备验证用量 ' + serverUsage.size + ' 个键（窗口 ' + hours + 'h，7d 成功验证上限 ' + devVerifyLimit + ' 次）');
                 log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额与 7d>=' + devVerifyLimit + ' 验证设备已排除，优先 ' + preferred.join(',') + '）');

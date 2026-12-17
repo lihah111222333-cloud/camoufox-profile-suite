@@ -1109,7 +1109,7 @@ async function guardAndAdoptExitIpDrift(idx, exit, newIp) {
 }
 
 async function runOne(idx, exit) {
-  let A = null, B = null;
+  let A = null, B = null, pb = null;
   let acctProfileId = null;  // 账号专属 profileId（acct-…）；finally 里导出登录态要用
   let acctEmail = '';        // 账号邮箱；finally 里同步设备快照与未落账 phoneUsage 要用
   let exportWanted = false;  // 只有走到 2FA 之后的号才导出登录态（没建成的号导出的是空壳）
@@ -1261,9 +1261,38 @@ async function runOne(idx, exit) {
     await gate('5-2FA', { email, totpSecret: totp || '' });
     exportWanted = true;
 
-    // RECEIVE_UPLEVEL=1：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，再优雅收尾
+    // Gmail upleveling：优先收码；收码不过再尝试扫码/一次性链接发 SMS，最多两次。
+    const runQrUplevel = async (maxAttempts = 2) => {
+      const QRm = await import(ROOT + '/farm/core/qr-verify.mjs');
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await pa.waitForTimeout(12000);
+        const curPath = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+        if (/mail\/u\//.test(curPath)) return { ok: true, via: 'qr', alreadyInbox: true };
+        const qrOpt = pa.getByText('Scan QR code', { exact: false }).first();
+        if (await qrOpt.count().catch(() => 0)) { await qrOpt.click().catch(() => {}); await pa.waitForTimeout(6000); }
+        const uurl = await QRm.waitForQr(pa, { log });
+        if (!uurl) { log('#' + idx + ' upleveling QR 第 ' + attempt + ' 次没取到 URL'); continue; }
+        try { if (B) await B.stop(); } catch { /* ignore */ }
+        B = await createAndStartProfile('bsmsU' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...PROFILE_OPTS, headless: B_HEADLESS });
+        pb = await B.getPage();
+        const g2 = await passGateBySms(pb, uurl, { label: 'upleveling-' + attempt, exitIp: ip, pageA: pa, advanceRe: /uplevelingstep|challenge\/iap/, account: email });
+        if (!g2.ok) log('#' + idx + ' upleveling QR 第 ' + attempt + ' 次短信未过: ' + g2.reason);
+        const advanced2 = await QRm.waitForPhoneScan(pa, { log, blockedRe: /uplevelingstep|challenge\/iap|termsofservice/, shotPath: '/tmp/uplevel_final.png' });
+        log('#' + idx + ' upleveling QR 第 ' + attempt + ' 次推进: ' + (advanced2 || '超时'));
+        if (advanced2) return { ok: true, via: 'qr' };
+      }
+      return { ok: false, reason: 'qr-2-failed' };
+    };
+
+    // RECEIVE_UPLEVEL=1：绑定 2FA 后仍在同一账号窗口；先收码，失败后再扫码两次。
     if (process.env.RECEIVE_UPLEVEL === '1') {
-      const up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
+      let up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
+      if (!up.ok) {
+        log('#' + idx + ' Gmail upleveling 收码未过，回退到扫码发 SMS 两次');
+        const qrUp = await runQrUplevel(2);
+        if (qrUp.ok) up = qrUp;
+      }
       // RECOVERY_PHONE=1：号建成后，从号池取一个和出口同运营商的号绑成恢复手机号（只发一次验证码，风控页即停）
       let rec = null;
       if (up.ok && process.env.RECOVERY_PHONE === '1') {
@@ -1271,7 +1300,7 @@ async function runOne(idx, exit) {
         catch (e) { rec = { ok: false, result: 'error', error: String((e && e.message) || e).slice(0, 160) }; }
         log('#' + idx + ' === 恢复手机号 ' + ((rec && rec.ok) ? '已绑定 ✅ ' + (rec.phone || '') : '未绑定: ' + ((rec && rec.result) || '')) + ' ===');
       }
-      appendLedgerRow({ email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, recoveryPhone: (rec && rec.phone) || '', recoveryPhoneDevice: (rec && rec.deviceId) || '', recoveryPhoneCarrier: (rec && rec.carrier) || '', recoveryPhoneResult: (rec && rec.result) || '', identity, ms: Date.now() - started });
+      appendLedgerRow({ email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? (up.via === 'qr' ? 'sms-dpv+qr' : 'sms-dpv+pool-receive-code') : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, recoveryPhone: (rec && rec.phone) || '', recoveryPhoneDevice: (rec && rec.deviceId) || '', recoveryPhoneCarrier: (rec && rec.carrier) || '', recoveryPhoneResult: (rec && rec.result) || '', identity, ms: Date.now() - started });
       // 凭据硬闸门：号建好后立刻把密码/2FA 同步进权威源，并回读校验
       try {
         CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
@@ -1286,7 +1315,7 @@ async function runOne(idx, exit) {
         exit,
         stage: 'final',
         gmailOk: up.ok,
-        via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv',
+        via: up.ok ? (up.via === 'qr' ? 'sms-dpv+qr' : 'sms-dpv+pool-receive-code') : 'sms-dpv',
         profileId: A.profileId || profileId,
         recoveryPhone: (rec && rec.phone) || '',
         recoveryPhoneDevice: (rec && rec.deviceId) || '',
@@ -1296,7 +1325,7 @@ async function runOne(idx, exit) {
         eventDetail: { uplevelOk: Boolean(up && up.ok), uplevelReason: (up && up.reason) || '' },
         ms: Date.now() - started,
       });
-      log('#' + idx + ' === ' + email + ' 收码过 upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' ===');
+      log('#' + idx + ' === ' + email + ' upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' (' + (up.via || 'receive') + ') ===');
       if (process.env.HOLD_AFTER_DONE === '1') {
         // 跑完不关浏览器：先把登录态落盘并导出，再停在当前页；退出指令到了才交回 finally 优雅收尾
         try { await AP.saveLoginState(A, { page: pa, profilesDir: ACCT_STATE_DIR }).catch(() => null); } catch { /* ignore */ }

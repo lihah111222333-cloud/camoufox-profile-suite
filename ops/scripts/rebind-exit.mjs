@@ -38,8 +38,11 @@ const TOKENS_FILE = resolveFarmStateFile('antigravity-tokens.jsonl');
 const EMAIL = normEmail(process.env.V_EMAIL || '');
 const APPLY = process.argv.includes('--apply');
 const FORCE = process.argv.includes('--force');
+const ALLOW_COUNTRY = process.env.REBIND_ALLOW_COUNTRY === '1';
 const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => res(s)); p.on('error', () => res('')); });
 const AP = await import(new URL('../../farm/core/account-profile.mjs', import.meta.url).href);
+const { isVaultServerMode } = await import(new URL('../../farm/core/vault-session.mjs', import.meta.url).href);
+const { pushOrEnqueueIngest } = await import(new URL('../../farm/core/vault-outbox.mjs', import.meta.url).href);
 if (!EMAIL) { log('用法: V_EMAIL=xxx node ops/scripts/rebind-exit.mjs [--apply] [--force]'); process.exit(2); }
 if (!fs.existsSync(LEDGER)) { log('账本文件不存在: ' + LEDGER); process.exit(2); }
 
@@ -68,7 +71,7 @@ log('账号 ' + EMAIL + ' | 建号隧道 ' + acct.exit + ' / ' + acct.exitIp + '
 
 let items = [];
 for (let i = 0; i < 8 && !items.length; i += 1) {
-  try { items = JSON.parse(await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400'])).items || []; } catch { /* retry */ }
+  try { items = JSON.parse(await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=1000'])).items || []; } catch { /* retry */ }
   if (!items.length) await sleep(8000);
 }
 if (!items.length) { log('隧道列表取不到'); process.exit(1); }
@@ -124,15 +127,19 @@ for (const t of cands.slice(0, 40)) {
   const meta = await AP.exitMeta(a);
   if (!meta) continue;
   const sameCity = String(meta.city).toLowerCase() === want.city.toLowerCase() && String(meta.country).toLowerCase() === want.country.toLowerCase();
+  const sameCountry = String(meta.country).toLowerCase() === want.country.toLowerCase();
   const sameOrg = sameCity && String(meta.org).toLowerCase() === want.org.toLowerCase();
-  log('  ' + (sameCity ? ('候选' + (sameOrg ? '(同运营商)' : '(同城不同运营商)')) : '不符') + ' ' + t.sn + ' → ' + a + ' | ' + meta.org + ' / ' + meta.city);
-  if (sameCity) { ok.push({ sn: t.sn, ip: a, ...meta, sameOrg }); if (ok.length >= 6) break; }
+  const tag = sameCity ? ('候选' + (sameOrg ? '(同运营商)' : '(同城不同运营商)')) : (ALLOW_COUNTRY && sameCountry ? '候选(同国家不同城市)' : '不符');
+  log('  ' + tag + ' ' + t.sn + ' → ' + a + ' | ' + meta.org + ' / ' + meta.city);
+  if (sameCity || (ALLOW_COUNTRY && sameCountry)) { ok.push({ sn: t.sn, ip: a, ...meta, sameOrg, sameCity }); if (ok.length >= 6) break; }
 }
-if (!ok.length) { log('没有找到同城市可用出口，不换'); process.exit(4); }
-ok.sort((a, b) => Number(Boolean(b.sameOrg)) - Number(Boolean(a.sameOrg)));
+if (!ok.length) { log('没有找到可用出口，不换'); process.exit(4); }
+ok.sort((a, b) => Number(Boolean(b.sameCity)) - Number(Boolean(a.sameCity)) || Number(Boolean(b.sameOrg)) - Number(Boolean(a.sameOrg)));
 if (!APPLY) { log('以上为候选（未改账本）。确认换就加 --apply，会取第一条（同运营商优先）'); process.exit(0); }
 const pick = ok[0];
-fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: EMAIL, event: 'exit-rebind', exit: pick.sn, exitIp: pick.ip, exitOrg: pick.org, exitCity: pick.city, exitRegion: pick.region, exitCountry: pick.country, prevExit: acct.exit, prevIp: acct.exitIp, prevOrg: want.org, prevCity: want.city, note: '原隧道失联' + (lostH !== null ? ' ' + lostH.toFixed(1) + ' 小时' : '') + '，人工决定换同城市出口（同运营商优先）' }) + '\n', { mode: 0o600 });
+const nowIso = new Date().toISOString();
+const rebindNote = '原隧道失联' + (lostH !== null ? ' ' + lostH.toFixed(1) + ' 小时' : '') + (pick.sameCity ? '，人工决定换同城市出口（同运营商优先）' : '，人工决定换同国家出口');
+fs.appendFileSync(LEDGER, JSON.stringify({ ts: nowIso, email: EMAIL, event: 'exit-rebind', exit: pick.sn, exitIp: pick.ip, exitOrg: pick.org, exitCity: pick.city, exitRegion: pick.region, exitCountry: pick.country, prevExit: acct.exit, prevIp: acct.exitIp, prevOrg: want.org, prevCity: want.city, note: rebindNote }) + '\n', { mode: 0o600 });
 // 同步最新 Antigravity token 的 exit，后续验证/OAuth 才能按新隧道打开。
 try {
   if (fs.existsSync(TOKENS_FILE)) {
@@ -150,6 +157,43 @@ try {
     }
   }
 } catch (e) { log('同步 Antigravity token exit 失败: ' + String((e && e.message) || e).slice(0, 120)); }
+// 同步 Account Vault 出口字段，避免验证脚本仍读取旧隧道。
+if (isVaultServerMode()) {
+  try {
+    const res = await pushOrEnqueueIngest({
+      email: EMAIL,
+      acctId: AP.profileIdForAccount(EMAIL),
+      accountPatch: {
+        exitSn: pick.sn,
+        exitIp: pick.ip || undefined,
+        exitOrg: pick.org || undefined,
+        exitCity: pick.city || undefined,
+        exitCountry: pick.country || undefined,
+        tunnelLost: false,
+      },
+      events: [{
+        ts: nowIso,
+        eventType: 'exit-rebind',
+        actor: 'rebind-exit',
+        payload: {
+          exit: pick.sn,
+          exitIp: pick.ip,
+          exitOrg: pick.org,
+          exitCity: pick.city,
+          exitRegion: pick.region,
+          exitCountry: pick.country,
+          prevExit: acct.exit,
+          prevIp: acct.exitIp,
+          prevOrg: want.org,
+          prevCity: want.city,
+          note: rebindNote,
+        },
+      }],
+    }, { log });
+    if (res && res.pushed) log('已同步 Account Vault 出口 → ' + pick.sn);
+    else log('Account Vault 出口同步未立即落盘（状态: ' + JSON.stringify({ pushed: Boolean(res?.pushed), queued: Boolean(res?.queued), error: res?.error || null }) + '）');
+  } catch (e) { log('同步 Account Vault 出口失败: ' + String((e && e.message) || e).slice(0, 140)); }
+}
 let lostChanged = false;
 for (const k of Object.keys(lost)) {
   if (normEmail(k) === EMAIL) {
