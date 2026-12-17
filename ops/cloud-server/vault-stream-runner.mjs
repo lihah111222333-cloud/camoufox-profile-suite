@@ -1560,7 +1560,18 @@ export function createVaultStreamRunner({
                     proxy = exitInfo?.proxy || null;
                     exitSn = exitInfo?.exitSn || account.exitSn || null;
                     exitIp = exitInfo?.exitIp || account.exitIp || null;
-                    exitCountry = normalizeIsoCountryCode(account.exitCountry) || extractExpectedCountryFromSpec(profileSpec, account);
+                    exitCountry = normalizeIsoCountryCode(exitInfo?.exitCountry || account.exitCountry)
+                        || extractExpectedCountryFromSpec(profileSpec, account);
+                    if (exitIp || exitCountry) {
+                        proxyGeo = {
+                            ip: exitIp ? String(exitIp).trim() : null,
+                            country: exitCountry || null,
+                            timezone: exitInfo?.timezone ? String(exitInfo.timezone).trim() : null,
+                            city: (exitInfo?.exitCity || account.exitCity) ? String(exitInfo?.exitCity || account.exitCity).trim() : null,
+                            region: null,
+                            org: (exitInfo?.exitOrg || account.exitOrg) ? String(exitInfo?.exitOrg || account.exitOrg).trim() : null
+                        };
+                    }
 
                     if (disableDirectEgress && !proxy) {
                         throw makeVaultError('禁止直连出口：该账号未配置可用代理出口', 409, 'vault_proxy_required');

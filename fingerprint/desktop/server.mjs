@@ -18579,6 +18579,25 @@ function parseVaultProxyForNetd(rawProxy) {
     };
 }
 
+function normalizeVaultIanaTimezone(rawTz) {
+    if (typeof rawTz !== 'string') return null;
+    const trimmed = rawTz.trim();
+    if (!trimmed || trimmed.length > 64) return null;
+    // Require regional IANA format (Area/Location[/Sublocation]) and reject synthetic Etc/* / bare UTC aliases
+    if (!/^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)+$/.test(trimmed) || /^Etc\//i.test(trimmed)) {
+        return null;
+    }
+    try {
+        const canonical = Intl.DateTimeFormat('en-US', { timeZone: trimmed }).resolvedOptions().timeZone;
+        if (!canonical || /^Etc\//i.test(canonical) || !canonical.includes('/')) return null;
+        // Return the caller's valid modern IANA identifier (e.g. 'Asia/Ho_Chi_Minh', 'Asia/Kolkata', 'Europe/Kyiv')
+        // rather than ICU's legacy CLDR alias ('Asia/Saigon', 'Asia/Calcutta', 'Europe/Kiev').
+        return trimmed;
+    } catch {
+        return null;
+    }
+}
+
 function normalizeVaultProxyGeoHint(rawGeo) {
     if (!isPlainObjectVault(rawGeo)) return null;
     const ip = typeof rawGeo.ip === 'string' && rawGeo.ip.trim() && net.isIP(rawGeo.ip.trim())
@@ -18586,12 +18605,18 @@ function normalizeVaultProxyGeoHint(rawGeo) {
         : null;
     const rawCountry = typeof rawGeo.country === 'string' ? rawGeo.country.trim().toUpperCase() : '';
     const country = /^[A-Z]{2}$/.test(rawCountry) ? rawCountry : null;
-    const timezone = typeof rawGeo.timezone === 'string' && rawGeo.timezone.trim()
-        ? rawGeo.timezone.trim()
-        : null;
+    const timezone = normalizeVaultIanaTimezone(rawGeo.timezone);
     const lat = Number(rawGeo.latitude ?? rawGeo.lat);
     const lon = Number(rawGeo.longitude ?? rawGeo.lon ?? rawGeo.lng);
-    const hasCoords = Number.isFinite(lat) && Number.isFinite(lon) && (lat !== 0 || lon !== 0);
+    const hasCoords = (
+        Number.isFinite(lat)
+        && Number.isFinite(lon)
+        && lat >= -90
+        && lat <= 90
+        && lon >= -180
+        && lon <= 180
+        && (lat !== 0 || lon !== 0)
+    );
     const city = typeof rawGeo.city === 'string' && rawGeo.city.trim() ? rawGeo.city.trim() : null;
     const region = typeof rawGeo.region === 'string' && rawGeo.region.trim() ? rawGeo.region.trim() : null;
     const org = typeof rawGeo.org === 'string' && rawGeo.org.trim() ? rawGeo.org.trim() : null;
@@ -18612,7 +18637,9 @@ function normalizeVaultProxyGeoHint(rawGeo) {
 async function resolveVaultEffectiveExitGeo({
     effectiveProxy = null,
     proxyGeoHint = null,
-    skipNetworkProbe = false
+    skipNetworkProbe = false,
+    probeFn = null,
+    mmdbFn = null
 } = {}) {
     const parsedProxy = parseVaultProxyForNetd(effectiveProxy);
     const hint = normalizeVaultProxyGeoHint(proxyGeoHint);
@@ -18627,18 +18654,28 @@ async function resolveVaultEffectiveExitGeo({
     const region = hint?.region || null;
     const org = hint?.org || null;
 
-    if (parsedProxy && !skipNetworkProbe && (!ip || !country || !timezone)) {
+    const effectiveProbeFn = typeof probeFn === 'function' ? probeFn : probeExitThroughProxy;
+    const effectiveMmdbFn = typeof mmdbFn === 'function' ? mmdbFn : lookupIpInLocalMmdb;
+
+    if (parsedProxy && (!skipNetworkProbe || typeof probeFn === 'function') && (!ip || !country || !timezone)) {
         try {
-            const probed = await probeExitThroughProxy(parsedProxy, 6);
+            const probed = await effectiveProbeFn(parsedProxy, 6);
             if (probed?.ip && net.isIP(String(probed.ip).trim())) {
-                ip = String(probed.ip).trim();
+                const probedIp = String(probed.ip).trim();
+                if (ip && ip !== probedIp) {
+                    // Exit IP rotated since hint was cached: discard old IP's timezone & coordinates
+                    timezone = null;
+                    latitude = null;
+                    longitude = null;
+                }
+                ip = probedIp;
             }
-            if (!country && probed?.country) {
+            if (probed?.country) {
                 const normC = String(probed.country).trim().toUpperCase();
                 if (/^[A-Z]{2}$/.test(normC)) country = normC;
             }
             if (!timezone && probed?.timezone) {
-                timezone = String(probed.timezone).trim() || null;
+                timezone = normalizeVaultIanaTimezone(probed.timezone);
             }
         } catch {
             // Best-effort live probe; fall through to local MMDB lookup if exit IP is known
@@ -18647,18 +18684,29 @@ async function resolveVaultEffectiveExitGeo({
 
     if (ip && (!country || !timezone || latitude === null || longitude === null)) {
         try {
-            const mmdbGeo = await lookupIpInLocalMmdb(ip);
+            const mmdbGeo = await effectiveMmdbFn(ip);
             if (mmdbGeo) {
                 if (!country && mmdbGeo.country) {
                     const normC = String(mmdbGeo.country).trim().toUpperCase();
                     if (/^[A-Z]{2}$/.test(normC)) country = normC;
                 }
                 if (!timezone && mmdbGeo.timezone) {
-                    timezone = String(mmdbGeo.timezone).trim() || null;
+                    timezone = normalizeVaultIanaTimezone(mmdbGeo.timezone);
                 }
-                if ((latitude === null || longitude === null) && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
-                    latitude = mmdbGeo.latitude;
-                    longitude = mmdbGeo.longitude;
+                const mLat = Number(mmdbGeo.latitude);
+                const mLon = Number(mmdbGeo.longitude);
+                if (
+                    (latitude === null || longitude === null)
+                    && Number.isFinite(mLat)
+                    && Number.isFinite(mLon)
+                    && mLat >= -90
+                    && mLat <= 90
+                    && mLon >= -180
+                    && mLon <= 180
+                    && (mLat !== 0 || mLon !== 0)
+                ) {
+                    latitude = mLat;
+                    longitude = mLon;
                 }
             }
         } catch {
@@ -18671,7 +18719,7 @@ async function resolveVaultEffectiveExitGeo({
     }
     if (!timezone && country) {
         const countryGeo = resolveCountryGeoProfile(country, null);
-        if (countryGeo?.timeZone) timezone = countryGeo.timeZone;
+        if (countryGeo?.timeZone) timezone = normalizeVaultIanaTimezone(countryGeo.timeZone) || countryGeo.timeZone;
     }
 
     if (!ip && !country && !timezone && (latitude === null || longitude === null)) {
@@ -18703,7 +18751,9 @@ async function startVaultSessionNetworkEngine({
     profileLabel,
     effectiveProxy,
     proxyGeo = null,
-    onNetAnomaly = null
+    cloudSession = false,
+    onNetAnomaly = null,
+    resolveNetConfigFn = null
 } = {}) {
     const parsedProxy = parseVaultProxyForNetd(effectiveProxy);
     if (!parsedProxy) return null;
@@ -18713,6 +18763,7 @@ async function startVaultSessionNetworkEngine({
         return null;
     }
 
+    const safeLabel = sanitizeTelemetryProfileName(profileLabel || deviceId);
     const proxyWithGeo = {
         ...parsedProxy,
         name: `${parsedProxy.host}:${parsedProxy.port}`,
@@ -18720,24 +18771,70 @@ async function startVaultSessionNetworkEngine({
         ...(proxyGeo?.country ? { last_country: proxyGeo.country } : {}),
         ...(proxyGeo?.timezone ? { last_timezone: proxyGeo.timezone } : {})
     };
-    const vaultNetCfg = {
+
+    const isHttpUpstream = parsedProxy.kind === 'http' || parsedProxy.kind === 'https';
+    const baseVaultNetCfg = {
         engine: 'xfrpc-netd',
         dns_disguise: 'xfrpc-private-dns',
         egress: 'v4',
         ipv4_only: true,
-        udp_mode: 'socks5-udp',
-        tcp2udp_enable: false
+        udp_mode: isHttpUpstream ? 'block-udp' : 'socks5-udp',
+        tcp2udp_enable: !isHttpUpstream
     };
+
+    const shouldRunUdpPrecheck = !isHttpUpstream && (
+        typeof resolveNetConfigFn === 'function'
+        || typeof _vaultNetworkEngineFactoryForTests !== 'function'
+    );
+    const netCfgResolver = typeof resolveNetConfigFn === 'function'
+        ? resolveNetConfigFn
+        : resolveEffectiveNetworkConfigForProxy;
+    const resolvedNetCfg = shouldRunUdpPrecheck
+        ? await netCfgResolver(proxyWithGeo, baseVaultNetCfg)
+        : baseVaultNetCfg;
+    const vaultNetCfg = {
+        ...baseVaultNetCfg,
+        ...(isPlainObjectVault(resolvedNetCfg) ? resolvedNetCfg : {}),
+        egress: 'v4',
+        ipv4_only: true
+    };
+
+    const isCloud = Boolean(cloudSession || CLOUD_MODE);
+    const cloudProtectedPorts = isCloud ? getCloudProtectedPorts() : [];
     const activePort = getBoundServerPort();
+    const extraProtectedPorts = [...new Set(
+        [activePort, PORT, 5274, ...cloudProtectedPorts].filter((p) => Number.isInteger(p) && p > 0)
+    )];
     const startFn = typeof _vaultNetworkEngineFactoryForTests === 'function'
         ? _vaultNetworkEngineFactoryForTests
         : startProfileNetworkEngine;
 
     const engine = await startFn(deviceId, proxyWithGeo, vaultNetCfg, {
-        profileName: sanitizeTelemetryProfileName(profileLabel || deviceId),
-        allowLoopbackCallbacks: true,
-        extraProtectedPorts: Number.isInteger(activePort) && activePort > 0 ? [activePort] : [],
-        onNetAnomaly
+        profileName: safeLabel,
+        allowLoopbackCallbacks: !isCloud,
+        extraProtectedPorts,
+        onNetAnomaly,
+        onNetdUnexpectedExit: (exitInfo) => {
+            if (isCloud) return;
+            try {
+                const tel = getAdminTelemetry();
+                tel?.capture?.({
+                    level: 'error',
+                    category: 'vpn-runtime-crash',
+                    message: `[vault:${safeLabel || deviceId}] netd exited unexpectedly mid-session (code=${exitInfo?.exitCode ?? 'null'}, signal=${exitInfo?.signal || 'none'})`,
+                    context: {
+                        mode: 'vault-local',
+                        deviceId,
+                        proxy: sanitizeProxyForTelemetry(proxyWithGeo),
+                        engine: exitInfo?.engine || 'xfrpc-netd',
+                        pid: exitInfo?.pid || null,
+                        exitCode: exitInfo?.exitCode ?? null,
+                        signal: exitInfo?.signal || null
+                    }
+                });
+                void tel?.flush?.().catch(() => {});
+            } catch { /* ignore */ }
+        }
     });
     if (!engine || !engine.host || !Number.isInteger(Number(engine.port)) || Number(engine.port) <= 0) {
         throw new RpcError(
@@ -19033,9 +19130,26 @@ function buildVaultEphemeralProfileLaunchConfig({
         (typeof proxy === 'object' && proxy?.ipRotationUrl)
         || (typeof effectiveProxy === 'object' && effectiveProxy?.ipRotationUrl)
     );
+    const hasExplicitProxyOverride = proxy !== null && proxy !== undefined && (() => {
+        const normOverride = normalizeVaultCamoufoxProxy(proxy);
+        const normSpecProxy = normalizeVaultCamoufoxProxy(cleanSpec.proxy ?? null);
+        if (!normOverride) return false;
+        if (!normSpecProxy) return true;
+        const s1 = typeof normOverride === 'string' ? normOverride : normOverride.server;
+        const s2 = typeof normSpecProxy === 'string' ? normSpecProxy : normSpecProxy.server;
+        return s1 !== s2;
+    })();
+    const exitIpChangedFromSpec = Boolean(
+        normExitGeo?.ip
+        && cleanSpec.webrtc_ip
+        && String(normExitGeo.ip).trim() !== String(cleanSpec.webrtc_ip).trim()
+    );
+    const shouldPurgeStaleSpecWebrtc = Boolean(
+        countryChanged || hasExplicitProxyOverride || exitIpChangedFromSpec || isDynamicRotatingProxy
+    );
     const effectiveWebrtcIpv4 = (verifiedExitIpv4 && !isDynamicRotatingProxy)
         ? verifiedExitIpv4
-        : (cleanSpec.webrtc_ip && !countryChanged ? cleanSpec.webrtc_ip : null);
+        : (cleanSpec.webrtc_ip && !shouldPurgeStaleSpecWebrtc ? cleanSpec.webrtc_ip : null);
 
     // Cross-host rendering parity (matches farm/core/account-profile.mjs applyCrossHostParityLaunchOptions)
     const renderingPolicy = isPlainObjectVault(imm?.renderingPolicy)
@@ -19070,7 +19184,7 @@ function buildVaultEphemeralProfileLaunchConfig({
         ...(effectiveProxy ? { 'network:ipv4Only': true } : {}),
         ...(effectiveWebrtcIpv4 ? { 'webrtc:ipv4': effectiveWebrtcIpv4 } : {})
     };
-    if (!effectiveWebrtcIpv4 && countryChanged) {
+    if (!effectiveWebrtcIpv4 && shouldPurgeStaleSpecWebrtc) {
         delete mergedExtraConfig['webrtc:ipv4'];
     }
 
@@ -19247,6 +19361,8 @@ async function captureVaultContextFallbackState(profileMgr, existingStatePath = 
     }
 }
 
+const pendingEphemeralVaultLaunches = new Map(); // sessionId -> { deviceId, promise }
+
 async function launchEphemeralVaultSession(params = {}) {
     const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
     const deviceId = typeof params?.deviceId === 'string' ? params.deviceId.trim() : '';
@@ -19265,19 +19381,28 @@ async function launchEphemeralVaultSession(params = {}) {
     }
     const display = rawDisplay || null;
 
-    const existing = ephemeralVaultSessions.get(sessionId);
-    if (existing) {
-        if (existing.stoppingPromise) {
-            await existing.stoppingPromise.catch(() => {});
-        } else if (existing.deviceId === deviceId && isEphemeralVaultSessionAlive(existing)) {
-            return { ok: true, sessionId, deviceId, running: true };
-        } else if (existing.deviceId !== deviceId) {
-            throw new RpcError(409, `Vault session ${sessionId} already active for another device.`, 'vault_session_conflict');
-        } else {
-            // Stale dead entry: clean up before relaunch
-            await stopEphemeralVaultSession(sessionId).catch(() => {});
+    const inFlight = pendingEphemeralVaultLaunches.get(sessionId);
+    if (inFlight) {
+        if (inFlight.deviceId !== deviceId) {
+            throw new RpcError(409, `Vault session ${sessionId} already launching for another device.`, 'vault_session_conflict');
         }
+        return inFlight.promise;
     }
+
+    const launchPromise = (async () => {
+        const existing = ephemeralVaultSessions.get(sessionId);
+        if (existing) {
+            if (existing.stoppingPromise) {
+                await existing.stoppingPromise.catch(() => {});
+            } else if (existing.deviceId === deviceId && isEphemeralVaultSessionAlive(existing)) {
+                return { ok: true, sessionId, deviceId, running: true };
+            } else if (existing.deviceId !== deviceId) {
+                throw new RpcError(409, `Vault session ${sessionId} already active for another device.`, 'vault_session_conflict');
+            } else {
+                // Stale dead entry: clean up before relaunch
+                await stopEphemeralVaultSession(sessionId, { skipPendingLaunchWait: true }).catch(() => {});
+            }
+        }
 
     const baseDir = resolveEphemeralVaultBaseDir();
     fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
@@ -19362,6 +19487,7 @@ async function launchEphemeralVaultSession(params = {}) {
             profileLabel: email || accountId || deviceId,
             effectiveProxy: launchOptions.proxy || profileData.proxy || null,
             proxyGeo: resolvedExitGeo,
+            cloudSession: true,
             onNetAnomaly: (anomaly) => {
                 try { telemetryObserver?.recordNetAnomaly?.(anomaly); } catch {}
             }
@@ -19374,6 +19500,11 @@ async function launchEphemeralVaultSession(params = {}) {
                     effectiveNetworkConfig: netdBundle.netConfig
                 })
             );
+        }
+        if (netdBundle?.loopbackServerUrl) {
+            profileData.proxy = { server: netdBundle.loopbackServerUrl };
+            fs.writeFileSync(profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
+            try { fs.chmodSync(profileJsonPath, 0o600); } catch {}
         }
         const runtimeLaunchOptions = netdBundle?.loopbackServerUrl
             ? { ...launchOptions, proxy: { server: netdBundle.loopbackServerUrl } }
@@ -19421,12 +19552,30 @@ async function launchEphemeralVaultSession(params = {}) {
         } catch {}
         throw err;
     }
+    })();
+
+    const pendingRecord = { deviceId, promise: launchPromise };
+    pendingEphemeralVaultLaunches.set(sessionId, pendingRecord);
+    try {
+        return await launchPromise;
+    } finally {
+        if (pendingEphemeralVaultLaunches.get(sessionId) === pendingRecord) {
+            pendingEphemeralVaultLaunches.delete(sessionId);
+        }
+    }
 }
 
-async function stopEphemeralVaultSession(sessionId) {
+async function stopEphemeralVaultSession(sessionId, { skipPendingLaunchWait = false } = {}) {
     const cleanId = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!isSafeVaultId(cleanId)) {
         throw new RpcError(400, 'Invalid or missing sessionId.', 'vault_invalid_input');
+    }
+
+    if (!skipPendingLaunchWait) {
+        const inFlight = pendingEphemeralVaultLaunches.get(cleanId);
+        if (inFlight) {
+            await inFlight.promise.catch(() => {});
+        }
     }
 
     const entry = ephemeralVaultSessions.get(cleanId);
@@ -19534,6 +19683,9 @@ function getEphemeralVaultSessionStatus(params = {}) {
 }
 
 async function stopAllEphemeralVaultSessions() {
+    if (pendingEphemeralVaultLaunches.size > 0) {
+        await Promise.allSettled([...pendingEphemeralVaultLaunches.values()].map((item) => item.promise));
+    }
     const ids = [...ephemeralVaultSessions.keys()];
     if (ids.length > 0) {
         await Promise.allSettled(ids.map((sid) => stopEphemeralVaultSession(sid)));
@@ -19543,6 +19695,7 @@ async function stopAllEphemeralVaultSessions() {
 
 // ---- Subaccount Account Vault Local Workspace Runner (Zstd-9 pull/push + PG lease + auto-sync on close) ----
 const localVaultWorkspaceSessions = new Map(); // accountId -> session entry
+const pendingLocalVaultLaunches = new Map(); // accountId -> Promise
 const localVaultInFlightOps = new Map(); // accountId -> { accountId, email, phase, startedAt }
 let localVaultPersistedLoaded = false;
 let localVaultPersistedState = {
@@ -20271,9 +20424,16 @@ async function releaseLocalVaultCloudLeaseBestEffort({
 async function finalizeLocalVaultWorkspaceSession(accountId, {
     reason = 'user_stopped',
     shouldSync = undefined,
-    asyncUpload = false
+    asyncUpload = false,
+    skipPendingLaunchWait = false
 } = {}) {
     const cleanAccountId = String(accountId || '').trim();
+    if (!skipPendingLaunchWait && reason !== 'relaunch_cleanup') {
+        const pendingLaunch = pendingLocalVaultLaunches.get(cleanAccountId);
+        if (pendingLaunch) {
+            await pendingLaunch.catch(() => {});
+        }
+    }
     const entry = localVaultWorkspaceSessions.get(cleanAccountId);
     if (!entry) {
         return { ok: true, stopped: true, hadSession: false };
@@ -20396,6 +20556,12 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         throw new RpcError(400, '缺少目标金库账号 ID (accountId)', 'vault_invalid_input');
     }
 
+    const existingLaunch = pendingLocalVaultLaunches.get(cleanAccountId);
+    if (existingLaunch) {
+        return existingLaunch;
+    }
+
+    const launchPromise = (async () => {
     const existing = localVaultWorkspaceSessions.get(cleanAccountId);
     if (existing && !existing.stoppingPromise && isEphemeralVaultSessionAlive(existing)) {
         return {
@@ -20408,7 +20574,11 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         };
     }
     if (existing) {
-        await finalizeLocalVaultWorkspaceSession(cleanAccountId, { reason: 'relaunch_cleanup', shouldSync: false }).catch(() => {});
+        await finalizeLocalVaultWorkspaceSession(cleanAccountId, {
+            reason: 'relaunch_cleanup',
+            shouldSync: false,
+            skipPendingLaunchWait: true
+        }).catch(() => {});
     }
 
     let browser = detectLocalBrowser({ allowStockFallback: false });
@@ -20473,6 +20643,7 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
             profileLabel: resolvedEmail || deviceId,
             effectiveProxy: launchOptions.proxy || profileData.proxy || null,
             proxyGeo: resolvedExitGeo,
+            cloudSession: false,
             onNetAnomaly: (anomaly) => {
                 try { telemetryObserver?.recordNetAnomaly?.(anomaly); } catch {}
             }
@@ -20485,6 +20656,11 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
                     effectiveNetworkConfig: netdBundle.netConfig
                 })
             );
+        }
+        if (netdBundle?.loopbackServerUrl) {
+            profileData.proxy = { server: netdBundle.loopbackServerUrl };
+            fs.writeFileSync(paths.profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
+            try { fs.chmodSync(paths.profileJsonPath, 0o600); } catch {}
         }
         const runtimeLaunchOptions = netdBundle?.loopbackServerUrl
             ? { ...launchOptions, proxy: { server: netdBundle.loopbackServerUrl } }
@@ -20732,6 +20908,16 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         launched: true,
         pull: pullStats
     };
+    })();
+
+    pendingLocalVaultLaunches.set(cleanAccountId, launchPromise);
+    try {
+        return await launchPromise;
+    } finally {
+        if (pendingLocalVaultLaunches.get(cleanAccountId) === launchPromise) {
+            pendingLocalVaultLaunches.delete(cleanAccountId);
+        }
+    }
 }
 
 async function retryPendingLocalVaultUploads() {
@@ -20763,6 +20949,9 @@ async function retryPendingLocalVaultUploads() {
 }
 
 async function stopAllLocalVaultWorkspaceSessions() {
+    if (pendingLocalVaultLaunches.size > 0) {
+        await Promise.allSettled([...pendingLocalVaultLaunches.values()]);
+    }
     const ids = [...localVaultWorkspaceSessions.keys()];
     if (ids.length === 0) return;
     await Promise.allSettled(ids.map((id) => finalizeLocalVaultWorkspaceSession(id, { reason: 'app_shutdown' })));
@@ -28657,6 +28846,7 @@ export const __serverTestHooks = {
     ephemeralVaultSessions,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,
+    normalizeVaultIanaTimezone,
     normalizeVaultProxyGeoHint,
     resolveVaultEffectiveExitGeo,
     startVaultSessionNetworkEngine,

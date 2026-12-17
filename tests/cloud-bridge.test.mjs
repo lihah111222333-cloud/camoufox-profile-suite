@@ -260,6 +260,7 @@ test('desktop server.mjs cold-boots cleanly and migrates legacy vpn1 desktop-sta
             CAMOUFOX_UI_PORT: String(freePort),
             CAMOUFOX_UI_DESKTOP: '1',
             CAMOUFOX_ADMIN_GATE: '1',
+            CAMOUFOX_ADMIN_GATE_ENFORCE: '1',
             CAMOUFOX_TELEMETRY_DISABLED: '1',
             GMAIL_CREATOR_STATE_DIR: tmpStateDir
         },

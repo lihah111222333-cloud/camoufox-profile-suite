@@ -4806,15 +4806,27 @@ export function createCloudGateway({
                                         });
                                         return;
                                     }
+                                    const freshExitIp = String(probeRes.ip).trim();
+                                    const sameCachedIp = Boolean(
+                                        effectiveProxyGeo?.ip && effectiveProxyGeo.ip === freshExitIp
+                                    );
                                     effectiveProxyGeo = {
-                                        ip: String(probeRes.ip).trim(),
-                                        country: actualCountry || effectiveProxyGeo?.country || null,
-                                        timezone: (probeRes.timezone ? String(probeRes.timezone).trim() : null) || effectiveProxyGeo?.timezone || null,
-                                        city: (probeRes.city ? String(probeRes.city).trim() : null) || effectiveProxyGeo?.city || null,
-                                        region: (probeRes.region ? String(probeRes.region).trim() : null) || effectiveProxyGeo?.region || null,
-                                        org: (probeRes.org ? String(probeRes.org).trim() : null) || effectiveProxyGeo?.org || null
+                                        ip: freshExitIp,
+                                        country: actualCountry || (sameCachedIp ? effectiveProxyGeo?.country : null) || null,
+                                        timezone: (probeRes.timezone ? String(probeRes.timezone).trim() : null)
+                                            || (sameCachedIp ? effectiveProxyGeo?.timezone : null)
+                                            || null,
+                                        city: (probeRes.city ? String(probeRes.city).trim() : null)
+                                            || (sameCachedIp ? effectiveProxyGeo?.city : null)
+                                            || null,
+                                        region: (probeRes.region ? String(probeRes.region).trim() : null)
+                                            || (sameCachedIp ? effectiveProxyGeo?.region : null)
+                                            || null,
+                                        org: (probeRes.org ? String(probeRes.org).trim() : null)
+                                            || (sameCachedIp ? effectiveProxyGeo?.org : null)
+                                            || null
                                     };
-                                    resourceKeys.push(`exit-ip:${String(probeRes.ip).trim()}`);
+                                    resourceKeys.push(`exit-ip:${freshExitIp}`);
                                 }
                             }
                         }
