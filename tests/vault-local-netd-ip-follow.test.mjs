@@ -20,6 +20,9 @@ const {
 } = await import('../fingerprint/src/camoufox/client.js');
 
 const {
+    buildTelemetryProxySummary,
+    clampVaultPersistentWindowBounds,
+    resolveVaultTargetOuterWindowBounds,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,
     resolveVaultEffectiveExitGeo,
@@ -216,6 +219,16 @@ test('Vault session routes traffic through local netd (handling UDP + IPv6) and 
             'Browser MUST connect exclusively to local netd loopback endpoint'
         );
         assert.equal(createdProfiles[0].launchOptions.timezoneId, 'America/Chicago');
+        const vaultPrefs = createdProfiles[0].launchOptions.firefox_user_prefs || {};
+        assert.ok(
+            String(vaultPrefs['urlclassifier.features.fingerprinting.skipURLs'] || '').includes('*.stripe.network')
+            && String(vaultPrefs['urlclassifier.features.fingerprinting.skipURLs'] || '').includes('*.withpersona.com'),
+            'Vault launch prefs MUST exempt Stripe Radar & Persona KYC anti-fraud frames from Firefox ETP fingerprinting block'
+        );
+        assert.equal(
+            vaultPrefs['urlclassifier.features.fingerprinting.annotate.skipURLs'],
+            vaultPrefs['urlclassifier.features.fingerprinting.skipURLs']
+        );
 
         // Emit passive HTTP 403 on claude.ai page and netd anomaly -> verify telemetry observer captures both
         mockPage.emit('response', {
@@ -234,9 +247,17 @@ test('Vault session routes traffic through local netd (handling UDP + IPv6) and 
             message: 'SOCKS5 UDP associate rejected'
         });
 
+        const claude403Event = capturedTelemetry.find(
+            (e) => e.category === 'browser-net-error' && e.message.includes('403') && e.message.includes('claude.ai/login')
+        );
         assert.ok(
-            capturedTelemetry.some((e) => e.category === 'browser-net-error' && e.message.includes('403') && e.message.includes('claude.ai/login')),
+            claude403Event,
             'Passive telemetry observer must report claude.ai HTTP 403 without query secrets'
+        );
+        assert.equal(
+            claude403Event.context?.proxy?.ipv4Only,
+            true,
+            'Telemetry proxy summary must report ipv4Only: true when netd enforces ipv4_only: true / egress: v4'
         );
         assert.ok(
             capturedTelemetry.some((e) => e.category === 'net-anomaly'),
@@ -364,4 +385,57 @@ test('Interactive window close with allowUserWindowClose: true releases lease cl
     assert.equal(liveCheck.reason, 'active_owner');
     assert.equal(fs.existsSync(leaseDir), true);
     fs.rmSync(leaseDir, { recursive: true, force: true });
+});
+
+test('Vault persistent window xulstore.json bounds clamp oversized/maximized frame & ipv4Only summary resolves netConfig', () => {
+    const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cfx-vault-xul-clamp-'));
+    try {
+        const browserDataDir = path.join(tmpDir, 'browser-data');
+        fs.mkdirSync(browserDataDir, { recursive: true, mode: 0o700 });
+        const xulPath = path.join(browserDataDir, 'xulstore.json');
+        fs.writeFileSync(xulPath, JSON.stringify({
+            'chrome://browser/content/browser.xhtml': {
+                'main-window': {
+                    screenX: '0',
+                    screenY: '25',
+                    width: '1800',
+                    height: '1200',
+                    sizemode: 'maximized'
+                }
+            }
+        }), { mode: 0o600 });
+
+        const profileData = {
+            id: 'acct-c6649525b98c',
+            os: 'windows',
+            presetId: 'win-desktop-r7-7800x3d-rtx4080-32g',
+            window: [1360, 900]
+        };
+        const bounds = resolveVaultTargetOuterWindowBounds(profileData);
+        assert.deepEqual(bounds, { outerWidth: 1360, outerHeight: 900 });
+
+        const changed = clampVaultPersistentWindowBounds(browserDataDir, profileData);
+        assert.equal(changed, true);
+        const clamped = JSON.parse(fs.readFileSync(xulPath, 'utf8'));
+        const mainWin = clamped['chrome://browser/content/browser.xhtml']['main-window'];
+        assert.equal(mainWin.width, '1360');
+        assert.equal(mainWin.height, '900');
+        assert.equal(mainWin.sizemode, 'normal');
+
+        const summaryFromSnake = buildTelemetryProxySummary({
+            proxy: { kind: 'socks5', host: '149.119.186.184', port: 46184, last_country: 'US', last_ip: '149.119.186.184' },
+            relay: { engine: 'xfrpc-netd', udpMode: 'socks5-udp', dnsMode: 'xfrpc-private-doh+dot-local' },
+            effectiveNetworkConfig: { engine: 'xfrpc-netd', egress: 'v4', ipv4_only: true }
+        });
+        assert.equal(summaryFromSnake.ipv4Only, true);
+
+        const summaryExplicitFalse = buildTelemetryProxySummary({
+            proxy: { kind: 'socks5', host: '149.119.186.184', port: 46184 },
+            effectiveNetworkConfig: { engine: 'xfrpc-netd', ipv4_only: true },
+            ipv4Only: false
+        });
+        assert.equal(summaryExplicitFalse.ipv4Only, false);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });

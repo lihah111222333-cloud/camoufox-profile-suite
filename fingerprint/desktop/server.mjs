@@ -908,7 +908,7 @@ function sanitizeTelemetryHost(rawHost) {
     return sanitizeTelemetryText(candidate, 120);
 }
 
-function buildTelemetryProxySummary({ proxy = null, relay = null, effectiveNetworkConfig = null, ipv4Only = false } = {}) {
+function buildTelemetryProxySummary({ proxy = null, relay = null, effectiveNetworkConfig = null, ipv4Only } = {}) {
     if (!proxy && !relay) return null;
     const summary = {};
     if (proxy?.id) summary.id = sanitizeTelemetryText(String(proxy.id), 96);
@@ -924,7 +924,15 @@ function buildTelemetryProxySummary({ proxy = null, relay = null, effectiveNetwo
     if (egress) summary.egress = egress;
     if (relay?.engine) summary.engine = sanitizeTelemetryText(String(relay.engine), 48);
     else if (effectiveNetworkConfig?.engine) summary.engine = sanitizeTelemetryText(String(effectiveNetworkConfig.engine), 48);
-    summary.ipv4Only = Boolean(ipv4Only);
+    const resolvedIpv4Only = ipv4Only !== undefined
+        ? Boolean(ipv4Only)
+        : Boolean(
+            relay?.ipv4Only === true
+            || effectiveNetworkConfig?.ipv4_only === true
+            || effectiveNetworkConfig?.ipv4Only === true
+            || String(effectiveNetworkConfig?.egress || '').trim().toLowerCase() === 'v4'
+        );
+    summary.ipv4Only = resolvedIpv4Only;
     const udpMode = relay?.udpMode || effectiveNetworkConfig?.udp_mode || null;
     if (udpMode) summary.udpMode = sanitizeTelemetryText(String(udpMode), 48);
     if (relay?.dnsMode) summary.dnsMode = sanitizeTelemetryText(String(relay.dnsMode), 64);
@@ -18094,9 +18102,15 @@ const INTERNAL_VAULT_RPC_METHODS = new Set([
     'vault_proxy_rotate'
 ]);
 const VAULT_WIREGUARD_UNSUPPORTED_MESSAGE = '当前云端节点暂不支持 WireGuard 代理（缺少 Linux WireGuard 桥接与 CAP_NET_ADMIN），请将 WireGuard 转为 SOCKS5/HTTP/HTTPS 入口后再填写';
+const ETP_ANTIFRAUD_FINGERPRINTING_SKIP_URLS = '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*';
 const VAULT_SESSION_KEEP_PREFS = Object.freeze({
     'privacy.purge_trackers.enabled': false,
-    'privacy.bounceTrackingProtection.mode': 0
+    'privacy.bounceTrackingProtection.mode': 0,
+    // Exempt payment & KYC anti-fraud frames (Stripe Radar m.stripe.network / Persona KYC) from
+    // Shavar fingerprinting URLClassifier blocking (camoufox.cfg sets services.settings.server = ""
+    // disabling live Remote Settings exceptions) while preserving stock Firefox 159 Standard ETP.
+    'urlclassifier.features.fingerprinting.skipURLs': ETP_ANTIFRAUD_FINGERPRINTING_SKIP_URLS,
+    'urlclassifier.features.fingerprinting.annotate.skipURLs': ETP_ANTIFRAUD_FINGERPRINTING_SKIP_URLS
 });
 const VAULT_INTERACTIVE_TAB_PREFS = Object.freeze({
     // Divert all target="_blank" links, external opens, and JS window.open(..., "width=...,height=...")
@@ -19902,6 +19916,42 @@ function getLocalVaultWorkspaceStatusSnapshot() {
     };
 }
 
+function resolveVaultTargetOuterWindowBounds(profileData = null) {
+    if (!isPlainObjectVault(profileData)) return null;
+    const win = profileData.window;
+    let outerW = NaN;
+    let outerH = NaN;
+    if (Array.isArray(win) && win.length >= 2) {
+        outerW = Number(win[0]);
+        outerH = Number(win[1]);
+    } else if (isPlainObjectVault(win)) {
+        outerW = Number(win.outerWidth ?? win.width);
+        outerH = Number(win.outerHeight ?? win.height);
+    }
+    if (!Number.isFinite(outerW) || !Number.isFinite(outerH) || outerW <= 0 || outerH <= 0) {
+        const scr = isPlainObjectVault(profileData.screen)
+            ? profileData.screen
+            : (isPlainObjectVault(profileData.hardwareProfile?.screen) ? profileData.hardwareProfile.screen : null);
+        if (scr) {
+            outerW = Number(scr.availWidth ?? scr.width);
+            outerH = Number(scr.availHeight ?? scr.height);
+        }
+    }
+    if (!Number.isFinite(outerW) || !Number.isFinite(outerH) || outerW <= 0 || outerH <= 0) {
+        return null;
+    }
+    return {
+        outerWidth: Math.max(800, Math.floor(outerW)),
+        outerHeight: Math.max(BROWSER_CHROME_HEIGHT + 200, Math.floor(outerH))
+    };
+}
+
+function clampVaultPersistentWindowBounds(browserDataDir, profileData = null) {
+    const bounds = resolveVaultTargetOuterWindowBounds(profileData);
+    if (!bounds || !browserDataDir) return false;
+    return clampXulStoreWindowBounds(browserDataDir, bounds.outerWidth, bounds.outerHeight);
+}
+
 async function pullAndPrepareLocalVaultWorkspace({
     accountId,
     email = '',
@@ -20078,6 +20128,10 @@ async function pullAndPrepareLocalVaultWorkspace({
         launchOptions.persistentContext = true;
         launchOptions.userDataDir = paths.browserDataDir;
         launchOptions.recoverUnconfirmedExit = true;
+
+        // Clamp persisted xulstore.json window bounds against resolved outerWidth/outerHeight so reopened
+        // persistent windows never retain an oversized/maximized OS frame around the pinned Camoufox viewport.
+        clampVaultPersistentWindowBounds(paths.browserDataDir, profileData);
 
         // On non-Linux desktop hosts, keep native windowing instead of X11 env vars
         if (process.platform !== 'linux' && launchOptions?.env) {
@@ -28791,7 +28845,10 @@ export const __serverTestHooks = {
     resolveHostWebgpuBlacklistPolicy,
     resolveStudioCanvasNoise,
     buildCoherentStudioMediaDevices,
+    buildTelemetryProxySummary,
     clampXulStoreWindowBounds,
+    resolveVaultTargetOuterWindowBounds,
+    clampVaultPersistentWindowBounds,
     stripStaleFirefoxPrefsSource,
     adminGateRuntime,
     getStudioUsablePresets,
