@@ -330,6 +330,27 @@ try {
                                 }
                                 out.ok = pr.eligibility === 'ready';
                                 out.stage = 'done';
+                                const autoFlow = String(process.env.AUTO_FLOW || '').trim().toLowerCase();
+                                const shouldValidate = autoFlow ? autoFlow === 'full' : process.env.AUTO_VALIDATE_AFTER_RT !== '0';
+                                if (!out.ok && shouldValidate && pr.validationUrl && process.env.STOP_ON_VERIFY !== '1') {
+                                    try {
+                                        const AF = await import(ROOT + '/farm/core/antigravity-followup.mjs');
+                                        log('OAuth 完成，浏览器不关，直接同会话做 Antigravity 资格验证');
+                                        const v = await AF.runValidationInPage({
+                                            page, email: EMAIL, exitSn: acct.exit,
+                                            proxy: t.scanner_entry.replace('socks5h://', 'socks5://'),
+                                            token: { email: EMAIL, refresh_token: tokens.refresh_token, access_token: tokens.access_token, id_token: tokens.id_token || '', scope: tokens.scope || '', expires_at: expiresAt },
+                                            validationUrl: pr.validationUrl, version, log: (m) => log('  ' + m),
+                                        });
+                                        if (v.ok) {
+                                            out.ok = true; out.eligibility = 'ready'; out.projectId = v.projectId || out.projectId; out.modelsCount = v.modelsCount || out.modelsCount; out.validationRequired = false;
+                                            if (vaultOAuthPayload) { vaultOAuthPayload.eligibility = 'ready'; vaultOAuthPayload.validation_required = false; vaultOAuthPayload.models_count = out.modelsCount; }
+                                            log('同会话资格验证通过，已回写 ready');
+                                        }
+                                    } catch (e) {
+                                        log('同会话资格验证失败: ' + String((e && e.message) || e).slice(0, 160));
+                                    }
+                                }
                             }
                         }
                     }

@@ -116,6 +116,13 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/sv2/state') return json(res, 200, await invoke('sv2state'));
     if (u.pathname === '/sv2/showpage') return json(res, 200, await invoke('sv2show'));
     if (u.pathname === '/sv2/hidepage') return json(res, 200, await invoke('sv2hide'));
+    if (u.pathname === '/silent' || u.pathname === '/silent2') {
+      const url = u.searchParams.get('url') || '';
+      if (!url) return json(res, 400, { ok: false, error: 'url_required' });
+      return json(res, 200, await invoke(u.pathname === '/silent' ? 'silent' : 'silent2', { url }));
+    }
+    if (u.pathname === '/silent/state') return json(res, 200, await invoke('silentstate'));
+    if (u.pathname === '/silent/stop') return json(res, 200, await invoke('silentstop'));
     return json(res, 404, { ok: false, error: 'not_found' });
   } catch (e) {
     return json(res, 503, { ok: false, error: String(e && e.message || e) });

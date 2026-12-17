@@ -1,0 +1,179 @@
+// antigravity-followup.mjs — 在已打开的账号浏览器 page/session 内连续完成 OAuth 与资格验证。
+// 目的：Gmail 成功后不要关浏览器、不要重新开 profile，直接同会话拿 RT，再同会话做资格验证。
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
+const AO = await import(ROOT + '/farm/core/antigravity-oauth.mjs');
+const F = await import(ROOT + '/farm/core/gmail-2fa.mjs');
+const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
+const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
+const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
+const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+
+const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18085';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pathOf = (page) => page.evaluate(() => String(location.pathname)).catch(() => '');
+const textOf = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 1600)).catch(() => '');
+
+async function jsonFetch(url) {
+  try { const r = await fetch(url); if (!r.ok) return null; return await r.json(); } catch { return null; }
+}
+
+function appendLedger(email, extra) {
+  try {
+    const file = process.env.ACCOUNT_LEDGER || path.join(ROOT, 'farm/state/accounts-qr.jsonl');
+    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), email, ...extra }) + '\n', { mode: 0o600 });
+  } catch { /* ignore */ }
+}
+
+/** 在同一个 page 内打开 OAuth，拿 RT/项目/validationUrl。 */
+export async function runRtInPage({ page, session, email, exitSn, proxy, version, nativeProfile, log = () => {} }) {
+  const state = AO.newState();
+  const cb = await AO.startCallbackServer({ state });
+  let fromBrowser = null;
+  let serverRes = null;
+  const onRequest = (req) => {
+    try {
+      const u = String(req.url());
+      if (u.startsWith(cb.redirectUri)) {
+        const j = cb.acceptFromBrowser(u);
+        if (j.ok) fromBrowser = j;
+      }
+    } catch { /* ignore */ }
+  };
+  try {
+    cb.waitForCode().then((x) => { serverRes = x; });
+    session.context.on('request', onRequest);
+    const authUrl = AO.buildAuthUrl({ redirectUri: cb.redirectUri, state, loginHint: email });
+    log('AF OAuth 打开授权页（回调 ' + cb.redirectUri + '）');
+    await page.goto(authUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+    const t0 = Date.now();
+    let nativeNotice = false, consent = false, chooser = false;
+    let lastLog = 0;
+    while (Date.now() - t0 < 180000 && !fromBrowser && !serverRes) {
+      const p = await pathOf(page);
+      const b = await textOf(page);
+      if (/challenge\/(recaptcha|pwd|totp|iap|ipp)/i.test(p) || /verify it['’]s you|not a robot|couldn.t verify/i.test(b)) {
+        throw new Error('AF OAuth 遇到人工验证/风控: ' + p);
+      }
+      if (/downloaded this app from Google/i.test(b) || /\/signin\/oauth\/[^/]+\/(nativeapp|firstparty)/i.test(p)) {
+        if (!nativeNotice) { nativeNotice = true; const btn = page.getByRole('button', { name: /^Sign in$/i }).first(); if (await btn.count().catch(() => 0)) await btn.click().catch(() => {}); await sleep(5000); }
+      } else if (/accountchooser/i.test(p) || /Choose an account/i.test(b)) {
+        if (!chooser) { chooser = true; const row = page.getByText(email, { exact: false }).first(); if (await row.count().catch(() => 0)) await row.click().catch(() => {}); await sleep(5000); }
+      } else if (/Antigravity/i.test(b) && /wants access|access to your Google Account|wants to|Allow|Select/i.test(b)) {
+        if (!consent) { consent = true; const btn = page.getByRole('button', { name: /^(Allow|Continue|Allow all|允许|继续)$/i }).first(); if (await btn.count().catch(() => 0)) await btn.click().catch(() => {}); await sleep(5000); }
+      } else if (Date.now() - lastLog > 15000) {
+        lastLog = Date.now();
+        log('AF OAuth 页面 ' + p);
+      }
+      if (Date.now() - t0 > 15000 && !fromBrowser && !serverRes) await page.waitForTimeout(2000);
+    }
+    const codeRes = fromBrowser || serverRes || await Promise.race([cb.waitForCode(), sleep(15000).then(() => ({ ok: false, error: 'AF OAuth 回调没来' }))]);
+    if (!codeRes || !codeRes.ok) throw new Error('AF OAuth 没拿到授权码: ' + ((codeRes && codeRes.error) || ''));
+    log('AF OAuth 拿到授权码，换令牌');
+    const tokens = await AO.exchangeCode({ code: codeRes.code, redirectUri: cb.redirectUri, proxy });
+    if (!tokens.refresh_token) throw new Error('AF OAuth 没有 refresh_token');
+    const user = await AO.getUserInfo({ accessToken: tokens.access_token, proxy });
+    if (String(user.email || '').toLowerCase() !== String(email).toLowerCase()) throw new Error('AF OAuth 身份不一致');
+    const v = version || (await AO.fetchHubVersion({ proxy, log: () => {} })) || '1.5.31';
+    const pr = await AO.ensureProject({ accessToken: tokens.access_token, version: v, proxy, log: (m) => log('AF ' + m) });
+    const now = Math.floor(Date.now() / 1000);
+    const tok = {
+      email, refresh_token: tokens.refresh_token, access_token: tokens.access_token,
+      id_token: tokens.id_token || '', token_type: tokens.token_type || '', scope: tokens.scope || '',
+      expires_at: now + Number(tokens.expires_in || 3600),
+      eligibility: pr.eligibility || '', project_id: pr.projectId || '', is_gcp_tos: Boolean(pr.isGcpTos),
+      tier_id: pr.tierId || '', validation_required: Boolean(pr.validationUrl), reasons: pr.reasons || [],
+      models_count: 0, hub_version: v, exit: exitSn || '', native_profile: nativeProfile || '', via: 'antigravity-oauth-same-session',
+    };
+    AO.saveTokens(tok);
+    appendLedger(email, { event: 'antigravity-oauth', ok: pr.eligibility === 'ready', eligibility: pr.eligibility || '', projectId: pr.projectId || '', validationRequired: Boolean(pr.validationUrl), via: 'same-session' });
+    log('AF RT 完成 | eligibility=' + (pr.eligibility || '') + ' | project=' + (pr.projectId || '') + ' | 需要验证=' + Boolean(pr.validationUrl));
+    return { ok: true, token: tok, eligibility: pr.eligibility || '', projectId: pr.projectId || '', validationUrl: pr.validationUrl || '', version: v };
+  } finally {
+    try { session.context.off('request', onRequest); } catch { /* ignore */ }
+    try { cb.close(); } catch { /* ignore */ }
+  }
+}
+
+function keyOf(x) { return String(x.device_number || x.sys_device_uid || x.sn || x.device_id || ''); }
+function keysOf(x) { return [...new Set([x.device_number, x.sys_device_uid, x.sn, x.device_id].map((v) => String(v || '').trim()).filter(Boolean))]; }
+
+/** 在同一个 page 内做 QR 资格验证：解 QR -> B 打开 -> 取 target -> 发 SMS -> 等推进 -> finalize。 */
+export async function runValidationInPage({ page, email, exitSn, proxy, token, validationUrl, version, log = () => {} }) {
+  try {
+    await page.goto(validationUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+    await page.waitForTimeout(9000);
+    let info = { path: await pathOf(page), text: await textOf(page) };
+    log('AF 验证页 ' + info.path + ' | ' + info.text.slice(0, 160));
+    if (/used too many times|Try using another device/i.test(info.text)) throw new Error('AF 资格验证：设备配额页');
+    const scan = page.getByText('Scan QR code', { exact: false }).first();
+    if (await scan.count().catch(() => 0)) { await scan.click().catch(() => {}); log('AF 已点 Scan QR code'); await sleep(7000); }
+    const qrUrl = await QR.waitForQr(page, { log });
+    if (!qrUrl) throw new Error('AF 没有解出资格验证二维码');
+    log('AF 二维码已解出，准备 B 打开');
+    let B = null;
+    try {
+      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, headless: true });
+      const pb = await B.getPage();
+      const target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('AF [B] ' + m) });
+      if (!target) throw new Error('AF B 没有抓到目标号码/正文');
+      log('AF 抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
+      // 收码/发信设备筛选：在线、有 SIM、排除 SIM 历史 blocked、排除服务端配额/7d 成功>=2。
+      const [sj, du, recent] = await Promise.all([
+        jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400'),
+        jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=168&limit=1000'),
+        jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300'),
+      ]);
+      const devs = (sj && sj.devices) || (sj && sj.items) || [];
+      const phoneRows = PD.readPhoneUsage();
+      const quotaKeys = new Set(), verifiedKeys = new Set(), badKeys = new Set();
+      for (const item of ((du && du.items) || [])) {
+        for (const k of [item.device_number, item.sys_device_uid, item.device_id, item.sn].map((v) => String(v || '')).filter(Boolean)) {
+          if (Number(item.quota || 0) > 0) quotaKeys.add(k);
+          if (Number(item.verified || item.page_advanced || 0) >= 2) verifiedKeys.add(k);
+        }
+      }
+      for (const x of ((recent && (recent.items || recent.tasks)) || [])) {
+        if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badKeys.add(String(x.device_number || x.sys_device_uid || ''));
+      }
+      const desiredCountry = String(process.env.AG_SIM_COUNTRY || '').toUpperCase() || 'VN';
+      const ordered = devs.filter((x) => {
+        if (!x || x.online === false || x.frozen === true) return false;
+        if (!String(x.sim_phone_number || '').trim()) return false;
+        if (String(x.country_code || '').toUpperCase() !== desiredCountry) return false;
+        if (PD.isPhoneBlocked(String(x.sim_phone_number), { records: phoneRows })) return false;
+        const ks = keysOf(x);
+        if (ks.some((k) => quotaKeys.has(k) || verifiedKeys.has(k) || badKeys.has(k))) return false;
+        return true;
+      });
+      if (!ordered.length) throw new Error('AF 没有可用发信设备');
+      const sendDev = ordered[0];
+      const rr = await D.sendSmsViaEdge(EDGE, { sn: keyOf(sendDev), number: target.number, body: target.body });
+      log('AF 发信 ' + keyOf(sendDev) + ' → http=' + rr.status);
+      if (!rr.ok) throw new Error('AF 发信任务建单失败');
+      log('AF 短信任务已建，等待页面推进');
+      const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
+      let landed = '', stop = '';
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(4000);
+        info = { path: await pathOf(page), text: await textOf(page) };
+        if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stop = 'device-quota'; break; }
+        if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stop = 'selfie-required'; break; }
+        if (/couldn.t verify|Something went wrong and we couldn.t verify/i.test(info.text)) { stop = 'verify-failed'; break; }
+        if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
+      }
+      appendLedger(email, { event: 'antigravity-validation', ok: Boolean(landed), stopReason: stop, path: info.path, via: 'same-session' });
+      if (!landed) { log('AF 资格验证未通过: ' + (stop || 'timeout') + ' | ' + info.path); return { ok: false, eligibility: '', landed: '', reason: stop || 'timeout' }; }
+      const fin = await AO.finalizeAccountEligibility({ email, version: version || '1.5.31', proxy, log: (m) => log('AF 复核: ' + m), tokenRecord: token });
+      log('AF 资格验证结果: ' + JSON.stringify({ ok: fin?.ok, eligibility: fin?.eligibility, projectId: fin?.projectId, modelsCount: fin?.modelsCount }));
+      return { ok: Boolean(fin?.eligibility === 'ready'), eligibility: fin?.eligibility || '', projectId: fin?.projectId || '', modelsCount: fin?.modelsCount || 0 };
+    } finally {
+      try { if (B) await B.stop(); } catch { /* ignore */ }
+    }
+  } catch (e) {
+    log('AF 验证异常: ' + String((e && e.message) || e));
+    return { ok: false, eligibility: '', error: String((e && e.message) || e) };
+  }
+}

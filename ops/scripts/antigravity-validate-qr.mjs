@@ -40,6 +40,7 @@ const { resolveFarmStateFile, resolveAccountProfilesDir } = await import(ROOT + 
 const { withVaultAccountSession, isVaultServerMode } = await import(ROOT + '/farm/core/vault-session.mjs');
 const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
 
 const PHONE_USAGE_FILE = String(process.env.PHONE_USAGE_FILE || '').trim()
     ? path.resolve(String(process.env.PHONE_USAGE_FILE).trim())
@@ -104,14 +105,15 @@ function selectAntigravitySmsDevices({
 
     const localUsage = new Map();
     const badDevs = new Set();
-    const deliveredDevs = new Set();
+    const sentDevs = new Set();
     for (const x of (Array.isArray(recentItems) ? recentItems : [])) {
         if (!x || typeof x !== 'object') continue;
         const key = String(x.device_number || x.sys_device_uid || '');
         if (!key) continue;
         localUsage.set(key, (localUsage.get(key) || 0) + 1);
-        if (String(x.status || x.taskStatus || '').toLowerCase() === 'delivered') deliveredDevs.add(key);
-        if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
+        // 有 phone-edge 发送任务记录就算有发送记录；delivered 只是任务终态之一。
+        sentDevs.add(key);
+        if (/smc_unreachable|not_transmitted|device_no_sim|bridge_timeout/i.test(String(x.result_message || ''))) badDevs.add(key);
     }
 
     const quota7d = new Set();
@@ -165,6 +167,7 @@ function selectAntigravitySmsDevices({
                 if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
                 if (j.kind === 'send' && j.device) {
                     localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1);
+                    sentDevs.add(String(j.device));
                 }
                 const keys = [...new Set(
                     [j.device_id, j.deviceId, j.device]
@@ -222,6 +225,13 @@ function selectAntigravitySmsDevices({
     const excluded = new Set(String(env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
     const country = String(env.AG_SIM_COUNTRY || 'VN').toUpperCase();
     const maxUses = Number(env.SMS_MAX_USES || 5);
+    // Google 可能按 SIM 手机号累计验证历史；号码历史有 skipped-blocked/rejected/used-too-many 时，整台设备排除。
+    const phoneRecords = PD.readPhoneUsage();
+    const blockedPhones = new Set();
+    for (const x of (Array.isArray(devs) ? devs : [])) {
+        const p = String(x && x.sim_phone_number || '').trim();
+        if (p && PD.isPhoneBlocked(p, { records: phoneRecords })) blockedPhones.add(p);
+    }
 
     const usable = (Array.isArray(devs) ? devs : []).filter((x) => {
         if (!x || typeof x !== 'object') return false;
@@ -229,6 +239,7 @@ function selectAntigravitySmsDevices({
         const keys = devKeysOf(x);
         if (!k || keys.some((dk) => excluded.has(dk)) || x.online === false || x.frozen === true) return false;
         if (!String(x.sim_phone_number || '').trim()) return false;
+        if (blockedPhones.has(String(x.sim_phone_number || '').trim())) return false;
         if (country && String(x.country_code || '').toUpperCase() !== country) return false;
         if (keys.some((dk) => badDevs.has(dk) || quota7d.has(dk))) return false;
         if (keys.some((dk) => Number(serverUsage.get(dk)?.quota || 0) > 0)) return false;
@@ -257,11 +268,11 @@ function selectAntigravitySmsDevices({
         return Math.random() - 0.5;
     });
     const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
-    const deliveredFirst = usable.filter((x) => !pref.includes(x) && devKeysOf(x).some((k) => deliveredDevs.has(k)));
+    const sentFirst = usable.filter((x) => !pref.includes(x) && devKeysOf(x).some((k) => sentDevs.has(k)));
     const ordered = [
         ...pref,
-        ...deliveredFirst,
-        ...usable.filter((x) => !pref.includes(x) && !deliveredFirst.includes(x)),
+        ...sentFirst,
+        ...usable.filter((x) => !pref.includes(x) && !sentFirst.includes(x)),
     ];
     return { ordered, serverUsage, verifiedCountOf, keyOf, country, preferred, devWindowHours, devVerifyLimit };
 }
