@@ -96,6 +96,7 @@ function getClientStateDir() {
 
 const clientTelemetryEnabled =
     process.env.CAMOUFOX_TELEMETRY_DISABLED !== '1' &&
+    process.env.CAMOUFOX_DISABLE_TELEMETRY !== '1' &&
     (isDirectEntry ||
         process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1' ||
         process.env.CAMOUFOX_TELEMETRY_ENABLED === '1');

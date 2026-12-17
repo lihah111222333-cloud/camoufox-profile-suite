@@ -1104,13 +1104,14 @@ function recordProfileRuntimeProxyAlert(profile, errInfo) {
         alert._telemetryAtMs = nowMs;
         try {
             const tel = getAdminTelemetry();
+            const safeAlertProfileName = sanitizeTelemetryProfileName(alert.profileName) || alert.profileId;
             tel.capture({
                 level: 'warn',
                 category: 'proxy-runtime-error',
-                message: `[${alert.profileName}] ${alert.shortLabel}: ${alert.rawError || alert.humanMessage}`,
+                message: `[${safeAlertProfileName}] ${alert.shortLabel}: ${alert.rawError || alert.humanMessage}`,
                 context: {
                     profileId: alert.profileId,
-                    profileName: alert.profileName,
+                    profileName: safeAlertProfileName,
                     protocol: alert.protocol,
                     proxyEndpoint: alert.proxyEndpoint,
                     reason: alert.reason,
@@ -1154,7 +1155,7 @@ async function verifyBoundProxyBeforeLaunch(profile, proxy, { timeoutMs = 4000 }
                 message: `${check.shortLabel} ${proxyEndpoint} (${check.rawError || check.code}, ${check.ms}ms)`,
                 context: {
                     profileId: profile?.id || null,
-                    profileName: profile?.name || profile?.id || null,
+                    profileName: sanitizeTelemetryProfileName(profile?.name) || profile?.id || null,
                     proxyId: proxy.id || null,
                     proxyEndpoint,
                     reason: check.reason || null,
@@ -10236,7 +10237,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 error: relayErr instanceof Error ? relayErr : null,
                 context: {
                     profileId: profile?.id || null,
-                    profileName: profile?.name || null,
+                    profileName: sanitizeTelemetryProfileName(profile?.name) || null,
                     serialNumber: profile?.serial_number ?? null,
                     proxy: sanitizeProxyForTelemetry(proxy),
                     networkConfig: effectiveNetworkConfig || null,
@@ -11829,6 +11830,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     message: `Self-audit incomplete (${auditOutcome}) after ${Date.now() - auditStartedAt}ms (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`,
                                     context: {
                                         profileId: profile.id,
+                                        profileName: safeTelemetryProfileName,
                                         presetId: preset.presetId,
                                         os: preset.os,
                                         country: geoLocale.country || null,
@@ -11902,7 +11904,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 message: summaryMsg,
                                 context: {
                                     profileId: profile.id,
-                                    profileName: profile.name || '',
+                                    profileName: safeTelemetryProfileName,
                                     presetId: preset.presetId,
                                     os: preset.os,
                                     country: geoLocale.country || null,
@@ -12183,7 +12185,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     error: err instanceof Error ? err : null,
                     context: {
                         profileId: profile?.id || null,
-                        profileName: profile?.name || null,
+                        profileName: sanitizeTelemetryProfileName(profile?.name) || null,
                         serialNumber: profile?.serial_number ?? null,
                         browser: browser?.label || browser?.kind || null,
                         executable: browser?.executable || null,
@@ -12365,11 +12367,15 @@ function getLocalCloudSyncManager() {
             onEvent: (ev) => {
                 if (ev?.status === 'error') {
                     try {
+                        const safeSyncName = sanitizeTelemetryProfileName(ev.profileName);
+                        const safeEv = (ev && typeof ev === 'object' && typeof ev.profileName === 'string')
+                            ? { ...ev, profileName: safeSyncName }
+                            : ev;
                         getAdminTelemetry().capture({
                             level: 'warn',
                             category: 'local-cloud-sync',
-                            message: `Local-cloud ${ev.direction} sync failed for ${ev.profileName || ev.profileId}: ${ev.error}`,
-                            context: ev
+                            message: `Local-cloud ${ev.direction} sync failed for ${safeSyncName || ev.profileId}: ${ev.error}`,
+                            context: safeEv
                         });
                     } catch {}
                 }
@@ -12436,6 +12442,7 @@ function getAdminTelemetry() {
         const enabled =
             !CLOUD_MODE &&
             process.env.CAMOUFOX_TELEMETRY_DISABLED !== '1' &&
+            process.env.CAMOUFOX_DISABLE_TELEMETRY !== '1' &&
             (directEntry ||
                 process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1' ||
                 process.env.CAMOUFOX_TELEMETRY_ENABLED === '1');
@@ -24818,7 +24825,9 @@ const server = http.createServer(async (req, res) => {
                                     profileId: rpcParams?.bundle?.profile?.id || null,
                                     dataArchiveBytes: rpcParams?.bundle?.dataArchiveBytes ?? null
                                 }
-                                : rpcParams;
+                                : (rpcParams && typeof rpcParams === 'object' && !Array.isArray(rpcParams) && typeof rpcParams.profileName === 'string')
+                                    ? { ...rpcParams, profileName: sanitizeTelemetryProfileName(rpcParams.profileName) }
+                                    : rpcParams;
                     getAdminTelemetry().capture({
                         level: status >= 500 ? 'error' : 'warn',
                         category: 'rpc-error',

@@ -9,7 +9,9 @@ import path from 'node:path';
 
 import {
     classifyNetAnomaly,
-    createProfileTelemetryObserver
+    createProfileTelemetryObserver,
+    sanitizeTelemetryText,
+    sanitizeTelemetryUrl
 } from '../fingerprint/desktop/browser-telemetry.mjs';
 import {
     startLocalProxyRelay
@@ -892,4 +894,55 @@ test('vpn1 remaining telemetry gaps: IPv6 rep=4 probe noise, all 18 real self-au
     assert.equal(dcRejectSnap.context.ipGrade, 'D');
     assert.equal(dcRejectSnap.context.ipDatacenter, true);
     assert.equal(dcRejectSnap.context.ipResidential, false);
+});
+
+test('vpn1 telemetry PII & checkout token sanitization: masks profileName emails and cs_live_/sk_live_ tokens in URLs/text', () => {
+    // 1. Profile names containing raw or prefixed emails must be masked to [email]
+    assert.equal(hooks.sanitizeTelemetryProfileName('jlzefspaft815@gmail.com'), '[email]');
+    assert.equal(hooks.sanitizeTelemetryProfileName('14  muoykea64@gmail.com'), '14 [email]');
+    assert.equal(hooks.sanitizeTelemetryProfileName('美国测试'), '美国测试');
+
+    // 2. Stripe live/test checkout session IDs in URL paths must be masked while keeping risk classification intact
+    const checkoutUrl = 'https://claude.ai/api/organizations/cc92bcae-db2e-4dff-9fa6-e93931d029fe/subscription/checkout_session/cs_live_a0MoeVPaAxgedbRGHKnfPcVTC25PTLoWLFBavqkm6n3TuCtLrh2eT7SUoP/approve?token=secret123';
+    const cleaned = sanitizeTelemetryUrl(checkoutUrl);
+    assert.equal(cleaned.sanitized.includes('cs_live_'), false, `cs_live_ leaked in sanitized URL: ${cleaned.sanitized}`);
+    assert.equal(cleaned.pathname.includes('cs_live_'), false, `cs_live_ leaked in pathname: ${cleaned.pathname}`);
+    assert.equal(cleaned.pathname.includes('/subscription/checkout_session/[redacted]/approve'), true);
+    assert.equal(cleaned.sanitized.includes('secret123'), false);
+
+    // Observer http_error on masked checkout URL must still classify as account_risk_or_kyc_gate
+    const emitted = [];
+    const obs = createProfileTelemetryObserver({
+        profileId: 'us-test',
+        profileName: 'jlzefspaft815@gmail.com',
+        emitEvent: (ev) => emitted.push(ev)
+    });
+    const fakePage = new EventEmitter();
+    fakePage.url = () => 'https://claude.ai/upgrade';
+    const fakeCtx = new EventEmitter();
+    fakeCtx.pages = () => [fakePage];
+    obs.attachPwContext(fakeCtx);
+    fakePage.emit('response', {
+        url: () => checkoutUrl,
+        status: () => 403,
+        statusText: () => 'Forbidden',
+        request: () => ({
+            url: () => checkoutUrl,
+            method: () => 'POST',
+            resourceType: () => 'fetch'
+        })
+    });
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].level, 'error');
+    assert.equal(emitted[0].context.errorCategory, 'account_risk_or_kyc_gate');
+    assert.equal(emitted[0].context.profileName, '[email]');
+    assert.equal(JSON.stringify(emitted[0]).includes('cs_live_'), false);
+    assert.equal(JSON.stringify(emitted[0]).includes('jlzefspaft815@gmail.com'), false);
+
+    // 3. Payment / webhook / intent tokens in free-form telemetry text
+    const rawText = 'Checkout cs_test_b1NpfWQbByhfecSHILogQdWUD36QUMpXMGCbwrlm7o4UvDuMsi3fU8TVpQ failed with pi_3QAbcd1234567890_secret_XYZ9876543210abc and whsec_1234567890abcdefABCDEF';
+    const safeText = sanitizeTelemetryText(rawText, 400);
+    assert.equal(safeText.includes('cs_test_'), false);
+    assert.equal(safeText.includes('_secret_'), false);
+    assert.equal(safeText.includes('whsec_'), false);
 });

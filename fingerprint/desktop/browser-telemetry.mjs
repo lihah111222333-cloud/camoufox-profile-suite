@@ -283,6 +283,7 @@ const EMAIL_RAW_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[
 const EMAIL_DOUBLE_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+?%(?:25)+40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
 const EMAIL_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+%40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
 const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
+const PAYMENT_OR_API_TOKEN_RE = /(?<![A-Za-z0-9_-])(?:(?:cs|sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|(?:pi|seti)_[A-Za-z0-9]{12,}_secret_[A-Za-z0-9]{12,})(?![A-Za-z0-9_-])/g;
 const AUTH_HEADER_RE = /(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[A-Za-z0-9._~+/=-]+(?:\s+(?:(?:credential|signedheaders|signature|username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|token|auth|sig)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+)|(?![A-Za-z_][A-Za-z0-9_.-]*\s*(?:=[^=\s]|:))[^\s,;|'"}\]\r\n\u2028\u2029]+)|,\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+))*)/gis;
 const BEARER_OR_BASIC_RE = /\b(bearer|basic|sapisid[0-9a-z]*hash)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
 const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n\u2028\u2029|}"']+)/gis;
@@ -592,6 +593,9 @@ function maskEmailSegmentsInPath(pathname) {
     if (out.includes('%')) {
         out = out.replace(EMAIL_DOUBLE_ENCODED_RE, '[email]').replace(EMAIL_ENCODED_RE, '[email]');
     }
+    if (out.includes('_live_') || out.includes('_test_') || out.includes('whsec_') || out.includes('_secret_')) {
+        out = out.replace(PAYMENT_OR_API_TOKEN_RE, '[redacted]');
+    }
     return out.slice(0, 220);
 }
 
@@ -757,6 +761,9 @@ export function sanitizeTelemetryText(str, maxLen = 400) {
     }
     if (out.includes('eyJ')) {
         out = out.replace(JWT_RE, '[jwt-redacted]');
+    }
+    if (out.includes('_live_') || out.includes('_test_') || out.includes('whsec_') || out.includes('_secret_')) {
+        out = out.replace(PAYMENT_OR_API_TOKEN_RE, '[redacted]');
     }
     if (out.includes('@')) {
         out = out.replace(EMAIL_RAW_RE, '[email]');

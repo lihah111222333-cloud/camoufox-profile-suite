@@ -850,7 +850,9 @@ async function startIsolatedServerProcess({ edition = 'admin', farmStateDir, pro
             CAMOUFOX_PROFILES_DIR: profilesDir,
             CAMOUFOX_FARM_STATE_DIR: farmStateDir,
             STUDIO_INTERNAL_TOKEN: token,
-            CAMOUFOX_DISABLE_AUTO_RESTART: '1'
+            CAMOUFOX_DISABLE_AUTO_RESTART: '1',
+            CAMOUFOX_TELEMETRY_DISABLED: '1',
+            CAMOUFOX_DISABLE_TELEMETRY: '1'
         },
         stdio: ['ignore', 'pipe', 'pipe']
     });
