@@ -920,7 +920,7 @@ function exportLoginState(acctProfileId, nativeProfileId, log) {
 }
 
 /** 在注册时的同一窗口里过 upleveling：选手机验证 → 独占取号 → Google 下发验证码到我们的号 → 读回填入 → 进收件箱 */
-async function passUplevelByReceive(page, log, account = null) {
+async function passUplevelByReceive(page, log, account = null, profileId = '') {
   const MAX_NUMBERS = Number(process.env.RECEIVE_MAX_NUMBERS || 3);
   const WAIT_S = Number(process.env.RECEIVE_WAIT_S || 150);  // 默认 150 秒：6 次收码实测 4~18 秒到 5 次、132 秒到 1 次，120 秒会漏掉慢的那次
   const res = { ok: false, attempts: [] };
@@ -973,6 +973,21 @@ async function passUplevelByReceive(page, log, account = null) {
       let sent = await isSent();
       for (let i = 0; i < 10 && !sent; i += 1) { await page.waitForTimeout(3000); sent = await isSent(); }
       let sentPageText = '';
+      const pageTextNow = await bodyText(page);
+      const pagePathNow = await pagePath(page);
+      const stuckPhoneForm = /Enter a phone number/i.test(pageTextNow) && /\/challenge\/iap/i.test(pagePathNow);
+      if (stuckPhoneForm && process.env.HOLD_ON_RECEIVE_STUCK !== '0') {
+        sentPageText = pageTextNow.slice(0, 1000);
+        const shot = '/tmp/uplevel_phone_stuck_' + String(account || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_') + '.png';
+        try { await page.screenshot({ path: shot }); } catch { /* ignore */ }
+        log('[upleveling-human] 页面仍停在收码填号页，暂停等待人工检查，不释放号码、不回退二维码；截图 ' + shot);
+        log('[upleveling-human] 页面原文: ' + pageTextNow.slice(0, 500));
+        res.reason = 'phone-input-stuck';
+        res.attempts.push({ phone: lease.phone, sent: false, pageText: sentPageText, stuck: true });
+        if (profileId) await holdUntilQuit(page, profileId, async () => {}, log);
+        else await new Promise(() => {});
+        return res;
+      }
       if (!sent) {
         // 点 Next 之后绝不马上退号返回：只有页面明确出现错误提示才算没发出；否则按已发送处理，继续等码
         const raw = await bodyText(page);
@@ -1338,7 +1353,7 @@ async function runOne(idx, exit) {
 
     // RECEIVE_UPLEVEL=1：绑定 2FA 后仍在同一账号窗口；先收码，失败后再扫码 5 轮。
     if (process.env.RECEIVE_UPLEVEL === '1') {
-      let up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
+      let up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email, A.profileId);
       if (!up.ok) {
         log('#' + idx + ' Gmail upleveling 收码未过，回退到扫码 5 轮（每轮最多 2 台设备）');
         const qrUp = await runQrUplevel(MAX_QR_ROUNDS);

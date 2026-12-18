@@ -43,6 +43,7 @@ function appendLocalVerificationEvent(body) {
 export async function runRtInPage({ page, session, email, exitSn, proxy, version, nativeProfile, log = () => {} }) {
   const state = AO.newState();
   const cb = await AO.startCallbackServer({ state });
+  let localProxy = null;
   let fromBrowser = null;
   let serverRes = null;
   const onRequest = (req) => {
@@ -55,6 +56,16 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
     } catch { /* ignore */ }
   };
   try {
+    let apiProxy = proxy;
+    if (proxy && /^socks5h?:\/\//i.test(String(proxy))) {
+      try {
+        localProxy = await AO.startLocalProxy(String(proxy).replace(/^socks5:\/\//i, 'socks5h://'), { log });
+        apiProxy = localProxy.url;
+        log('AF API 出站走本地代理');
+      } catch (e) {
+        log('AF 本地代理启动失败，回退远程代理: ' + String((e && e.message) || e).slice(0, 120));
+      }
+    }
     cb.waitForCode().then((x) => { serverRes = x; });
     session.context.on('request', onRequest);
     const authUrl = AO.buildAuthUrl({ redirectUri: cb.redirectUri, state, loginHint: email });
@@ -84,12 +95,12 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
     const codeRes = fromBrowser || serverRes || await Promise.race([cb.waitForCode(), sleep(15000).then(() => ({ ok: false, error: 'AF OAuth 回调没来' }))]);
     if (!codeRes || !codeRes.ok) throw new Error('AF OAuth 没拿到授权码: ' + ((codeRes && codeRes.error) || ''));
     log('AF OAuth 拿到授权码，换令牌');
-    const tokens = await AO.exchangeCode({ code: codeRes.code, redirectUri: cb.redirectUri, proxy });
+    const tokens = await AO.exchangeCode({ code: codeRes.code, redirectUri: cb.redirectUri, proxy: apiProxy });
     if (!tokens.refresh_token) throw new Error('AF OAuth 没有 refresh_token');
-    const user = await AO.getUserInfo({ accessToken: tokens.access_token, proxy });
+    const user = await AO.getUserInfo({ accessToken: tokens.access_token, proxy: apiProxy });
     if (String(user.email || '').toLowerCase() !== String(email).toLowerCase()) throw new Error('AF OAuth 身份不一致');
-    const v = version || (await AO.fetchHubVersion({ proxy, log: () => {} })) || '1.5.31';
-    const pr = await AO.ensureProject({ accessToken: tokens.access_token, version: v, proxy, log: (m) => log('AF ' + m) });
+    const v = version || (await AO.fetchHubVersion({ proxy: apiProxy, log: () => {} })) || '1.5.31';
+    const pr = await AO.ensureProject({ accessToken: tokens.access_token, version: v, proxy: apiProxy, log: (m) => log('AF ' + m) });
     const now = Math.floor(Date.now() / 1000);
     const tok = {
       email, refresh_token: tokens.refresh_token, access_token: tokens.access_token,
@@ -106,6 +117,7 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
   } finally {
     try { session.context.off('request', onRequest); } catch { /* ignore */ }
     try { cb.close(); } catch { /* ignore */ }
+    try { if (localProxy) localProxy.stop(); } catch { /* ignore */ }
   }
 }
 
@@ -220,7 +232,21 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       if (!sendDev) throw new Error('AF 发信任务建单失败');
       appendLedger(email, { event: 'antigravity-validation', ok: Boolean(landed), stopReason: stop, path: info.path, via: 'same-session' });
       if (!landed) { log('AF 资格验证未通过: ' + (stop || 'timeout') + ' | ' + info.path); return { ok: false, eligibility: '', landed: '', reason: stop || 'timeout' }; }
-      const fin = await AO.finalizeAccountEligibility({ email, version: version || '1.5.31', proxy, log: (m) => log('AF 复核: ' + m), tokenRecord: token });
+      let verifyLocal = null;
+      let verifyProxy = proxy;
+      if (proxy && /^socks5h?:\/\//i.test(String(proxy))) {
+        try {
+          verifyLocal = await AO.startLocalProxy(String(proxy).replace(/^socks5:\/\//i, 'socks5h://'), { log });
+          verifyProxy = verifyLocal.url;
+          log('AF 复核 API 出站走本地代理');
+        } catch (e) { log('AF 复核本地代理启动失败: ' + String((e && e.message) || e).slice(0, 120)); }
+      }
+      let fin;
+      try {
+        fin = await AO.finalizeAccountEligibility({ email, version: version || '1.5.31', proxy: verifyProxy, log: (m) => log('AF 复核: ' + m), tokenRecord: token });
+      } finally {
+        try { if (verifyLocal) verifyLocal.stop(); } catch { /* ignore */ }
+      }
       log('AF 资格验证结果: ' + JSON.stringify({ ok: fin?.ok, eligibility: fin?.eligibility, projectId: fin?.projectId, modelsCount: fin?.modelsCount }));
       if (fin?.eligibility === 'ready') {
         const verifiedAt = new Date().toISOString();
