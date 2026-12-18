@@ -225,7 +225,11 @@ const N = Number(process.env.BATCH_N || 1);
 const PROXY_PORT = Number(process.env.BATCH_PROXY_PORT || 8888);
 const PROBE_PORT = Number(process.env.BATCH_PROBE_PORT || 8899);
 const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
-const B_HEADLESS = process.env.BATCH_B_HEADLESS === undefined ? resolveDefaultHeadless() : /^(1|true|yes)$/i.test(String(process.env.BATCH_B_HEADLESS));
+const rawBHeadless = process.env.BATCH_B_HEADLESS;
+const B_HEADLESS = rawBHeadless === undefined ? resolveDefaultHeadless()
+  : /^(1|true|yes)$/i.test(String(rawBHeadless)) ? true
+  : /^(0|false|no)$/i.test(String(rawBHeadless)) ? false
+  : resolveDefaultHeadless();
 const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 150000);
 const MAX_SMS_DEVICES = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2));
 const MAX_QR_ROUNDS = Math.max(1, Number(process.env.VERIFY_MAX_QR_ROUNDS || 5));
@@ -714,8 +718,16 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     const j = Math.floor(Math.random() * (i + 1));
     const t = all[i]; all[i] = all[j]; all[j] = t;
   }
-  // 优先从未使用/少使用的设备开始，不再偏向最近频繁投递的卡。
-  all.sort((a, b) => (usageCount.get(devKey(a)) || 0) - (usageCount.get(devKey(b)) || 0));
+  // 低使用/新设备优先；发送记录只在同等使用次数时做辅助权重，不强制要求有发送记录。
+  all.sort((a, b) => {
+    const au = usageCount.get(devKey(a)) || 0;
+    const bu = usageCount.get(devKey(b)) || 0;
+    if (au !== bu) return au - bu;
+    const as = sentDevs.has(devKey(a)) ? 1 : 0;
+    const bs = sentDevs.has(devKey(b)) ? 1 : 0;
+    if (as !== bs) return bs - as;
+    return 0;
+  });
   // 复用指定设备（跨账号复用测试）：仍然经过在线、国家、坏卡、配额、使用上限过滤。
   const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
   if (preferred.length) {
@@ -765,10 +777,11 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         }
         if (Date.now() >= gateEnd) log('短信暂停等待超时，继续执行');
       }
-      // ★ 成功判据取「先到者」：任务 delivered，或桌面页面已离开关卡。
-      //   窗口 150 秒：150 秒页面仍未推进就换下一台设备（2026-12-16 用户定）。
+      // 短信 delivered 只代表 carrier 送达，不等于 Google 接受验证；
+      // 只有页面推进（page-advanced）才算成功。窗口 150 秒，页面未推进就换设备。
       const deadline = Date.now() + SEND_CONFIRM_MS;
       let st = 'pending';
+      let deliveredLogged = false;
       while (Date.now() < deadline) {
         await new Promise((rr) => setTimeout(rr, 4000));
         if (pageA) {
@@ -797,15 +810,11 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         }
         const t = await D.waitSmsResult(EDGE, r.data.task_id, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
         if (t) st = t.status;
-        if (st === 'delivered') {
-          log('[' + label + '] ' + sn + ' delivered');
+        if (st === 'delivered' && !deliveredLogged) {
+          deliveredLogged = true;
+          log('[' + label + '] ' + sn + ' delivered（仅短信送达，继续等 Google 页面推进）');
           recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: 'delivered' });
-          try {
-            const dk = devKey(dev);
-            const vp = vaultSmsDeviceUsage.get(dk) || { sent: 0, received: 0, verified: 0, quota: 0 };
-            vaultSmsDeviceUsage.set(dk, { ...vp, verified: Number(vp.verified || 0) + 1 });
-          } catch { /* ignore */ }
-          return { ok: true, number: target.number, sn, taskStatus: st };
+          // 不在这里增加设备的 verified 成功次数；是否成功只看页面是否推进。
         }
         if (st === 'failed') break;
         if (pageA && advanceRe) {
@@ -833,6 +842,11 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
           if (diag) log('[' + label + '] 页面未推进: ' + diag.href + ' | ' + diag.text);
           await pageA.screenshot({ path: '/tmp/sms_stuck_' + label + '_' + Date.now() + '.png' }).catch(() => {});
         } catch { /* ignore */ }
+      }
+      if (deliveredLogged) {
+        log('[' + label + '] ' + sn + ' 已 delivered 但 Google 页面未推进，停止对同一目标号重发');
+        recordPhone({ ...usage, http: r.status, taskStatus: st, device_id: dev.device_id || sn, result: 'delivered-not-advanced' });
+        return { ok: false, reason: 'delivered-not-advanced', delivered: true, number: target.number, sn, taskStatus: st };
       }
       log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
       recordPhone({ ...usage, http: r.status, taskStatus: st, result: st === 'failed' ? 'failed' : 'timeout' });
@@ -918,6 +932,7 @@ async function passUplevelByReceive(page, log, account = null) {
   };
   const openGmail = async () => {
     await page.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+    await F.handleGoogleVerifyChallenge(page, { log });
     return waitPathSettled(page);
   };
   const toPhoneForm = async () => {
@@ -1296,6 +1311,7 @@ async function runOne(idx, exit) {
       const QRm = await import(ROOT + '/farm/core/qr-verify.mjs');
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await F.handleGoogleVerifyChallenge(pa, { log });
         await pa.waitForTimeout(12000);
         const curPath = String(await pa.evaluate(() => location.pathname).catch(() => ''));
         if (/mail\/u\//.test(curPath)) return { ok: true, via: 'qr', alreadyInbox: true };
@@ -1362,7 +1378,7 @@ async function runOne(idx, exit) {
       });
       log('#' + idx + ' === ' + email + ' upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' (' + (up.via || 'receive') + ') ===');
       const flow = String(process.env.AUTO_FLOW || '').trim().toLowerCase();
-      const followupEnabled = flow ? flow !== 'gmail' : process.env.AUTO_ANTIGRAVITY_FOLLOWUP !== '0';
+      const followupEnabled = Boolean(up && up.ok) && (flow ? flow !== 'gmail' : process.env.AUTO_ANTIGRAVITY_FOLLOWUP !== '0');
       if (followupEnabled) {
         try {
           const AF = await import(ROOT + '/farm/core/antigravity-followup.mjs');
@@ -1370,7 +1386,7 @@ async function runOne(idx, exit) {
           const rt = await AF.runRtInPage({ page: pa, session: A, email, exitSn: exit.sn, proxy: proxyOf(exit.entry), nativeProfile: A.profileId, log: (m) => log('#' + idx + ' ' + m) });
           if (flow !== 'rt' && rt.ok && rt.eligibility !== 'ready' && rt.validationUrl) {
             log('#' + idx + ' 同会话继续 Antigravity 资格验证（不关闭浏览器）');
-            await AF.runValidationInPage({ page: pa, email, exitSn: exit.sn, proxy: proxyOf(exit.entry), token: rt.token, validationUrl: rt.validationUrl, version: rt.version, log: (m) => log('#' + idx + ' ' + m) });
+            await AF.runValidationInPage({ page: pa, email, exitSn: exit.sn, exitIp: ip, proxy: proxyOf(exit.entry), token: rt.token, validationUrl: rt.validationUrl, version: rt.version, tracker: activeTracker, log: (m) => log('#' + idx + ' ' + m) });
           }
         } catch (e) {
           log('#' + idx + ' 同会话 RT/资格验证失败: ' + String((e && e.message) || e).slice(0, 180));

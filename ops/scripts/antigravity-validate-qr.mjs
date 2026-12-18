@@ -265,14 +265,16 @@ function selectAntigravitySmsDevices({
     usable.sort((a, b) => {
         const aa = useScore(a), bb = useScore(b);
         for (let i = 0; i < aa.length; i += 1) { if (aa[i] !== bb[i]) return aa[i] - bb[i]; }
+        // 同等使用/验证次数下，发送记录只作辅助平局键。
+        const as = devKeysOf(a).some((k) => sentDevs.has(k)) ? 1 : 0;
+        const bs = devKeysOf(b).some((k) => sentDevs.has(k)) ? 1 : 0;
+        if (as !== bs) return bs - as;
         return Math.random() - 0.5;
     });
     const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
-    const sentFirst = usable.filter((x) => !pref.includes(x) && devKeysOf(x).some((k) => sentDevs.has(k)));
     const ordered = [
         ...pref,
-        ...sentFirst,
-        ...usable.filter((x) => !pref.includes(x) && !sentFirst.includes(x)),
+        ...usable.filter((x) => !pref.includes(x)),
     ];
     return { ordered, serverUsage, verifiedCountOf, keyOf, country, preferred, devWindowHours, devVerifyLimit };
 }

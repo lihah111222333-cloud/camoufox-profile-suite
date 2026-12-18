@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { isPhoneBlocked } from './phone-dedupe.mjs';
+import { isPhoneBlocked, readPhoneUsage } from './phone-dedupe.mjs';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
@@ -91,11 +91,37 @@ export async function releaseNumber(lease, reason, log = () => {}) {
 const pickLease = (j) => (j && j.phone) ? { lease_id: j.lease_id, device_id: j.device_id, phone: j.phone, country: j.country || POOL_COUNTRY, expires_at: j.expires_at } : null;
 
 /** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用）且非已绑定专号，不满足就退掉重取；尝试耗尽 fail-closed 返回 null */
+function blockedPhoneNumbers() {
+    const rows = readPhoneUsage();
+    const seen = new Map();
+    for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        for (const p of [row.phone, row.number, row.phoneE164, row.recoveryPhone]) {
+            const v = String(p || '').trim();
+            if (v) seen.set(v, v);
+        }
+    }
+    const out = new Set();
+    for (const p of seen.values()) {
+        if (isPhoneBlocked(p, { records: rows })) out.add(p);
+    }
+    return out;
+}
+
 export async function allocateFreshNumber(log = () => {}) {
     const safeLog = typeof log === 'function' ? log : () => {};
-    const tries = Math.max(1, Number(process.env.RECEIVE_ALLOC_TRIES || 5) || 5);
+    const tries = Math.max(1, Number(process.env.RECEIVE_ALLOC_TRIES || 30) || 30);
+    const freshHours = Number(process.env.RECEIVE_FRESH_H || 48) || 48;
+    const maxAttempts = Number(process.env.RECEIVE_ALLOC_MAX_ATTEMPTS || 20) || 20;
+    const excludePhones = [...new Set([...recoveryPhones(), ...blockedPhoneNumbers()])];
     for (let i = 1; i <= tries; i += 1) {
-        const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
+        const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', {
+            country: POOL_COUNTRY,
+            ttl_seconds: 900,
+            fresh_hours: freshHours,
+            exclude_phones: excludePhones,
+            max_attempts: maxAttempts,
+        }));
         if (!lease) { safeLog('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
         const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=100', null, 30000);
         const msgs = (m && m.messages) || [];

@@ -92,7 +92,7 @@ async function slotLoop(slot) {
     const blog = path.join(LOGDIR, label + '.log');
     log('slot' + slot + ' batch start ' + label);
     const code = await runNode('ops/scripts/batch_sms.mjs', [], {
-      BATCH_N: '1', BATCH_B_HEADLESS: '1', RECEIVE_UPLEVEL: '1',
+      BATCH_N: '1', BATCH_B_HEADLESS: process.env.BATCH_B_HEADLESS || '1', RECEIVE_UPLEVEL: '1',
       BATCH_PROXY_PORT: String(proxyPort), BATCH_PROBE_PORT: String(probePort),
       SIGNUP_BATCH_ID: label
     }, blog);

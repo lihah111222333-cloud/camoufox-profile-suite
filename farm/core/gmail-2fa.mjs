@@ -81,6 +81,103 @@ async function clickFirst(page, locators, label, log) {
 }
 
 /**
+ * Google 的「Verify it's you」页：
+ * - confirmidentifier：先点 Next 进入安全检查
+ * - reCAPTCHA 复选框：自动点 I'm not a robot
+ * - 九宫格图片题：不自动点，保留页面并等待用户在浏览器里完成
+ *
+ * 返回 true 表示页面已经离开验证页；false 表示等待人工超时。
+ */
+async function inspectGoogleVerify(page) {
+    const path = String(await page.evaluate(() => location.pathname).catch(() => ''));
+    const body = String(await page.evaluate(() => (document.body?.innerText || '')).catch(() => ''));
+    let grid = false;
+    let checkbox = false;
+    let recaptchaFrame = false;
+    for (const frame of page.frames()) {
+        try {
+            const u = String(frame.url() || '');
+            const t = String(await frame.evaluate(() => (document.body?.innerText || '')).catch(() => ''));
+            if (/recaptcha/i.test(u)) recaptchaFrame = true;
+            if (/Select all (?:images|squares)|Select all that apply|Choose all|select all matching/i.test(t)) grid = true;
+            if (await frame.locator('#rc-imageselect, #rc-imageselect-desc, #rc-imageselect-desc-wrapper').count().catch(() => 0)) grid = true;
+            if (await frame.locator('#recaptcha-anchor, .recaptcha-checkbox').count().catch(() => 0)) checkbox = true;
+        } catch { /* frame 可能正在切换 */ }
+    }
+    const challenge = /challenge\/recaptcha|confirmidentifier|verify it.s you/i.test(path + ' ' + body) || recaptchaFrame;
+    return { path, body, grid, checkbox, recaptchaFrame, challenge, confirmIdentifier: /confirmidentifier/i.test(path) };
+}
+
+async function clickRecaptchaCheckbox(page) {
+    for (const frame of page.frames()) {
+        try {
+            if (!/recaptcha/i.test(String(frame.url() || ''))) continue;
+            const cb = frame.locator('#recaptcha-anchor, .recaptcha-checkbox').first();
+            if (await cb.count().catch(() => 0) && await cb.isVisible().catch(() => false)) {
+                await cb.click({ timeout: 8000 });
+                return true;
+            }
+        } catch { /* 尝试下一个 frame */ }
+    }
+    return false;
+}
+
+async function waitForHumanGrid(page, log, timeoutMs = 600000) {
+    log('[captcha-human] 九宫格验证已出现：现在由你在浏览器里完成，完成后我继续（页面保持打开，不会关闭）');
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+        await page.waitForTimeout(3000);
+        const st = await inspectGoogleVerify(page);
+        if (!st.grid && !st.challenge) {
+            log('[captcha-human] 九宫格已通过，继续后续流程');
+            return true;
+        }
+        // 用户点完 Verify 后页面可能还停留在 challenge URL，但已经离开九宫格/确认页。
+        if (!st.grid && !/challenge\/recaptcha|confirmidentifier/i.test(st.path)) {
+            log('[captcha-human] 页面已离开验证屏，继续后续流程');
+            return true;
+        }
+    }
+    log('[captcha-human] 等待人工完成超时');
+    return false;
+}
+
+export async function handleGoogleVerifyChallenge(page, { log = () => {}, timeoutMs = 600000 } = {}) {
+    for (let i = 0; i < 12; i += 1) {
+        await page.waitForTimeout(1500);
+        const st = await inspectGoogleVerify(page);
+        if (!st.challenge) {
+            if (i > 0) log('[captcha] 已通过验证页');
+            return true;
+        }
+        if (st.confirmIdentifier && !st.recaptchaFrame && !st.checkbox && !st.grid) {
+            const next = page.getByRole('button', { name: /^Next$/i }).first();
+            if (await next.count().catch(() => 0)) {
+                await next.click({ timeout: 8000 }).catch(() => {});
+                log('[captcha] confirmidentifier 点 Next');
+                await page.waitForTimeout(2500);
+                continue;
+            }
+        }
+        if (st.grid) {
+            return await waitForHumanGrid(page, log, timeoutMs);
+        }
+        if (st.checkbox) {
+            const clicked = await clickRecaptchaCheckbox(page);
+            if (clicked) {
+                log('[captcha] 已点 I\'m not a robot，等待结果');
+                await page.waitForTimeout(4000);
+                continue;
+            }
+        }
+        // 复选框已点但仍在 challenge：不重复点 Next，继续观察；出现九宫格就转人工。
+        await page.waitForTimeout(2000);
+    }
+    log('[captcha] 复选框验证未自动通过，不暂停，继续后续流程');
+    return false;
+}
+
+/**
  * 绑定 TOTP 2FA。调用前页面已登录该账号。
  * 返回 { ok, totpSecret, otpauthUri, stage }
  */
@@ -88,6 +185,7 @@ export async function bindTotp2fa(page, { email, log = () => {}, signal } = {}) 
     signal?.throwIfAborted();
     await page.goto('https://myaccount.google.com/signinoptions/two-step-verification', { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForTimeout(6000);
+    await handleGoogleVerifyChallenge(page, { log });
 
     const body = await page.evaluate(() => (document.body?.innerText || '')).catch(() => '');
     if (/Your account is protected with 2-Step Verification/i.test(body)) {
@@ -143,6 +241,7 @@ export async function bindTotp2fa(page, { email, log = () => {}, signal } = {}) 
     // ⑤ 回列表页点 Turn on，再 Skip 掉加手机号
     await page.goto('https://myaccount.google.com/signinoptions/two-step-verification', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
     await page.waitForTimeout(5000);
+    await handleGoogleVerifyChallenge(page, { log });
     await clickFirst(page, [
         (p) => p.getByRole('button', { name: /^Turn on$/ }),
         (p) => p.locator('button:has-text("Turn on")'),

@@ -10,8 +10,12 @@ const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
 const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const SD = await import(ROOT + '/farm/core/state-dir.mjs');
 
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18085';
+const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
+  ? path.resolve(String(process.env.SIGNUP_EVENT_SPOOL).trim())
+  : SD.resolveFarmStateFile('verification-events.jsonl');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pathOf = (page) => page.evaluate(() => String(location.pathname)).catch(() => '');
 const textOf = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 1600)).catch(() => '');
@@ -24,6 +28,14 @@ function appendLedger(email, extra) {
   try {
     const file = process.env.ACCOUNT_LEDGER || path.join(ROOT, 'farm/state/accounts-qr.jsonl');
     fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), email, ...extra }) + '\n', { mode: 0o600 });
+  } catch { /* ignore */ }
+}
+
+function appendLocalVerificationEvent(body) {
+  try {
+    const occurredAt = body.occurred_at || new Date().toISOString();
+    fs.mkdirSync(path.dirname(VERIFY_EVENTS_FILE), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(VERIFY_EVENTS_FILE, JSON.stringify({ ts: occurredAt, kind: 'event', run_id: '', ...body, occurred_at: occurredAt }) + '\n', { mode: 0o600 });
   } catch { /* ignore */ }
 }
 
@@ -101,7 +113,7 @@ function keyOf(x) { return String(x.device_number || x.sys_device_uid || x.sn ||
 function keysOf(x) { return [...new Set([x.device_number, x.sys_device_uid, x.sn, x.device_id].map((v) => String(v || '').trim()).filter(Boolean))]; }
 
 /** 在同一个 page 内做 QR 资格验证：解 QR -> B 打开 -> 取 target -> 发 SMS -> 等推进 -> finalize。 */
-export async function runValidationInPage({ page, email, exitSn, proxy, token, validationUrl, version, log = () => {} }) {
+export async function runValidationInPage({ page, email, exitSn, exitIp = '', proxy, token, validationUrl, version, tracker = null, log = () => {} }) {
   try {
     await page.goto(validationUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
     await page.waitForTimeout(9000);
@@ -138,6 +150,27 @@ export async function runValidationInPage({ page, email, exitSn, proxy, token, v
       for (const x of ((recent && (recent.items || recent.tasks)) || [])) {
         if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badKeys.add(String(x.device_number || x.sys_device_uid || ''));
       }
+      // 同会话验证成功后也会写本地 page_advanced；这里在服务端用量之外再读本地事件，
+      // 避免追踪开关关闭时重复使用已经成功两次的设备。
+      const localVerifiedCounts = new Map();
+      try {
+        const cutoff = Date.now() - 168 * 3600 * 1000;
+        const seenEv = new Set();
+        for (const line of fs.readFileSync(VERIFY_EVENTS_FILE, 'utf8').split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (!ev || (ev.event_type || ev.eventType) !== 'page_advanced' || String(ev.reason || '') !== 'verified') continue;
+            const id = String(ev.event_id || ev.eventId || '');
+            if (id && seenEv.has(id)) continue;
+            if (id) seenEv.add(id);
+            const ts = Date.parse(String(ev.occurred_at || ev.occurredAt || ev.ts || ''));
+            if (Number.isFinite(ts) && ts < cutoff) continue;
+            const ks = [...new Set([ev.device_id, ev.deviceId, ev.sender_device_id, ev.senderDeviceId, ev.scan_device_sn, ev.scanDeviceSn].map((v) => String(v || '').trim()).filter(Boolean))];
+            for (const k of ks) localVerifiedCounts.set(k, (localVerifiedCounts.get(k) || 0) + 1);
+          } catch { /* 坏行跳过 */ }
+        }
+      } catch { /* 本地事件文件不存在 */ }
       const desiredCountry = String(process.env.AG_SIM_COUNTRY || '').toUpperCase() || 'VN';
       const ordered = devs.filter((x) => {
         if (!x || x.online === false || x.frozen === true) return false;
@@ -146,28 +179,69 @@ export async function runValidationInPage({ page, email, exitSn, proxy, token, v
         if (PD.isPhoneBlocked(String(x.sim_phone_number), { records: phoneRows })) return false;
         const ks = keysOf(x);
         if (ks.some((k) => quotaKeys.has(k) || verifiedKeys.has(k) || badKeys.has(k))) return false;
+        if (ks.some((k) => (localVerifiedCounts.get(k) || 0) >= 2)) return false;
         return true;
       });
       if (!ordered.length) throw new Error('AF 没有可用发信设备');
-      const sendDev = ordered[0];
-      const rr = await D.sendSmsViaEdge(EDGE, { sn: keyOf(sendDev), number: target.number, body: target.body });
-      log('AF 发信 ' + keyOf(sendDev) + ' → http=' + rr.status);
-      if (!rr.ok) throw new Error('AF 发信任务建单失败');
-      log('AF 短信任务已建，等待页面推进');
-      const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
-      let landed = '', stop = '';
-      while (Date.now() < deadline) {
-        await page.waitForTimeout(4000);
-        info = { path: await pathOf(page), text: await textOf(page) };
-        if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stop = 'device-quota'; break; }
-        if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stop = 'selfie-required'; break; }
-        if (/couldn.t verify|Something went wrong and we couldn.t verify/i.test(info.text)) { stop = 'verify-failed'; break; }
-        if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
+      const maxDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2) || 2);
+      let sendDev = null, sentTaskId = '', landed = '', stop = '';
+      for (const dev of ordered.slice(0, maxDevices)) {
+        const rr = await D.sendSmsViaEdge(EDGE, { sn: keyOf(dev), number: target.number, body: target.body });
+        log('AF 发信 ' + keyOf(dev) + ' → http=' + rr.status);
+        if (!rr.ok) { log('AF 发信任务建单失败，换下一台设备'); continue; }
+        sendDev = dev;
+        sentTaskId = String(rr.data?.task_id || rr.data?.id || '');
+        log('AF 短信任务已建 ' + (sentTaskId || '') + '，等待页面推进');
+        const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
+        let taskStatus = 'pending', delivered = false;
+        while (Date.now() < deadline) {
+          await page.waitForTimeout(4000);
+          info = { path: await pathOf(page), text: await textOf(page) };
+          if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stop = 'device-quota'; break; }
+          if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stop = 'selfie-required'; break; }
+          if (/couldn.t verify|Something went wrong and we couldn.t verify/i.test(info.text)) { stop = 'verify-failed'; break; }
+          if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
+          if (sentTaskId) {
+            const t = await D.waitSmsResult(EDGE, sentTaskId, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
+            if (t) taskStatus = String(t.status || taskStatus);
+            if (taskStatus === 'failed') { log('AF 短信任务失败，换下一台设备'); break; }
+            if (taskStatus === 'delivered') delivered = true;
+          }
+        }
+        if (landed) break;
+        if (stop === 'device-quota' || stop === 'selfie-required' || stop === 'verify-failed') break;
+        if (delivered) {
+          stop = 'delivered-not-advanced';
+          log('AF 短信已 delivered 但页面未推进，停止对同一目标号重发');
+          break;
+        }
+        log('AF 第 ' + keyOf(dev) + ' 台未通过（' + (taskStatus || 'pending') + '），继续下一台');
       }
+      if (!sendDev) throw new Error('AF 发信任务建单失败');
       appendLedger(email, { event: 'antigravity-validation', ok: Boolean(landed), stopReason: stop, path: info.path, via: 'same-session' });
       if (!landed) { log('AF 资格验证未通过: ' + (stop || 'timeout') + ' | ' + info.path); return { ok: false, eligibility: '', landed: '', reason: stop || 'timeout' }; }
       const fin = await AO.finalizeAccountEligibility({ email, version: version || '1.5.31', proxy, log: (m) => log('AF 复核: ' + m), tokenRecord: token });
       log('AF 资格验证结果: ' + JSON.stringify({ ok: fin?.ok, eligibility: fin?.eligibility, projectId: fin?.projectId, modelsCount: fin?.modelsCount }));
+      if (fin?.eligibility === 'ready') {
+        const verifiedAt = new Date().toISOString();
+        const verifiedDevId = sendDev.device_id || keyOf(sendDev);
+        const eventBody = {
+          event_type: 'page_advanced', flow_type: 'antigravity_validation',
+          device_id: verifiedDevId, sender_device_id: verifiedDevId,
+          sms_task_id: sentTaskId || undefined, target_number: target.number,
+          scope: 'target', reason: 'verified', exit_ip: exitIp || '',
+          evidence_excerpt: ('landed: ' + landed).slice(0, 500), occurred_at: verifiedAt,
+        };
+        appendLocalVerificationEvent(eventBody);
+        try {
+          if (tracker && tracker.enabled) tracker.event({
+            eventType: 'page_advanced', deviceId: verifiedDevId, senderDeviceId: verifiedDevId,
+            targetNumber: target.number, scope: 'target', reason: 'verified',
+            flowType: 'antigravity_validation', exitIp: exitIp || '', taskId: sentTaskId || undefined,
+            evidenceExcerpt: ('landed: ' + landed).slice(0, 500), occurredAt: verifiedAt,
+          });
+        } catch { /* tracking failure must not break validation */ }
+      }
       return { ok: Boolean(fin?.eligibility === 'ready'), eligibility: fin?.eligibility || '', projectId: fin?.projectId || '', modelsCount: fin?.modelsCount || 0 };
     } finally {
       try { if (B) await B.stop(); } catch { /* ignore */ }
