@@ -20,9 +20,17 @@ const {
 } = await import('../fingerprint/src/camoufox/client.js');
 
 const {
+    ANTIFRAUD_FINGERPRINTING_SKIP_URLS,
+    buildCoherentLaunchSpec
+} = await import('../fingerprint/src/camoufox/launch-profile-builder.js');
+const {
+    USABLE_DEVICE_PRESET_CATALOG
+} = await import('../fingerprint/src/camoufox/device-presets.js');
+const {
     buildTelemetryProxySummary,
     clampVaultPersistentWindowBounds,
     resolveVaultTargetOuterWindowBounds,
+    scrubStaleManagedFirefoxPrefsInDir,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,
     resolveVaultEffectiveExitGeo,
@@ -218,6 +226,12 @@ test('Vault session routes traffic through local netd (handling UDP + IPv6) and 
             'socks5://127.0.0.1:54321',
             'Browser MUST connect exclusively to local netd loopback endpoint'
         );
+        assert.equal(
+            createdProfiles[0].launchOptions.enablePortScanProtection,
+            false,
+            'Local netd bridge must omit redundant Juggler context.route("**/*") guard'
+        );
+        assert.equal(createdProfiles[0].launchOptions.portScanProtection, false);
         assert.equal(createdProfiles[0].launchOptions.timezoneId, 'America/Chicago');
         const vaultPrefs = createdProfiles[0].launchOptions.firefox_user_prefs || {};
         assert.ok(
@@ -229,6 +243,26 @@ test('Vault session routes traffic through local netd (handling UDP + IPv6) and 
             vaultPrefs['urlclassifier.features.fingerprinting.annotate.skipURLs'],
             vaultPrefs['urlclassifier.features.fingerprinting.skipURLs']
         );
+
+        const launchedPrefs = createdProfiles[0].launchOptions.firefox_user_prefs || {};
+        assert.equal(
+            launchedPrefs['urlclassifier.features.fingerprinting.skipURLs'],
+            ANTIFRAUD_FINGERPRINTING_SKIP_URLS,
+            'Vault launch must exempt Stripe Radar & Persona KYC from Shavar fingerprinting ETP'
+        );
+        assert.equal(
+            launchedPrefs['urlclassifier.features.fingerprinting.annotate.skipURLs'],
+            ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+        );
+        assert.equal(launchedPrefs['ui.systemUsesDarkTheme'], 0);
+        assert.equal(launchedPrefs['layout.css.prefers-color-scheme.content-override'], 1);
+        assert.equal(launchedPrefs['dom.webgpu.enabled'], false);
+        assert.equal(launchedPrefs['gfx.blacklist.webgpu'], 4);
+        assert.equal(launchedPrefs['network.dns.disableIPv6'], true);
+        assert.equal(launchedPrefs['network.http.http3.enable'], false);
+        assert.equal(launchedPrefs['network.http.connection-retry-timeout'], 3000);
+        assert.equal(launchedPrefs['network.proxy.no_proxies_on'], '');
+        assert.equal(launchedPrefs['network.proxy.allow_hijacking_localhost'], true);
 
         // Emit passive HTTP 403 on claude.ai page and netd anomaly -> verify telemetry observer captures both
         mockPage.emit('response', {
@@ -438,4 +472,93 @@ test('Vault persistent window xulstore.json bounds clamp oversized/maximized fra
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('Anti-fraud ETP skipURLs, cross-OS dark-mode/WebGPU/peripheral isolation & stale prefs.js scrubbing hold across buildCoherentLaunchSpec and Vault', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cfx-vault-antifraud-parity-'));
+    t.after(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    // 1. Shared buildCoherentLaunchSpec (used by CamoufoxProfile / Farm / Vault preset profiles)
+    const winPreset = USABLE_DEVICE_PRESET_CATALOG.find(
+        (p) => p.presetId === 'win-desktop-r7-7800x3d-rtx4080-32g'
+    ) || USABLE_DEVICE_PRESET_CATALOG.find((p) => p.os === 'windows');
+    assert.ok(winPreset, 'Expected a Windows preset in USABLE_DEVICE_PRESET_CATALOG');
+
+    const spec = buildCoherentLaunchSpec({
+        preset: winPreset,
+        targetOs: 'windows',
+        hostPlatform: 'darwin',
+        locale: ['en-US', 'en'],
+        timezoneId: 'America/Chicago'
+    });
+    assert.equal(
+        spec.firefox_user_prefs['urlclassifier.features.fingerprinting.skipURLs'],
+        ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+    );
+    assert.equal(
+        spec.firefox_user_prefs['urlclassifier.features.fingerprinting.annotate.skipURLs'],
+        ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+    );
+    assert.equal(spec.firefox_user_prefs['ui.systemUsesDarkTheme'], 0);
+    assert.equal(spec.firefox_user_prefs['layout.css.prefers-color-scheme.content-override'], 1);
+    assert.equal(spec.firefox_user_prefs['dom.webgpu.enabled'], false);
+    assert.equal(spec.firefox_user_prefs['gfx.blacklist.webgpu'], 4);
+    assert.equal(spec.firefox_user_prefs['dom.webserial.enabled'], false);
+    assert.equal(spec.firefox_user_prefs['dom.battery.enabled'], false);
+
+    // 2. Legacy/stale profileSpec with empty skipURLs cannot clobber anti-fraud exemptions in Vault launch
+    const { profileData, launchOptions } = buildVaultEphemeralProfileLaunchConfig({
+        deviceId: 'acct-c6649525b98c',
+        accountId: '662565f1-15c7-4196-8889-0ae2083c31cd',
+        email: 'bzkx291798@gmail.com',
+        profileSpec: {
+            id: 'acct-c6649525b98c',
+            os: 'windows',
+            presetId: winPreset.presetId,
+            firefox_user_prefs: {
+                'urlclassifier.features.fingerprinting.skipURLs': ''
+            }
+        },
+        proxy: 'socks5://198.51.100.25:1080',
+        proxyGeo: { ip: '198.51.100.25', country: 'US', timezone: 'America/Chicago' },
+        profilesDir: path.join(tmpDir, 'profiles'),
+        profileDir: path.join(tmpDir, 'profiles', 'acct-c6649525b98c'),
+        storageStatePath: path.join(tmpDir, 'profiles', 'acct-c6649525b98c', 'storage-state.json')
+    });
+    assert.equal(
+        launchOptions.firefox_user_prefs['urlclassifier.features.fingerprinting.skipURLs'],
+        ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+    );
+    assert.equal(
+        profileData.firefox_user_prefs['urlclassifier.features.fingerprinting.skipURLs'],
+        ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+    );
+
+    // 3. Existing vault-local browser-data/prefs.js scrubs stale managed prefs while keeping user site state
+    const browserDataDir = path.join(tmpDir, 'browser-data');
+    fs.mkdirSync(browserDataDir, { recursive: true, mode: 0o700 });
+    const prefsJsPath = path.join(browserDataDir, 'prefs.js');
+    fs.writeFileSync(
+        prefsJsPath,
+        [
+            '// Mozilla User Preferences',
+            'user_pref("urlclassifier.features.fingerprinting.skipURLs", "");',
+            'user_pref("ui.systemUsesDarkTheme", 1);',
+            'user_pref("network.dns.disableIPv6", false);',
+            'user_pref("dom.webgpu.enabled", true);',
+            'user_pref("custom.site.zoom.level", "110");',
+            ''
+        ].join('\n'),
+        { mode: 0o600 }
+    );
+    const scrubbed = scrubStaleManagedFirefoxPrefsInDir(browserDataDir, { requireOwner: false });
+    assert.equal(scrubbed, true);
+    const afterText = fs.readFileSync(prefsJsPath, 'utf8');
+    assert.doesNotMatch(afterText, /urlclassifier\.features\.fingerprinting\.skipURLs/);
+    assert.doesNotMatch(afterText, /ui\.systemUsesDarkTheme/);
+    assert.doesNotMatch(afterText, /network\.dns\.disableIPv6/);
+    assert.doesNotMatch(afterText, /dom\.webgpu\.enabled/);
+    assert.match(afterText, /custom\.site\.zoom\.level/);
 });

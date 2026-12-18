@@ -85,6 +85,8 @@ import {
     expandCompatibleLanguages
 } from './device-presets.js';
 import {
+    ANTIFRAUD_ETP_EXEMPTION_PREFS,
+    CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
     buildCoherentLaunchSpec,
     resolveDefaultCanvasNoise,
     applyDeterministicCanvasNoisePrefs,
@@ -600,7 +602,7 @@ async function captureNonIntrusiveStorageState(session, { evalTimeoutMs = NON_IN
                 }
             }
         } catch {
-            // Ignore pages mid-navigation
+            // Ignore pages mid-navigation or blocked on modal/frozen JS and fall back to sibling tabs
         }
     }
 
@@ -2067,14 +2069,28 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 });
             }
 
+            const rawFallbackColorScheme = String(mergedOptions.overrides?.colorScheme || '').trim().toLowerCase();
+            const fallbackUseDarkTheme = rawFallbackColorScheme === 'dark';
+            const fallbackShouldBlockWebgpu =
+                Boolean(headless) ||
+                Boolean(cloudMode) ||
+                normalizeShortOs(targetOs) !== normalizeShortOs(process.platform);
+            const fallbackBaselinePrefs = {
+                ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
+                ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+                'ui.systemUsesDarkTheme': fallbackUseDarkTheme ? 1 : 0,
+                'layout.css.prefers-color-scheme.content-override': fallbackUseDarkTheme ? 0 : 1,
+                ...(fallbackShouldBlockWebgpu ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {})
+            };
             const mergedFirefoxUserPrefs = launchSpec
                 ? {
                       ...launchSpec.firefox_user_prefs,
                       ...effectiveFirefoxUserPrefs
                   }
-                : hasCallerFirefoxUserPrefs
-                  ? { ...effectiveFirefoxUserPrefs }
-                  : null;
+                : {
+                      ...fallbackBaselinePrefs,
+                      ...effectiveFirefoxUserPrefs
+                  };
             const mergedLaunchConfig = launchSpec
                 ? { ...launchSpec.config }
                 : {
@@ -2143,11 +2159,15 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     normalizeShortOs(targetOs) !== hostShortOs ||
                     (hostShortOs === 'lin' && !mergedOptions.hostGpu);
                 const sharedPrefs = {
+                    ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
+                    ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
                     [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(
                         hardwareProfilePreset?.storageGb,
                         512
                     ),
-                    ...(shouldBlockSharedWebgpu ? { 'gfx.blacklist.webgpu': 4 } : {})
+                    'ui.systemUsesDarkTheme': fallbackUseDarkTheme ? 1 : 0,
+                    'layout.css.prefers-color-scheme.content-override': fallbackUseDarkTheme ? 0 : 1,
+                    ...(shouldBlockSharedWebgpu ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {})
                 };
                 browser = await getOrCreateSharedBrowser({
                     os: targetOs,

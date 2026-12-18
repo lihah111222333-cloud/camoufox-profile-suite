@@ -61,6 +61,31 @@ export const QUOTA_FIXED_LIMIT_PREF = 'dom.quotaManager.temporaryStorage.fixedLi
 const QUOTA_INT32_MAX_KB = 2147483647;
 
 /**
+ * Exempt payment & KYC anti-fraud frames (Stripe Radar m.stripe.network / Persona KYC) from
+ * Gecko Shavar fingerprinting URLClassifier blocking (`NS_ERROR_FINGERPRINTING_URI`) while
+ * keeping stock Firefox 159 Standard ETP active across all general third-party trackers.
+ */
+export const ANTIFRAUD_FINGERPRINTING_SKIP_URLS =
+    '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*';
+export const ANTIFRAUD_ETP_EXEMPTION_PREFS = Object.freeze({
+    'urlclassifier.features.fingerprinting.skipURLs': ANTIFRAUD_FINGERPRINTING_SKIP_URLS,
+    'urlclassifier.features.fingerprinting.annotate.skipURLs': ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+});
+
+/**
+ * Peripheral & host screen-capture isolation prefs shared across Studio, Vault, and Farm profiles.
+ */
+export const CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS = Object.freeze({
+    'dom.webserial.enabled': false,
+    'dom.battery.enabled': false,
+    'dom.vibrator.enabled': false,
+    'dom.vr.enabled': false,
+    'dom.webxr.enabled': false,
+    'media.getdisplaymedia.screencapturekit.enabled': false,
+    'media.getdisplaymedia.screencapturekit.picker.enabled': false
+});
+
+/**
  * Deterministically compute Gecko's `dom.quotaManager.temporaryStorage.fixedLimit` (in KiB)
  * from the spoofed hardware SKU's `storageGb` instead of `fs.statfsSync(os.homedir())`,
  * preventing the host partition's block capacity from leaking into `CAMOU_PREFS_*` / `user.js`
@@ -1499,6 +1524,8 @@ export function buildCoherentLaunchSpec(opts = {}) {
         Boolean(canvasNoise) ||
         resolvedHardware.shortOs !== hostShort ||
         (hostShort === 'lin' && !hostGpu);
+    const rawColorScheme = String(overrides?.colorScheme || '').trim().toLowerCase();
+    const useDarkTheme = rawColorScheme === 'dark';
 
     const resolvedTz = timezone || timezoneId || null;
 
@@ -1531,12 +1558,17 @@ export function buildCoherentLaunchSpec(opts = {}) {
     // 否则会破坏 WebRTC mDNS 隐藏（泄漏宿主机局域网/TUN IPv6）并触发未授权媒体权限异常。
     const firefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
         {
+            ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
+            ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
             ...geometry.firefox_user_prefs,
             [QUOTA_FIXED_LIMIT_PREF]: resolvedHardware.quotaFixedLimitKb,
+            // Pin OS/content color-scheme deterministically per profile (default light) so host Dark Mode never leaks
+            'ui.systemUsesDarkTheme': useDarkTheme ? 1 : 0,
+            'layout.css.prefers-color-scheme.content-override': useDarkTheme ? 0 : 1,
             ...(resolvedHardware.cpuIdentityPref
                 ? { 'general.cpu_identity': resolvedHardware.cpuIdentityPref }
                 : {}),
-            ...(shouldBlockWebgpu ? { 'gfx.blacklist.webgpu': 4 } : {}),
+            ...(shouldBlockWebgpu ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {}),
             ...(extraPrefs && typeof extraPrefs === 'object' && !Array.isArray(extraPrefs)
                 ? extraPrefs
                 : {})
@@ -1717,6 +1749,9 @@ export function selectHostAffinityPresetPool(
 export default {
     SDK_LAUNCHER_CONSTANTS,
     BROWSER_CHROME_HEIGHT,
+    ANTIFRAUD_FINGERPRINTING_SKIP_URLS,
+    ANTIFRAUD_ETP_EXEMPTION_PREFS,
+    CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
     getInstalledCamoufoxMajorVersion,
     normalizeShortOs,
     normalizeCamoufoxOs,
