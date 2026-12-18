@@ -11,6 +11,7 @@ const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const SD = await import(ROOT + '/farm/core/state-dir.mjs');
+const VO = await import(ROOT + '/farm/core/vault-outbox.mjs');
 
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18085';
 const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
@@ -29,6 +30,75 @@ function appendLedger(email, extra) {
     const file = process.env.ACCOUNT_LEDGER || path.join(ROOT, 'farm/state/accounts-qr.jsonl');
     fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), email, ...extra }) + '\n', { mode: 0o600 });
   } catch { /* ignore */ }
+}
+
+async function syncVaultOAuth({ email, acctId = '', token, nativeProfile = '', exitSn = '', log = () => {} }) {
+  try {
+    if (!token || !token.refresh_token) return;
+    const oauthToken = {
+      provider: 'antigravity',
+      refresh_token: token.refresh_token,
+      access_token: token.access_token || '',
+      id_token: token.id_token || '',
+      scope: token.scope || '',
+      tier_id: token.tier_id || null,
+      project_id: token.project_id || null,
+      eligibility: token.eligibility || null,
+      validation_required: Boolean(token.validation_required),
+      models_count: Number(token.models_count || 0),
+      expires_at: token.expires_at || null,
+    };
+    const now = new Date().toISOString();
+    await VO.pushOrEnqueueIngest({
+      email: String(email || '').trim().toLowerCase(),
+      acctId: acctId || nativeProfile || '',
+      rotate: true,
+      oauthToken,
+      accountPatch: {
+        lastEvent: 'antigravity-oauth',
+        ...(nativeProfile ? { primaryDeviceId: nativeProfile } : {}),
+        ...(exitSn ? { exitSn } : {}),
+        ...(token.eligibility ? { eligibility: token.eligibility } : {}),
+        validationRequired: Boolean(token.validation_required),
+        ...(token.project_id ? { projectId: token.project_id } : {}),
+        ...(Number(token.models_count || 0) > 0 ? { modelsCount: Number(token.models_count) } : {}),
+        lastCheckedAt: now,
+      },
+      events: [{
+        eventType: 'antigravity-oauth',
+        occurredAt: now,
+        payload: {
+          ok: token.eligibility === 'ready', stage: 'done', hasToken: true,
+          eligibility: token.eligibility || '', projectId: token.project_id || '',
+          validationRequired: Boolean(token.validation_required), modelsCount: Number(token.models_count || 0),
+        },
+      }],
+    }, { log });
+  } catch (e) {
+    log('AF Vault OAuth 同步失败: ' + String((e && e.message) || e).slice(0, 140));
+  }
+}
+
+async function syncVaultDeviceAttempt({ email, acctId = '', deviceId = '', flowType = 'antigravity_validation', reason = 'not-verified', targetNumber = '', taskId = '', exitIp = '', occurredAt = new Date().toISOString(), log = () => {} }) {
+  try {
+    await VO.pushOrEnqueueIngest({
+      email: String(email || '').trim().toLowerCase(),
+      acctId: acctId || '',
+      events: [{
+        eventType: 'device_attempt',
+        occurredAt,
+        payload: {
+          device_id: deviceId || undefined,
+          sender_device_id: deviceId || undefined,
+          target_number: targetNumber || undefined,
+          reason, flow_type: flowType, exit_ip: exitIp || undefined,
+          task_id: taskId || undefined,
+        },
+      }],
+    }, { log });
+  } catch (e) {
+    log('AF Vault device_attempt 同步失败: ' + String((e && e.message) || e).slice(0, 120));
+  }
 }
 
 function appendLocalVerificationEvent(body) {
@@ -111,6 +181,7 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
       models_count: 0, hub_version: v, exit: exitSn || '', native_profile: nativeProfile || '', via: 'antigravity-oauth-same-session',
     };
     AO.saveTokens(tok);
+    await syncVaultOAuth({ email, acctId: nativeProfile, token: tok, nativeProfile, exitSn, log });
     appendLedger(email, { event: 'antigravity-oauth', ok: pr.eligibility === 'ready', eligibility: pr.eligibility || '', projectId: pr.projectId || '', validationRequired: Boolean(pr.validationUrl), via: 'same-session' });
     log('AF RT 完成 | eligibility=' + (pr.eligibility || '') + ' | project=' + (pr.projectId || '') + ' | 需要验证=' + Boolean(pr.validationUrl));
     return { ok: true, token: tok, eligibility: pr.eligibility || '', projectId: pr.projectId || '', validationUrl: pr.validationUrl || '', version: v };
@@ -165,6 +236,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       // 同会话验证成功后也会写本地 page_advanced；这里在服务端用量之外再读本地事件，
       // 避免追踪开关关闭时重复使用已经成功两次的设备。
       const localVerifiedCounts = new Map();
+      const localBlockedKeys = new Set();
       try {
         const cutoff = Date.now() - 168 * 3600 * 1000;
         const seenEv = new Set();
@@ -172,7 +244,15 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
           if (!line.trim()) continue;
           try {
             const ev = JSON.parse(line);
-            if (!ev || (ev.event_type || ev.eventType) !== 'page_advanced' || String(ev.reason || '') !== 'verified') continue;
+            const evType = String(ev.event_type || ev.eventType || '');
+            const ts0 = Date.parse(String(ev.occurred_at || ev.occurredAt || ev.ts || ''));
+            if (Number.isFinite(ts0) && ts0 < Date.now() - 168 * 3600 * 1000) continue;
+            const keys0 = [...new Set([ev.device_id, ev.deviceId, ev.sender_device_id, ev.senderDeviceId, ev.scan_device_sn, ev.scanDeviceSn].map((v) => String(v || '').trim()).filter(Boolean))];
+            if (evType === 'quota' || evType === 'device_attempt') {
+              for (const k of keys0) localBlockedKeys.add(k);
+              continue;
+            }
+            if (evType !== 'page_advanced' || String(ev.reason || '') !== 'verified') continue;
             const id = String(ev.event_id || ev.eventId || '');
             if (id && seenEv.has(id)) continue;
             if (id) seenEv.add(id);
@@ -192,6 +272,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
         const ks = keysOf(x);
         if (ks.some((k) => quotaKeys.has(k) || verifiedKeys.has(k) || badKeys.has(k))) return false;
         if (ks.some((k) => (localVerifiedCounts.get(k) || 0) >= 2)) return false;
+        if (ks.some((k) => localBlockedKeys.has(k))) return false;
         return true;
       });
       if (!ordered.length) throw new Error('AF 没有可用发信设备');
@@ -225,6 +306,14 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
         if (delivered) {
           stop = 'delivered-not-advanced';
           log('AF 短信已 delivered 但页面未推进，停止对同一目标号重发');
+          const at = new Date().toISOString();
+          const did = dev.device_id || keyOf(dev);
+          appendLocalVerificationEvent({
+            event_type: 'device_attempt', flow_type: 'antigravity_validation',
+            device_id: did, sender_device_id: did, sms_task_id: sentTaskId || undefined,
+            target_number: target.number, reason: stop, exit_ip: exitIp || '', occurred_at: at,
+          });
+          await syncVaultDeviceAttempt({ email, acctId: token?.native_profile || '', deviceId: did, flowType: 'antigravity_validation', reason: stop, targetNumber: target.number, taskId: sentTaskId, exitIp: exitIp || '', occurredAt: at, log });
           break;
         }
         log('AF 第 ' + keyOf(dev) + ' 台未通过（' + (taskStatus || 'pending') + '），继续下一台');
@@ -248,6 +337,9 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
         try { if (verifyLocal) verifyLocal.stop(); } catch { /* ignore */ }
       }
       log('AF 资格验证结果: ' + JSON.stringify({ ok: fin?.ok, eligibility: fin?.eligibility, projectId: fin?.projectId, modelsCount: fin?.modelsCount }));
+      if (fin?.eligibility) {
+        await syncVaultOAuth({ email, acctId: nativeProfile || '', token: { ...token, eligibility: fin.eligibility, project_id: fin.projectId || token.project_id || '', validation_required: fin.eligibility !== 'ready', models_count: fin.modelsCount || 0 }, nativeProfile: nativeProfile || '', exitSn, log });
+      }
       if (fin?.eligibility === 'ready') {
         const verifiedAt = new Date().toISOString();
         const verifiedDevId = sendDev.device_id || keyOf(sendDev);

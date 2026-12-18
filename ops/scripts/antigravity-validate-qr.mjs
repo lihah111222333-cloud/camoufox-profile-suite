@@ -142,7 +142,7 @@ function selectAntigravitySmsDevices({
                 if (!keys.length) continue;
                 const evType = String(j.event_type || j.eventType || '').trim();
                 const reason = String(j.reason || '').trim();
-                if (evType === 'quota') {
+                if (evType === 'quota' || evType === 'device_attempt') {
                     for (const k of keys) quota7d.add(k);
                 } else if (evType === 'page_advanced' && reason === 'verified') {
                     const evObj = {
@@ -179,12 +179,11 @@ function selectAntigravitySmsDevices({
                 if (Number.isFinite(ts) && (ts < devCutoff || ts > nowMs + 60_000)) continue;
                 const kind = String(j.kind || '').trim();
                 const resStr = String(j.result || '').trim();
-                if (kind === 'quota' || resStr === 'device-quota') {
+                if (kind === 'quota' || kind === 'device_attempt' || resStr === 'device-quota' || resStr === 'delivered-not-advanced') {
                     for (const k of keys) quota7d.add(k);
                 } else if (
                     (kind === 'page_advanced' && (!j.reason || String(j.reason) === 'verified'))
                     || resStr === 'page-advanced'
-                    || resStr === 'delivered'
                 ) {
                     const taskId = String(j.task_id || j.taskId || '').trim();
                     const target = String(j.target || j.phone || j.phoneE164 || '').trim();
@@ -581,9 +580,29 @@ try {
                 }
 
                 const tid = sent.rr.data && (sent.rr.data.task_id || sent.rr.data.id);
+                let taskStatus = '';
+                if (tid) {
+                    const ts = await D.waitSmsResult(EDGE, String(tid), { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
+                    taskStatus = String(ts?.status || '');
+                }
                 const vaultEvents = [];
                 const vaultPhoneUsage = [];
                 const occurredAt = new Date().toISOString();
+                if (!landed && stopReason !== 'device-quota' && tid) {
+                    const attemptDevId = sent.dev.device_id || sent.sn;
+                    appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
+                        event_type: 'device_attempt', flow_type: 'antigravity_validation',
+                        device_id: attemptDevId || undefined, sender_device_id: attemptDevId || undefined,
+                        sms_task_id: String(tid), target_number: target.number, task_status: taskStatus || undefined,
+                        scope: 'unknown', reason: taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified',
+                        exit_ip: exitIp, occurred_at: occurredAt,
+                    });
+                    if (tracker && tracker.enabled) {
+                        tracker.event({ eventType: 'device_attempt', deviceId: attemptDevId || undefined, senderDeviceId: attemptDevId || undefined, targetNumber: target.number, scope: 'unknown', reason: taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified', flowType: 'antigravity_validation', exitIp, taskId: String(tid), evidenceExcerpt: info.text.slice(0, 500), occurredAt });
+                    }
+                    vaultEvents.push({ eventType: 'device_attempt', occurredAt, payload: { device_id: attemptDevId, sender_device_id: attemptDevId, target_number: target.number, reason: taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified', flow_type: 'antigravity_validation', exit_ip: exitIp, task_id: String(tid), task_status: taskStatus || '', evidence_excerpt: info.text.slice(0, 500) } });
+                    vaultPhoneUsage.push({ phoneE164: target.number, kind: 'device_attempt', deviceId: String(attemptDevId || ''), ok: false, detail: { result: 'device-attempt', device: sent.sn, flow_type: 'antigravity_validation', exit_ip: exitIp, task_status: taskStatus }, occurredAt });
+                }
                 if (stopReason === 'device-quota') {
                     const quotaDevId = sent.dev.device_id || sent.sn;
                     if (tracker && tracker.enabled) {
