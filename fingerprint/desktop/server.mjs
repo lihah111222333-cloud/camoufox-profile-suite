@@ -19401,12 +19401,28 @@ function isEphemeralVaultSessionAlive(entry) {
     return Boolean(mgr.browser || mgr.context);
 }
 
-async function captureVaultContextFallbackState(profileMgr, existingStatePath = null) {
+const VAULT_PAGE_EVAL_TIMEOUT_MS = 1500;
+
+function withVaultBoundedTimeout(promise, timeoutMs = VAULT_PAGE_EVAL_TIMEOUT_MS) {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            reject(Object.assign(new Error(`vault_eval_timeout_${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+        }, timeoutMs);
+    });
+    return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+async function captureVaultContextFallbackState(profileMgr, existingStatePath = null, { evalTimeoutMs = VAULT_PAGE_EVAL_TIMEOUT_MS } = {}) {
     const context = profileMgr?.context;
     if (!context) return null;
     if (typeof context.isClosed === 'function' && context.isClosed()) return null;
     try {
-        const cookies = typeof context.cookies === 'function' ? await context.cookies() : [];
+        const cookies = typeof context.cookies === 'function'
+            ? await withVaultBoundedTimeout(context.cookies(), Math.max(evalTimeoutMs, 3000))
+            : [];
         const originsMap = new Map();
         const diskPath = existingStatePath || profileMgr?.storageStatePath || null;
         if (diskPath) {
@@ -19429,27 +19445,30 @@ async function captureVaultContextFallbackState(profileMgr, existingStatePath = 
             }
         }
         const pages = typeof context.pages === 'function' ? context.pages() : [];
-        const seenOrigins = new Set();
+        const capturedOrigins = new Set();
         for (const pg of pages) {
             if (!pg || (typeof pg.isClosed === 'function' && pg.isClosed())) continue;
             const url = typeof pg.url === 'function' ? String(pg.url() || '') : '';
             if (!/^https?:/i.test(url)) continue;
             let origin = '';
             try { origin = new URL(url).origin; } catch { continue; }
-            if (!origin || seenOrigins.has(origin)) continue;
-            seenOrigins.add(origin);
+            if (!origin || capturedOrigins.has(origin)) continue;
             try {
-                const localStorage = await pg.evaluate(() => {
-                    const out = [];
-                    for (let i = 0; i < window.localStorage.length; i += 1) {
-                        const name = window.localStorage.key(i);
-                        if (name !== null) {
-                            out.push({ name, value: String(window.localStorage.getItem(name) ?? '') });
+                const localStorage = await withVaultBoundedTimeout(
+                    pg.evaluate(() => {
+                        const out = [];
+                        for (let i = 0; i < window.localStorage.length; i += 1) {
+                            const name = window.localStorage.key(i);
+                            if (name !== null) {
+                                out.push({ name, value: String(window.localStorage.getItem(name) ?? '') });
+                            }
                         }
-                    }
-                    return out;
-                });
+                        return out;
+                    }),
+                    evalTimeoutMs
+                );
                 if (Array.isArray(localStorage)) {
+                    capturedOrigins.add(origin);
                     if (localStorage.length > 0) {
                         originsMap.set(origin, { origin, localStorage });
                     } else {
@@ -19457,7 +19476,7 @@ async function captureVaultContextFallbackState(profileMgr, existingStatePath = 
                     }
                 }
             } catch {
-                // ignore navigating page
+                // Ignore navigating/frozen/modal-blocked tab and try any sibling tab on the same origin
             }
         }
         return {
@@ -20609,6 +20628,9 @@ async function finalizeLocalVaultWorkspaceSession(accountId, {
             clearInterval(entry.watchTimer);
             entry.watchTimer = null;
         }
+        if (entry.flushingPromise) {
+            await entry.flushingPromise.catch(() => {});
+        }
 
         let fallbackState = null;
         let finalStorageState = null;
@@ -20739,7 +20761,9 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         }).catch(() => {});
     }
 
-    let browser = detectLocalBrowser({ allowStockFallback: false });
+    let browser = typeof _vaultProfileFactoryForTests === 'function'
+        ? { kind: 'camoufox', executable: 'mock-camoufox-test-factory', label: 'Mock Camoufox' }
+        : detectLocalBrowser({ allowStockFallback: false });
     if (!browser) {
         try {
             browser = await ensureCamoufoxEngineInstalledBackground();
@@ -20967,6 +20991,7 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         heartbeatTimer: null,
         watchTimer: null,
         flushingState: false,
+        flushingPromise: null,
         stoppingPromise: null
     };
     localVaultWorkspaceSessions.set(resolvedAccountId, entry);
@@ -20981,9 +21006,9 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
             return;
         }
         entry.flushingState = true;
-        captureVaultContextFallbackState(entry.profileMgr, entry.storageStatePath)
+        entry.flushingPromise = captureVaultContextFallbackState(entry.profileMgr, entry.storageStatePath)
             .then((snap) => {
-                if (!snap || !entry.storageStatePath) return;
+                if (entry.stoppingPromise || !snap || !entry.storageStatePath) return;
                 if (countStorageStateCookies(snap) === 0) {
                     const prev = readJsonFileBestEffort(entry.storageStatePath);
                     if (prev && countStorageStateCookies(prev) > 0) return;
@@ -20996,6 +21021,7 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
             .catch(() => {})
             .finally(() => {
                 entry.flushingState = false;
+                entry.flushingPromise = null;
             });
     };
 
@@ -29065,7 +29091,9 @@ export const __serverTestHooks = {
     INTERNAL_VAULT_RPC_METHODS,
     ephemeralVaultSessions,
     VAULT_ANTI_DETECT_BASE_PREFS,
+    VAULT_INTERACTIVE_TAB_PREFS,
     VAULT_PROXY_HARDENING_PREFS,
+    captureVaultContextFallbackState,
     scrubStaleManagedFirefoxPrefsInDir,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,

@@ -39,14 +39,18 @@ const CLOUD_SERVER_PRESETS = Object.freeze({
     vpn1: 'https://156.238.245.223:9443'
 });
 
-function parseArgs(argv) {
+export const ALL_OTA_CLIENT_PLATFORMS = Object.freeze(['macos-arm64', 'macos-x64', 'windows-x64']);
+
+export function parseArgs(argv) {
     const opts = {
         tag: (process.env.CAMOUFOX_CLOUD_TARGET || '').trim().toLowerCase(),
         server: process.env.CLOUD_SERVER_URL || '',
         user: process.env.CLOUD_ADMIN_USER || '',
         pass: process.env.CLOUD_ADMIN_PASS || '',
         edition: 'both',
-        platform: 'macos-arm64',
+        platform: '',
+        platformExplicit: false,
+        kind: '',
         version: '',
         notes: '',
         file: '',
@@ -60,12 +64,21 @@ function parseArgs(argv) {
         else if (a === '--user' && argv[i + 1]) opts.user = argv[++i];
         else if (a === '--pass' && argv[i + 1]) opts.pass = argv[++i];
         else if (a === '--edition' && argv[i + 1]) opts.edition = argv[++i];
-        else if (a === '--platform' && argv[i + 1]) opts.platform = argv[++i];
+        else if (a === '--platform' && argv[i + 1]) {
+            opts.platform = argv[++i];
+            opts.platformExplicit = true;
+        }
+        else if (a === '--kind' && argv[i + 1]) opts.kind = argv[++i].trim();
         else if (a === '--version' && argv[i + 1]) opts.version = argv[++i];
         else if (a === '--notes' && argv[i + 1]) opts.notes = argv[++i];
         else if (a === '--file' && argv[i + 1]) opts.file = argv[++i];
         else if (a === '--pack-patch') opts.packPatch = true;
         else if (a === '--insecure' || a === '-k') opts.insecure = true;
+    }
+    if (!opts.platform) {
+        // Universal JS/UI hot-patches (--pack-patch) MUST default to all client platforms so Intel Macs / Windows
+        // never get left on stale manifest slots or suffer single-platform SHA-256 drift.
+        opts.platform = opts.packPatch ? 'all' : 'macos-arm64';
     }
     if (!opts.server && opts.tag && CLOUD_SERVER_PRESETS[opts.tag]) {
         opts.server = CLOUD_SERVER_PRESETS[opts.tag];
@@ -83,6 +96,23 @@ function parseArgs(argv) {
         } catch {}
     }
     return opts;
+}
+
+export function isUniversalAppPatchFile(filePath, explicitKind = '') {
+    if (String(explicitKind || '').trim().toLowerCase() === 'app-patch') return true;
+    const base = path.basename(String(filePath || '').trim());
+    return /-patch-[0-9A-Za-z._-]+\.tar\.gz$/i.test(base);
+}
+
+export function resolveTargetPlatforms(opts) {
+    const rawPlatformArg = String(opts?.platform || (opts?.packPatch ? 'all' : 'macos-arm64')).trim();
+    const targetPlatforms = rawPlatformArg.toLowerCase() === 'all'
+        ? [...ALL_OTA_CLIENT_PLATFORMS]
+        : rawPlatformArg.split(',').map((s) => s.trim()).filter(Boolean);
+    if (opts?.file && targetPlatforms.length > 1 && !isUniversalAppPatchFile(opts.file, opts.kind)) {
+        throw new Error('Refusing to upload a single native binary --file to multiple platforms. Specify one --platform per binary.');
+    }
+    return targetPlatforms;
 }
 
 function copyCleanDir(src, dst) {
@@ -385,12 +415,11 @@ async function main() {
     const cookie = (Array.isArray(setCookies) ? setCookies[0] : String(setCookies || '')).split(';')[0];
     if (!cookie) throw new Error('No session cookie returned by /api/auth/login');
 
-    const rawPlatformArg = String(opts.platform || 'macos-arm64').trim();
-    const targetPlatforms = rawPlatformArg.toLowerCase() === 'all'
-        ? ['macos-arm64', 'macos-x64', 'windows-x64']
-        : rawPlatformArg.split(',').map((s) => s.trim()).filter(Boolean);
-    if (opts.file && targetPlatforms.length > 1) {
-        console.error('Refusing to upload a single binary --file to multiple platforms. Specify one --platform per binary.');
+    let targetPlatforms;
+    try {
+        targetPlatforms = resolveTargetPlatforms(opts);
+    } catch (platErr) {
+        console.error(platErr.message);
         process.exit(1);
     }
 
@@ -401,7 +430,7 @@ async function main() {
             let filePath = opts.file;
             let filename = filePath ? path.basename(filePath).replace(/\s+/g, '-') : '';
             let sha256 = '';
-            let kind = '';
+            let kind = opts.kind || (isUniversalAppPatchFile(filePath) ? 'app-patch' : '');
             if (opts.packPatch) {
                 const built = buildAppHotPatch(ed, opts.version);
                 tmpRoot = built.tmpRoot;

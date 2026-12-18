@@ -82,7 +82,7 @@ export const TEST_SUITES = {
     security: 'cd tests/security && node --test',
     'version-guard': 'node --test tests/version-guard.test.mjs',
     camera: 'node --test tests/camera-fingerprint.test.mjs',
-    cloud: 'node --test tests/cloud-updater.test.mjs tests/cloud-gateway.test.mjs tests/cloud-bridge.test.mjs tests/cloud-backend-hardening.test.mjs tests/knockd.test.mjs tests/stream-manager.test.mjs',
+    cloud: 'node --test tests/cloud-updater.test.mjs tests/cloud-gateway.test.mjs tests/cloud-bridge.test.mjs tests/cloud-backend-hardening.test.mjs tests/knockd.test.mjs tests/stream-manager.test.mjs tests/vault-single-window-focus-ota-chaos.test.mjs',
     'desktop-app-updater': 'node --test tests/desktop-app-updater.test.mjs',
     'remote-ops': 'node --test tests/remote-ops.test.mjs',
     all: [

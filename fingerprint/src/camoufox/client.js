@@ -514,9 +514,25 @@ export function loadStorageState(profileId, profilesDir = getConfiguredProfilesD
     }
 }
 
-async function captureNonIntrusiveStorageState(session) {
+const NON_INTRUSIVE_EVAL_TIMEOUT_MS = 1500;
+
+function raceBoundedStorageOp(promise, timeoutMs = NON_INTRUSIVE_EVAL_TIMEOUT_MS) {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            reject(Object.assign(new Error(`camoufox_storage_op_timeout_${timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+        }, timeoutMs);
+    });
+    return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+async function captureNonIntrusiveStorageState(session, { evalTimeoutMs = NON_INTRUSIVE_EVAL_TIMEOUT_MS } = {}) {
     const { context, storageStatePath } = session;
-    const rawCookies = typeof context?.cookies === 'function' ? await context.cookies() : [];
+    const rawCookies = typeof context?.cookies === 'function'
+        ? await raceBoundedStorageOp(context.cookies(), Math.max(evalTimeoutMs, 3000))
+        : [];
     const cookies = Array.isArray(rawCookies) ? structuredClone(rawCookies) : [];
 
     const originsMap = new Map();
@@ -549,6 +565,7 @@ async function captureNonIntrusiveStorageState(session) {
     }
 
     const openPages = typeof context?.pages === 'function' ? context.pages() : [];
+    const capturedOrigins = new Set();
     for (const pg of openPages) {
         if (!pg || pg.isClosed?.() === true) continue;
         const pageUrl = typeof pg.url === 'function' ? String(pg.url() || '') : '';
@@ -559,19 +576,23 @@ async function captureNonIntrusiveStorageState(session) {
         } catch {
             continue;
         }
-        if (!origin) continue;
+        if (!origin || capturedOrigins.has(origin)) continue;
         try {
-            const items = await pg.evaluate(() => {
-                const out = [];
-                for (let i = 0; i < window.localStorage.length; i += 1) {
-                    const name = window.localStorage.key(i);
-                    if (name !== null) {
-                        out.push({ name, value: String(window.localStorage.getItem(name) ?? '') });
+            const items = await raceBoundedStorageOp(
+                pg.evaluate(() => {
+                    const out = [];
+                    for (let i = 0; i < window.localStorage.length; i += 1) {
+                        const name = window.localStorage.key(i);
+                        if (name !== null) {
+                            out.push({ name, value: String(window.localStorage.getItem(name) ?? '') });
+                        }
                     }
-                }
-                return out;
-            });
+                    return out;
+                }),
+                evalTimeoutMs
+            );
             if (Array.isArray(items)) {
+                capturedOrigins.add(origin);
                 if (items.length > 0) {
                     originsMap.set(origin, { origin, localStorage: items });
                 } else {
