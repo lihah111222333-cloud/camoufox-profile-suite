@@ -3938,7 +3938,7 @@ export function createAccountVaultStore({
         executionMode = 'cloud_stream',
         maxSessionMinutes = DEFAULT_GRANT_MAX_SESSION_MINUTES,
         expiresAt = null,
-        note = null,
+        note = undefined,
         allowProxyGeoMismatch = false,
         actor = 'system',
         ip = null
@@ -4009,6 +4009,7 @@ export function createAccountVaultStore({
         }
 
         const parsedExpiresIso = parseOptionalTimestamp(expiresAt, 'expiresAt');
+        const hasExplicitNote = note !== undefined;
         const cleanNote = (note === null || note === undefined)
             ? null
             : (String(note).trim().slice(0, 1000) || null);
@@ -4046,6 +4047,7 @@ export function createAccountVaultStore({
 
                 let grantRow;
                 if (existingRows[0]) {
+                    const effectiveNote = hasExplicitNote ? cleanNote : (existingRows[0].note ?? null);
                     const { rows: updatedRows } = await client.query(
                         `UPDATE vault.account_grants
                          SET username_snapshot = $2,
@@ -4066,7 +4068,7 @@ export function createAccountVaultStore({
                             cleanExecutionMode,
                             rawMinutes,
                             parsedExpiresIso,
-                            cleanNote,
+                            effectiveNote,
                             cleanActor,
                             nowIso,
                             allowGeoMismatch
@@ -5249,6 +5251,138 @@ export function createAccountVaultStore({
         });
     }
 
+    async function updateWorkspaceGrantNote({
+        userId = null,
+        accountId = null,
+        grantId = null,
+        note = null,
+        actor = null,
+        ip = null,
+        isAdmin = false
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(grantId, 'grantId');
+        assertNoNullByte(note, 'note');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanGrantId = grantId !== null && grantId !== undefined ? String(grantId).trim() : '';
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanAccountId = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+        const cleanActor = String(actor || cleanUserId || 'user').trim() || 'user';
+        const cleanNote = (note === null || note === undefined)
+            ? null
+            : (String(note).trim().slice(0, 1000) || null);
+
+        return withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+
+            let grantRow = null;
+            if (!isAdmin) {
+                if (!cleanUserId || !cleanAccountId) {
+                    throw makeError('Account grant required', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const acct = await resolveAccountRow(client, cleanAccountId);
+                if (!acct) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const { rows } = await client.query(
+                    `SELECT *
+                     FROM vault.account_grants
+                     WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                     FOR UPDATE`,
+                    [cleanUserId, acct.id]
+                );
+                grantRow = rows[0] || null;
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                if (cleanGrantId && grantRow.id !== cleanGrantId) {
+                    throw makeError('Account grant mismatch', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+                const grantPerms = Array.isArray(grantRow.perms) ? grantRow.perms : [];
+                if (!grantPerms.includes('view') && !grantPerms.includes('launch_cloud')) {
+                    throw makeError('Account grant lacks view permission', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+            } else {
+                if (cleanGrantId) {
+                    if (!UUID_RE.test(cleanGrantId)) {
+                        throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE id = $1::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanGrantId]
+                    );
+                    grantRow = rows[0] || null;
+                } else if (cleanUserId && cleanAccountId) {
+                    const acct = await resolveAccountRow(client, cleanAccountId);
+                    if (!acct) {
+                        throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanUserId, acct.id]
+                    );
+                    grantRow = rows[0] || null;
+                } else {
+                    throw makeError('grantId or (userId, accountId) is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 404, VAULT_ERROR_CODES.GRANT_NOT_FOUND);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+            }
+
+            const { rows: updatedRows } = await client.query(
+                `UPDATE vault.account_grants
+                 SET note = $2,
+                     updated_at = $3::timestamptz
+                 WHERE id = $1::uuid
+                 RETURNING *`,
+                [grantRow.id, cleanNote, nowIso]
+            );
+            const updatedRow = updatedRows[0] || grantRow;
+
+            await writeAudit(client, {
+                action: 'workspace.note.update',
+                actor: cleanActor,
+                actorType: isAdmin ? 'admin' : 'user',
+                accountId: grantRow.account_id,
+                ip,
+                ok: true,
+                detail: {
+                    grantId: grantRow.id,
+                    accountId: grantRow.account_id,
+                    userId: grantRow.user_id,
+                    hasNote: Boolean(cleanNote),
+                    noteLength: cleanNote ? cleanNote.length : 0
+                }
+            });
+
+            return {
+                grantId: updatedRow.id,
+                accountId: updatedRow.account_id,
+                userId: updatedRow.user_id,
+                note: updatedRow.note ?? null,
+                updatedAt: toIso(updatedRow.updated_at) ?? nowIso
+            };
+        });
+    }
+
     async function createCloudStreamSession({
         sessionId = null,
         accountId,
@@ -5469,6 +5603,7 @@ export function createAccountVaultStore({
         setGrantProxyOverride,
         clearGrantProxyOverride,
         recordGrantProxyRotation,
+        updateWorkspaceGrantNote,
         createCloudStreamSession,
         updateCloudStreamSession,
         listActiveCloudStreamSessions

@@ -3399,6 +3399,11 @@
               actionsHtml += `<button type="button" class="sm" data-action="rotate-vault-proxy" data-account-id="${esc(accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">${isRotating ? '轮换并探测中…' : '轮换 IP'}</button>`;
             }
           }
+          actionsHtml += `<button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="添加或修改该账号的备注（运行中也可随时备注）">备注</button>`;
+
+          const vaultNoteBadgeHtml = w.grantNote
+            ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="点击修改备注" style="padding:2px 7px;font-size:11px;max-width:100%;text-align:left;white-space:normal;word-break:break-word;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35);color:#bfdbfe;">✎ 备注: ${esc(w.grantNote)}</button></div>`
+            : `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="点击添加备注" style="padding:1px 6px;font-size:11px;opacity:.78;">+ 添加备注</button></div>`;
 
           return `<tr>
             <td>
@@ -3406,6 +3411,7 @@
               <div class="muted mono" style="font-size:11px;margin-top:2px;">
                 ${w.acctId ? `ACCT: ${esc(w.acctId)}` : ''}${w.acctId && w.deviceId ? ' · ' : ''}${w.deviceId ? `DEV: ${esc(w.deviceId)}` : ''}
               </div>
+              ${vaultNoteBadgeHtml}
             </td>
             <td>
               <div style="display:flex;flex-wrap:wrap;gap:4px;">${stageBadges.join('') || '<span class="muted">-</span>'}</div>
@@ -3416,7 +3422,7 @@
             <td>
               <div>${esc(expiryText)}</div>
               <div class="muted" style="font-size:11px;margin-top:2px;">单次上限 ${esc(maxMin)} 分钟</div>
-              ${w.grantNote ? `<div class="muted" style="font-size:11px;margin-top:2px;">备注: ${esc(w.grantNote)}</div>` : ''}
+              ${w.grantNote ? `<div class="muted" style="font-size:11px;margin-top:2px;word-break:break-word;">备注: ${esc(w.grantNote)}</div>` : ''}
             </td>
             <td>${statusHtml}</td>
             <td class="actions">${actionsHtml}</td>
@@ -3519,10 +3525,15 @@
           const localLaunchLabel = isLocalPulling
             ? '拉取中…'
             : (localBusyIds.has(p.id) ? '启动中…' : '⚡ 本地打开');
+          const canNoteProfile = Boolean(state.isAdmin || perms.has('edit_profile') || perms.has('launch') || perms.has('view'));
+          const profileNoteHtml = p.notes
+            ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="点击修改备注" style="padding:2px 7px;font-size:11px;max-width:100%;text-align:left;white-space:normal;word-break:break-word;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35);color:#bfdbfe;">✎ 备注: ${esc(p.notes)}</button></div>`
+            : (canNoteProfile ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="点击添加备注" style="padding:1px 6px;font-size:11px;opacity:.78;">+ 添加备注</button></div>` : '');
           return `<tr>
             <td>
               <strong>#${esc(p.serial_number || '')} ${esc(p.name)}</strong>
               <div class="muted" style="font-size:11px;">分组: ${esc(p.project_name || '未分组')} ${p.account_email ? ' · ' + esc(p.account_email) : ''}</div>
+              ${profileNoteHtml}
             </td>
             <td><span class="mono">${esc(p.persona_id)}</span></td>
             <td>${proxyHtml}</td>
@@ -3536,6 +3547,7 @@
               ${canShowCloudLaunch && canLaunch && !isRunningLocallyHere ? `<button type="button" class="${localReady ? 'sm' : 'primary sm'}" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
               ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭云端</button>` : ''}
               ${canReleaseLease ? `<button type="button" class="sm" data-action="release-local-lease" data-id="${esc(p.id)}" ${leaseReleaseInFlight.has(p.id) ? 'disabled' : ''}>释放占用</button>` : ''}
+              ${canNoteProfile ? `<button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="添加或修改环境备注（运行中也可随时备注）">备注</button>` : ''}
               ${perms.has('edit_profile') ? `<button type="button" class="sm" data-action="edit-profile" data-id="${esc(p.id)}">编辑</button>` : ''}
               ${perms.has('export_cookies') ? `<button type="button" class="sm" data-action="export-cookies" data-id="${esc(p.id)}">导出Cookie</button>` : ''}
               ${perms.has('delete_profile') ? `<button type="button" class="danger sm" data-action="delete-profile" data-id="${esc(p.id)}">删除</button>` : ''}
@@ -4781,6 +4793,130 @@
             }
           };
         }
+      }
+
+      function openQuickNoteModal({ heading, subtitle, initialNote, maxLen = 1000, onSave }) {
+        openModal(`
+          <h3>${esc(heading || '编辑备注')}</h3>
+          ${subtitle ? `<div class="muted mono" style="font-size:12px;margin-bottom:10px;word-break:break-all;">${esc(subtitle)}</div>` : ''}
+          <div class="field">
+            <label for="mQuickNoteInput">备注内容（支持随时修改，浏览器运行中也可直接保存）</label>
+            <textarea id="mQuickNoteInput" rows="3" maxlength="${Number(maxLen) || 1000}" placeholder="例如：已开 Max / 待绑卡 / 运营 1 号…" style="width:100%;resize:vertical;">${esc(initialNote || '')}</textarea>
+          </div>
+          <div id="mQuickNoteErr" class="err-box hidden" style="margin-bottom:10px;"></div>
+          <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap;">
+            <div>
+              ${initialNote ? '<button type="button" class="danger" id="mQuickNoteClearBtn">清空备注</button>' : ''}
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" data-action="close-modal">取消</button>
+              <button type="button" class="primary" id="mQuickNoteSaveBtn">保存备注</button>
+            </div>
+          </div>
+        `);
+        const inputEl = document.getElementById('mQuickNoteInput');
+        const errEl = document.getElementById('mQuickNoteErr');
+        const saveBtn = document.getElementById('mQuickNoteSaveBtn');
+        const clearBtn = document.getElementById('mQuickNoteClearBtn');
+        if (inputEl) {
+          setTimeout(() => {
+            try {
+              inputEl.focus();
+              inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+            } catch {}
+          }, 20);
+        }
+        let saving = false;
+        const setErr = (msg) => {
+          if (!errEl) return;
+          if (!msg) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+          } else {
+            errEl.textContent = String(msg);
+            errEl.classList.remove('hidden');
+          }
+        };
+        const submitValue = async (val) => {
+          if (saving) return;
+          saving = true;
+          setErr('');
+          if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = '保存中…';
+          }
+          if (clearBtn) clearBtn.disabled = true;
+          try {
+            await onSave(String(val || '').trim());
+            closeModal();
+          } catch (e) {
+            saving = false;
+            if (saveBtn) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = '保存备注';
+            }
+            if (clearBtn) clearBtn.disabled = false;
+            setErr(e?.message || '保存备注失败');
+          }
+        };
+        if (saveBtn) {
+          saveBtn.onclick = () => void submitValue(inputEl ? inputEl.value : '');
+        }
+        if (clearBtn) {
+          clearBtn.onclick = () => void submitValue('');
+        }
+        if (inputEl) {
+          inputEl.addEventListener('keydown', (ev) => {
+            if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+              ev.preventDefault();
+              void submitValue(inputEl.value);
+            }
+          });
+        }
+      }
+
+      function openVaultNoteModal(accountId) {
+        if (!accountId) return;
+        const w = (state.vaultWorkspaces || []).find((x) => String(x.accountId) === String(accountId));
+        if (!w) return;
+        openQuickNoteModal({
+          heading: '备注账号',
+          subtitle: `${w.email || accountId}${w.acctId ? ` (${w.acctId})` : ''}`,
+          initialNote: w.grantNote || '',
+          maxLen: 1000,
+          onSave: async (nextNote) => {
+            const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/note`, {
+              method: 'POST',
+              body: { note: nextNote, grantId: w.grantId || undefined }
+            });
+            const savedNote = res?.grantNote ?? res?.note ?? (nextNote || null);
+            w.grantNote = savedNote;
+            renderVaultWorkspaces();
+            showNotice(savedNote ? '账号备注已保存。' : '账号备注已清空。');
+          }
+        });
+      }
+
+      function openProfileNoteModal(profileId) {
+        if (!profileId) return;
+        const p = (state.profiles || []).find((x) => String(x.id) === String(profileId));
+        if (!p) return;
+        openQuickNoteModal({
+          heading: '备注浏览器环境',
+          subtitle: `#${p.serial_number || ''} ${p.name || profileId}`.trim(),
+          initialNote: p.notes || '',
+          maxLen: 2000,
+          onSave: async (nextNote) => {
+            const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/notes`, {
+              method: 'POST',
+              body: { notes: nextNote }
+            });
+            const savedNotes = res?.notes !== undefined ? (res.notes || '') : nextNote;
+            p.notes = savedNotes;
+            renderProfiles();
+            showNotice(savedNotes ? '环境备注已保存。' : '环境备注已清空。');
+          }
+        });
       }
 
       // Actions
@@ -6636,6 +6772,9 @@
           case 'edit-profile':
             editProfile(btn.dataset.id);
             break;
+          case 'edit-profile-note':
+            openProfileNoteModal(btn.dataset.id);
+            break;
           case 'export-cookies':
             exportCookies(btn.dataset.id);
             break;
@@ -6686,6 +6825,9 @@
             break;
           case 'open-vault-proxy-modal':
             openVaultProxyOverrideModal(btn.dataset.accountId);
+            break;
+          case 'edit-vault-note':
+            openVaultNoteModal(btn.dataset.accountId);
             break;
           case 'rotate-vault-proxy':
             rotateVaultWorkspaceProxy(btn.dataset.accountId);

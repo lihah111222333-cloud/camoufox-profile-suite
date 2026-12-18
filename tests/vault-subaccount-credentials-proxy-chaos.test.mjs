@@ -1069,6 +1069,13 @@ function createV4WorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             row.updated_at = params[2];
             return { rows: [cloneValue(row)] };
         }
+        if (norm.startsWith('UPDATE vault.account_grants SET note = $2')) {
+            const row = state.account_grants.find((g) => g.id === params[0]);
+            if (!row) return { rows: [] };
+            row.note = params[1] ?? null;
+            row.updated_at = params[2];
+            return { rows: [cloneValue(row)] };
+        }
         if (norm.startsWith('INSERT INTO vault.account_grants (')) {
             const hasGeoCol = norm.includes('allow_proxy_geo_mismatch');
             const id = params[0];
@@ -2424,6 +2431,46 @@ test('2. Per-Grant Proxy Override Isolation: encrypted DB storage, keepExistingP
             cookie: memberB.cookie
         });
         assert.equal(tamperDel.status, 403, `Cross-member DELETE /proxy must be 403, got ${tamperDel.status}`);
+
+        // 2f-bis. Subaccount per-grant remark (POST /api/workspaces/accounts/:accountId/note):
+        //   - Assigned memberA can add/update/clear note on acc1 without affecting memberB's grant on acc1
+        //   - Unassigned memberB cannot modify note on acc2 -> 403
+        //   - Admin re-granting without explicit `note` preserves memberA's remark
+        const setNoteA = await h.api('POST', `/api/workspaces/accounts/${acc1.accountId}/note`, {
+            cookie: memberA.cookie,
+            body: { note: '康师傅备注：Claude Max 已开通' }
+        });
+        assert.equal(setNoteA.status, 200, `Member A note save failed: ${setNoteA.text}`);
+        assert.equal(setNoteA.json.grantNote, '康师傅备注：Claude Max 已开通');
+
+        const tamperNoteB = await h.api('POST', `/api/workspaces/accounts/${acc2.accountId}/note`, {
+            cookie: memberB.cookie,
+            body: { note: '越权备注' }
+        });
+        assert.equal(tamperNoteB.status, 403, `Cross-member note tamper must be 403, got ${tamperNoteB.status}`);
+
+        const listAfterNoteA = await h.api('GET', '/api/workspaces/accounts', { cookie: memberA.cookie });
+        assert.equal(listAfterNoteA.json.items.find((i) => i.accountId === acc1.accountId)?.grantNote, '康师傅备注：Claude Max 已开通');
+
+        const listAfterNoteB = await h.api('GET', '/api/workspaces/accounts', { cookie: memberB.cookie });
+        assert.notEqual(listAfterNoteB.json.items[0]?.grantNote, '康师傅备注：Claude Max 已开通', 'Per-grant note MUST NOT bleed across members');
+
+        // Re-granting memberA without explicit `note` field preserves memberA's saved remark
+        const regrantPreserve = await h.api('POST', '/api/admin/account-grants', {
+            body: {
+                userId: memberA.id,
+                accountIds: [acc1.accountId],
+                perms: ['view', 'launch_cloud', 'reveal_credentials'],
+                maxSessionMinutes: 180
+            }
+        });
+        assert.equal(regrantPreserve.status, 200);
+        const listAfterRegrant = await h.api('GET', '/api/workspaces/accounts', { cookie: memberA.cookie });
+        assert.equal(
+            listAfterRegrant.json.items.find((i) => i.accountId === acc1.accountId)?.grantNote,
+            '康师傅备注：Claude Max 已开通',
+            'Admin re-grant omitting note MUST preserve existing user remark'
+        );
 
         // 2g. Admin views non-secret summary via GET /api/admin/account-grants & clears via DELETE /api/admin/account-grants/:grantId/proxy
         const adminGrantsRes = await h.api('GET', `/api/admin/account-grants?userId=${encodeURIComponent(memberA.id)}`);

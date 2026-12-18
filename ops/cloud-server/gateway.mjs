@@ -4467,6 +4467,66 @@ export function createCloudGateway({
             return;
         }
 
+        const wsAccountNoteMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/note$/);
+        if (wsAccountNoteMatch && (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH')) {
+            const accountId = decodeRouteParam(wsAccountNoteMatch[1], '账号 ID');
+            const body = await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            if (typeof vaultStore.updateWorkspaceGrantNote !== 'function') {
+                sendJson(res, 503, { error: 'Account Vault 备注接口未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+                return;
+            }
+            if (body?.note !== undefined && body?.note !== null && typeof body.note !== 'string') {
+                sendJson(res, 400, { error: '备注格式无效', code: VAULT_ERROR_CODES.INVALID_INPUT });
+                return;
+            }
+            const rawNote = body?.note === null || body?.note === undefined
+                ? ''
+                : String(body.note).replace(/\0/g, '').trim();
+            if (rawNote.length > 1000) {
+                sendJson(res, 400, { error: '备注长度不能超过 1000 个字符', code: VAULT_ERROR_CODES.INVALID_INPUT });
+                return;
+            }
+            try {
+                const targetUserId = (isAdminUser && typeof body?.userId === 'string' && body.userId.trim())
+                    ? body.userId.trim()
+                    : user.id;
+                const updated = await vaultStore.updateWorkspaceGrantNote({
+                    userId: targetUserId,
+                    accountId,
+                    grantId: typeof body?.grantId === 'string' && body.grantId.trim() ? body.grantId.trim() : null,
+                    note: rawNote || null,
+                    actor: user.username || user.id,
+                    ip,
+                    isAdmin: Boolean(isAdminUser && (body?.grantId || body?.userId))
+                });
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'workspace.note.update',
+                    target: updated?.accountId || accountId,
+                    detail: {
+                        grantId: updated?.grantId || null,
+                        hasNote: Boolean(updated?.note),
+                        noteLength: updated?.note ? String(updated.note).length : 0
+                    }
+                });
+                sendJson(res, 200, {
+                    ok: true,
+                    grantId: updated?.grantId || null,
+                    accountId: updated?.accountId || accountId,
+                    grantNote: updated?.note ?? null,
+                    note: updated?.note ?? null,
+                    updatedAt: updated?.updatedAt || null
+                });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
         const wsAccountLaunchMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/launch$/);
         if (wsAccountLaunchMatch && req.method === 'POST') {
             const accountId = decodeRouteParam(wsAccountLaunchMatch[1], '账号 ID');
@@ -5598,6 +5658,30 @@ export function createCloudGateway({
             if (existing) {
                 const perms = cloudDb.resolveProfilePerms(user, existing);
                 effectivePerms = perms;
+                const canNoteOnly = !perms.includes('edit_profile')
+                    && !isAdminUser
+                    && (perms.includes('view') || perms.includes('launch'))
+                    && body.notes !== undefined
+                    && [
+                        'name', 'status', 'tags', 'account_email',
+                        ...REVEAL_SECRET_FIELDS,
+                        ...EDIT_FINGERPRINT_FIELDS,
+                        ...EDIT_PROXY_FIELDS,
+                        'project_id', 'project_name_new'
+                    ].every((f) => body[f] === undefined || JSON.stringify(body[f]) === JSON.stringify(existing[f]));
+
+                if (canNoteOnly) {
+                    const cleanNotes = body.notes === null
+                        ? ''
+                        : String(body.notes).replace(/\0/g, '').trim().slice(0, 2000);
+                    sanitizedPayload = {
+                        ...existing,
+                        id: existing.id,
+                        project_id: existing.project_id ?? null,
+                        notes: cleanNotes,
+                        allow_no_proxy: false
+                    };
+                } else {
                 if (!perms.includes('edit_profile') && !isAdminUser) {
                     sendJson(res, 403, { error: '无权编辑此环境' });
                     return;
@@ -5666,6 +5750,7 @@ export function createCloudGateway({
                         }
                     }
                 }
+                }
             } else {
                 const projId = body.project_id || null;
                 if (!isAdminUser && !cloudDb.hasProjectPerm(user, projId, 'create_profile')) {
@@ -5730,6 +5815,65 @@ export function createCloudGateway({
                 detail: { name: sanitizedPayload.name, project_id: sanitizedPayload.project_id, proxy_id: sanitizedPayload.proxy_id }
             });
             sendJson(res, existing ? 200 : 201, { ok: true, profile: redactedSaved });
+            return;
+        }
+
+        const profileNotesMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/notes$/);
+        if (profileNotesMatch && (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH')) {
+            const id = decodeRouteParam(profileNotesMatch[1], '环境 ID');
+            const body = await readJsonBody(req).catch(() => ({}));
+            if (body?.notes !== undefined && body?.notes !== null && typeof body.notes !== 'string') {
+                sendJson(res, 400, { error: '备注格式无效' });
+                return;
+            }
+            const cleanNotes = (body?.notes === null || body?.notes === undefined)
+                ? ''
+                : String(body.notes).replace(/\0/g, '').trim().slice(0, 2000);
+            const allProfiles = await callStudioRpc('profiles', {});
+            updateProfileCacheFromList(allProfiles);
+            const target = (allProfiles || []).find((p) => p && p.id === id);
+            if (!target) {
+                sendJson(res, 404, { error: '环境不存在' });
+                return;
+            }
+            const perms = cloudDb.resolveProfilePerms(user, target);
+            const canEditNote = isAdminUser
+                || perms.includes('edit_profile')
+                || perms.includes('launch')
+                || perms.includes('view');
+            if (!canEditNote) {
+                sendJson(res, 403, { error: '无权备注此环境' });
+                return;
+            }
+            const saved = await callStudioRpc('save_profile', {
+                profile: {
+                    ...target,
+                    id: target.id,
+                    notes: cleanNotes,
+                    allow_no_proxy: false
+                }
+            });
+            invalidateProfileCache();
+            const unredactedProxy = isAdminUser || canReadProxies || perms.includes('edit_proxy');
+            const redactedSaved = saved
+                ? redactProfileForUser(saved, perms, streams.getSession(saved.id), {
+                    redactProxy: !unredactedProxy,
+                    localLease: getActiveLocalLease(saved.id)
+                })
+                : saved;
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'profile.note.update',
+                target: id,
+                detail: {
+                    name: target.name,
+                    hasNotes: Boolean(cleanNotes),
+                    notesLength: cleanNotes.length
+                }
+            });
+            sendJson(res, 200, { ok: true, profile: redactedSaved, notes: cleanNotes });
             return;
         }
 
@@ -7431,6 +7575,7 @@ export function createCloudGateway({
                     };
                 } else if (!isAdminUser) {
                     const canEditProfile = perms.includes('edit_profile');
+                    const canEditNotes = canEditProfile || perms.includes('launch') || perms.includes('view');
                     const canEditFp = perms.includes('edit_fingerprint');
                     const canEditProxy = perms.includes('edit_proxy');
                     const canRevealAndEdit = canEditProfile && perms.includes('reveal_secrets');
@@ -7450,7 +7595,7 @@ export function createCloudGateway({
                         serial_number: existing.serial_number ?? incomingProfile.serial_number ?? null,
                         allow_no_proxy: false,
                         name: canEditProfile && incomingProfile.name ? incomingProfile.name : existing.name,
-                        notes: canEditProfile && incomingProfile.notes !== undefined ? incomingProfile.notes : (existing.notes ?? ''),
+                        notes: canEditNotes && incomingProfile.notes !== undefined ? incomingProfile.notes : (existing.notes ?? ''),
                         status: canEditProfile && incomingProfile.status !== undefined ? incomingProfile.status : (existing.status ?? ''),
                         tags: canEditProfile && Array.isArray(incomingProfile.tags) ? incomingProfile.tags : (existing.tags ?? []),
                         account_email: canEditProfile && incomingProfile.account_email !== undefined

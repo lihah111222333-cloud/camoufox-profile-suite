@@ -561,6 +561,34 @@ test('cloud gateway enforces CSRF/Origin, CSWSH, owner protection, profile field
         });
         assert.equal(peerStop.status, 403);
 
+        // 9b. Operator WITHOUT edit_profile (peerB: view + launch only) CAN add/edit/clear notes
+        //     even while prof-1 is actively running, while still denied from modifying name/proxy/overrides!
+        const peerNoteDedicated = await fetch(`${base}/api/profiles/prof-1/notes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: peerBCookie },
+            body: JSON.stringify({ notes: '康师傅备注：已开 Max' })
+        });
+        assert.equal(peerNoteDedicated.status, 200);
+        const peerNoteJson = await peerNoteDedicated.json();
+        assert.equal(peerNoteJson.notes, '康师傅备注：已开 Max');
+        assert.equal(peerNoteJson.profile.notes, '康师傅备注：已开 Max');
+
+        const peerNoteViaProfiles = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: peerBCookie },
+            body: JSON.stringify({ id: 'prof-1', notes: '康师傅备注：更新2' })
+        });
+        assert.equal(peerNoteViaProfiles.status, 200);
+        const peerNoteViaProfilesJson = await peerNoteViaProfiles.json();
+        assert.equal(peerNoteViaProfilesJson.profile.notes, '康师傅备注：更新2');
+
+        const peerTamperName = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: peerBCookie },
+            body: JSON.stringify({ id: 'prof-1', name: 'PeerHijackName', notes: '康师傅备注：越权改名' })
+        });
+        assert.equal(peerTamperName.status, 403);
+
         const delBusyProxy = await fetch(`${base}/api/proxies/px-1`, {
             method: 'DELETE',
             headers: { Origin: base, Cookie: ownerCookie }

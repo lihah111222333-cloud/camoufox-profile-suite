@@ -514,6 +514,21 @@ export function ProfileTable({
                 {p.tags.length > 0 && (
                   <div className="tags">{p.tags.map((t) => <span key={t}>{t}</span>)}</div>
                 )}
+                {p.notes && p.notes.trim() && (
+                  <div
+                    className="muted small"
+                    title={p.notes}
+                    style={{
+                      marginTop: 4,
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                      cursor: onEdit && canEdit ? "pointer" : undefined,
+                    }}
+                    onClick={onEdit && canEdit ? () => onEdit(p) : undefined}
+                  >
+                    {isZh ? "备注: " : "Note: "}{p.notes}
+                  </div>
+                )}
                 {open && (
                   <div style={{ marginTop: 6 }}>
                     <button
