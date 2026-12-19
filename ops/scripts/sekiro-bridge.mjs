@@ -130,6 +130,8 @@ const server = http.createServer(async (req, res) => {
       const activate = u.searchParams.get('activate'); if (activate !== null) params.activate = activate;
       return json(res, 200, await invoke('open', params));
     }
+    if (u.pathname === '/paneloff') return json(res, 200, await invoke('paneloff'));
+    if (u.pathname === '/panelrestore') return json(res, 200, await invoke('panelrestore'));
     if (u.pathname === '/shrink') return json(res, 200, await invoke('shrink'));
     if (u.pathname === '/unshrink') return json(res, 200, await invoke('unshrink'));
     if (u.pathname === '/jsclick') {
