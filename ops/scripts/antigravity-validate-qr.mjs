@@ -115,6 +115,19 @@ function selectAntigravitySmsDevices({
         sentDevs.add(key);
         if (/smc_unreachable|not_transmitted|device_no_sim|bridge_timeout/i.test(String(x.result_message || ''))) badDevs.add(key);
     }
+    try {
+        const cdH = Number(env?.SMS_SMC_COOLDOWN_H || 72) || 72;
+        for (const line of fs.readFileSync(phoneUsageFile, 'utf8').split('\n')) {
+            if (!line.trim()) continue;
+            try {
+                const j = JSON.parse(line);
+                if (!/smc_unreachable|not_transmitted|device_no_sim/i.test(String(j.result || ''))) continue;
+                const ts = Date.parse(j.ts || '');
+                if (Number.isFinite(ts) && nowMs - ts > cdH * 3600 * 1000) continue;
+                for (const k of [j.device, j.device_id, j.deviceId, j.sim]) if (k) badDevs.add(String(k));
+            } catch { /* ignore */ }
+        }
+    } catch { /* ignore */ }
 
     const quota7d = new Set();
     const spoolEventsByKey = new Map();
@@ -248,28 +261,8 @@ function selectAntigravitySmsDevices({
         return true;
     });
 
-    const useScore = (x) => {
-        const keys = devKeysOf(x);
-        const s = keys.map((dk) => serverUsage.get(dk)).find(Boolean) || null;
-        const f = (s && s.by_flow ? s.by_flow.find((z) => z.flow_type === 'antigravity_validation') : null) || {};
-        const localCnt = Math.max(0, ...keys.map((dk) => localUsage.get(dk) || 0));
-        return [
-            Number(f.quota || 0) + Number((s && s.quota) || 0),
-            verifiedCountOf(x),
-            Number(f.sent || 0) + Number(f.received || 0),
-            Number((s && s.sent) || 0) + Number((s && s.received) || 0),
-            localCnt,
-        ];
-    };
-    usable.sort((a, b) => {
-        const aa = useScore(a), bb = useScore(b);
-        for (let i = 0; i < aa.length; i += 1) { if (aa[i] !== bb[i]) return aa[i] - bb[i]; }
-        // 同等使用/验证次数下，发送记录只作辅助平局键。
-        const as = devKeysOf(a).some((k) => sentDevs.has(k)) ? 1 : 0;
-        const bs = devKeysOf(b).some((k) => sentDevs.has(k)) ? 1 : 0;
-        if (as !== bs) return bs - as;
-        return Math.random() - 0.5;
-    });
+    // 过滤后随机打散，能发的设备里随机挑。
+    usable.sort(() => Math.random() - 0.5);
     const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
     const ordered = [
         ...pref,
@@ -502,7 +495,7 @@ try {
                 let B = null;
                 let target = null;
                 for (let attempt = 1; attempt <= 2 && !target; attempt += 1) {
-                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P_B, headless: true });
+                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P_B, headless: false });
                     try {
                         const pb = await B.getPage();
                         target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('[B] ' + m) });
@@ -515,6 +508,9 @@ try {
                 }
                 if (!target) throw new Error('浏览器 B 没有抓到目标号码/正文');
                 log('抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
+                // 全局窗口：从抓到二维码目标号起计时，超窗不再换设备（二维码/会话会过期）
+                const qrWindowMs = Math.max(30000, Number(process.env.VALIDATE_WINDOW_MS || 120000) || 120000);
+                const qrDeadline = Date.now() + qrWindowMs;
                 if (tracker && tracker.enabled) tracker.stage('qr_target_captured');
 
                 // 读取服务端设备验证用量（默认 168h = 7 天）与本地 page_advanced(reason=verified)：quota 及 7d >= 2 次成功验证设备排除。
@@ -550,7 +546,36 @@ try {
                 log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额与 7d>=' + devVerifyLimit + ' 验证设备已排除，优先 ' + preferred.join(',') + '）');
                 if (!ordered.length) throw new Error('没有可用发送设备');
                 let sent = null;
-                for (const dev of ordered.slice(0, 4)) {
+                let landed = '';
+                let stopReason = '';
+                let tid = '';
+                let taskStatus = '';
+                const vaultEvents = [];
+                const vaultPhoneUsage = [];
+                const attemptRecorded = new Set();
+                const recordDeviceAttempt = ({ dev, sn, tid: atid, taskStatus: ats, reason, text = '' }) => {
+                    if (!atid || attemptRecorded.has(String(atid))) return;
+                    attemptRecorded.add(String(atid));
+                    const at = new Date().toISOString();
+                    const attemptDevId = dev.device_id || sn;
+                    appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
+                        event_type: 'device_attempt', flow_type: 'antigravity_validation',
+                        device_id: attemptDevId || undefined, sender_device_id: attemptDevId || undefined,
+                        sms_task_id: String(atid), target_number: target.number, task_status: ats || undefined,
+                        scope: 'unknown', reason, exit_ip: exitIp, evidence_excerpt: text.slice(0, 500), occurred_at: at,
+                    });
+                    if (tracker && tracker.enabled) {
+                        tracker.event({ eventType: 'device_attempt', deviceId: attemptDevId || undefined, senderDeviceId: attemptDevId || undefined, targetNumber: target.number, scope: 'unknown', reason, flowType: 'antigravity_validation', exitIp, taskId: String(atid), evidenceExcerpt: text.slice(0, 500), occurredAt: at });
+                    }
+                    vaultEvents.push({ eventType: 'device_attempt', occurredAt: at, payload: { device_id: attemptDevId, sender_device_id: attemptDevId, target_number: target.number, reason, flow_type: 'antigravity_validation', exit_ip: exitIp, task_id: String(atid), task_status: ats || '', evidence_excerpt: text.slice(0, 500) } });
+                    vaultPhoneUsage.push({ phoneE164: target.number, kind: 'device_attempt', deviceId: String(attemptDevId || ''), ok: false, detail: { result: 'device-attempt', device: sn, flow_type: 'antigravity_validation', exit_ip: exitIp, task_status: ats }, occurredAt: at });
+                    log('设备 ' + sn + ' 记为失败尝试: ' + reason + ' (' + (ats || 'unknown') + ')');
+                };
+                const maxVerifyDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 4) || 4);
+                const perDeviceMs = Math.max(10000, Number(process.env.SEND_CONFIRM_MS || 150000) || 150000);
+                let quotaRetryUsed = false;
+                for (const dev of ordered.slice(0, maxVerifyDevices + 1)) {
+                    if (Date.now() >= qrDeadline) { if (!stopReason) stopReason = 'qr-window'; log('二维码窗口超时，本轮不再发新设备'); break; }
                     const sn = keyOf(dev);
                     const lk = await L.acquireResource(L.lockKeys.smsDevice(dev.device_id || sn), { ttlMs: 10 * 60 * 1000, meta: { role: 'send', flow: 'antigravity_validation', account: EMAIL, device: sn } });
                     if (!lk) { log('设备 ' + sn + ' 正被其他并发任务占用，跳过'); continue; }
@@ -559,50 +584,48 @@ try {
                     if (!rr.ok) { await lk.release(); continue; }
                     sent = { dev, sn, rr };
                     sendLock = lk;
-                    if (tracker && tracker.enabled) {
-                        const tid = rr.data && (rr.data.task_id || rr.data.id);
-                        if (tid) tracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: String(tid), phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
+                    tid = String(rr.data && (rr.data.task_id || rr.data.id) || '');
+                    taskStatus = '';
+                    if (tracker && tracker.enabled && tid) {
+                        tracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: tid, phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
                     }
-                    break;
+                    log('短信任务已建 ' + tid + '，等待页面推进（同一浏览器，不重开）');
+                    const deadline = Date.now() + perDeviceMs;
+                    for (let i = 1; Date.now() < deadline && !leaseRevoked; i += 1) {
+                        await pa.waitForTimeout(4000);
+                        info = await readPage();
+                        if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stopReason = 'device-quota'; break; }
+                        if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stopReason = 'selfie-required'; break; }
+                        if (/couldn['’]t verify|Something went wrong/i.test(info.text)) { stopReason = 'verify-failed'; break; }
+                        if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
+                        if (tid) {
+                            const ts = await D.waitSmsResult(EDGE, tid, { timeoutMs: 2000, stepMs: 1000 }).catch(() => null);
+                            if (ts && ts.status) taskStatus = String(ts.status);
+                            if (taskStatus === 'failed') break;
+                        }
+                        if (i % 5 === 0) log('等待页面推进... ' + info.path);
+                    }
+                    if (!stopReason && Date.now() >= qrDeadline) stopReason = 'qr-window';
+                    if (landed) break;
+                    if (stopReason === 'device-quota') {
+                        recordDeviceAttempt({ dev, sn, tid, taskStatus, reason: 'device-quota', text: info.text });
+                        try { await lk.release(); } catch { /* ignore */ }
+                        if (sendLock === lk) sendLock = null;
+                        if (!quotaRetryUsed) { quotaRetryUsed = true; stopReason = ''; log('设备 ' + sn + ' 报 device-quota，按规则再换一台设备试一次'); continue; }
+                        break;
+                    }
+                    if (stopReason) break;
+                    const reason = taskStatus === 'failed' ? 'sms-failed' : (taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified');
+                    recordDeviceAttempt({ dev, sn, tid, taskStatus, reason, text: info.text });
+                    try { await lk.release(); } catch { /* ignore */ }
+                    if (sendLock === lk) sendLock = null;
+                    log('设备 ' + sn + ' 未成功，继续换下一台发送');
                 }
                 if (!sent) throw new Error('发送设备都未能建单');
-                log('短信任务已建，等待页面推进（浏览器 B 保持打开）');
-                let landed = '', stopReason = '';
-                const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
-                for (let i = 1; Date.now() < deadline && !leaseRevoked; i += 1) {
-                    await pa.waitForTimeout(4000);
-                    info = await readPage();
-                    if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stopReason = 'device-quota'; break; }
-                    if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stopReason = 'selfie-required'; break; }
-                    if (/couldn't verify|Something went wrong and we couldn't verify/i.test(info.text)) { stopReason = 'verify-failed'; break; }
-                    if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
-                    if (i % 5 === 0) log('等待页面推进... ' + info.path);
+                if (!landed && stopReason && stopReason !== 'device-quota' && sent) {
+                    recordDeviceAttempt({ dev: sent.dev, sn: sent.sn, tid, taskStatus, reason: stopReason, text: info.text });
                 }
-
-                const tid = sent.rr.data && (sent.rr.data.task_id || sent.rr.data.id);
-                let taskStatus = '';
-                if (tid) {
-                    const ts = await D.waitSmsResult(EDGE, String(tid), { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
-                    taskStatus = String(ts?.status || '');
-                }
-                const vaultEvents = [];
-                const vaultPhoneUsage = [];
                 const occurredAt = new Date().toISOString();
-                if (!landed && stopReason !== 'device-quota' && tid) {
-                    const attemptDevId = sent.dev.device_id || sent.sn;
-                    appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
-                        event_type: 'device_attempt', flow_type: 'antigravity_validation',
-                        device_id: attemptDevId || undefined, sender_device_id: attemptDevId || undefined,
-                        sms_task_id: String(tid), target_number: target.number, task_status: taskStatus || undefined,
-                        scope: 'unknown', reason: taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified',
-                        exit_ip: exitIp, occurred_at: occurredAt,
-                    });
-                    if (tracker && tracker.enabled) {
-                        tracker.event({ eventType: 'device_attempt', deviceId: attemptDevId || undefined, senderDeviceId: attemptDevId || undefined, targetNumber: target.number, scope: 'unknown', reason: taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified', flowType: 'antigravity_validation', exitIp, taskId: String(tid), evidenceExcerpt: info.text.slice(0, 500), occurredAt });
-                    }
-                    vaultEvents.push({ eventType: 'device_attempt', occurredAt, payload: { device_id: attemptDevId, sender_device_id: attemptDevId, target_number: target.number, reason: taskStatus === 'delivered' ? 'delivered-not-advanced' : 'not-verified', flow_type: 'antigravity_validation', exit_ip: exitIp, task_id: String(tid), task_status: taskStatus || '', evidence_excerpt: info.text.slice(0, 500) } });
-                    vaultPhoneUsage.push({ phoneE164: target.number, kind: 'device_attempt', deviceId: String(attemptDevId || ''), ok: false, detail: { result: 'device-attempt', device: sent.sn, flow_type: 'antigravity_validation', exit_ip: exitIp, task_status: taskStatus }, occurredAt });
-                }
                 if (stopReason === 'device-quota') {
                     const quotaDevId = sent.dev.device_id || sent.sn;
                     if (tracker && tracker.enabled) {

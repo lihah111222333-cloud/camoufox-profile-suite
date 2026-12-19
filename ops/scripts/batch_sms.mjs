@@ -466,7 +466,10 @@ async function provisionExits(want = 3) {
   const found = [];
   let probeIdx = 0;
   let vnFound = 0;
-  for (const t of run.slice(0, 24)) { // 优先凑够 VN 出口；非 VN 先留着兜底
+  // 打散候选，避免多线程都盯同一批前 24 条互相抢出口锁；扫描范围放大到 160 条
+  const shuffled = run.slice().sort(() => Math.random() - 0.5);
+  const scanCap = Math.min(shuffled.length, Math.max(24, Number(process.env.EXIT_SCAN_CAP || 160) || 160));
+  for (const t of shuffled.slice(0, scanCap)) { // 优先凑够 VN 出口；非 VN 先留着兜底
     if (vnFound >= want) break;
     // 每个候选使用独立探测端口，避免旧 http2socks 未及时退出导致后续候选都被同一个出口 IP 污染。
     const probePort = PROBE_PORT + 100 + probeIdx;
@@ -509,7 +512,8 @@ async function provisionExits(want = 3) {
   }
   // 越南优先：有 VN 就只返回 VN（超出 want 的也只取 want 条），并释放未选中的候选锁。
   const vn = found.filter((f) => f.country === 'VN');
-  const chosen = (vn.length ? vn : found).slice(0, want);
+  // VN 优先；VN 不够时用 PH/KH/ID 等非 VN 出口补齐
+  const chosen = [...vn, ...found.filter((f) => f.country !== 'VN')].slice(0, want);
   for (const f of found) {
     if (!chosen.includes(f)) await L.releaseResources(f.locks);
   }
@@ -657,6 +661,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         const ts = Date.parse(j.ts || '');
         if (dKey && (!Number.isFinite(ts) || ts >= devCutoff)) {
           if (j.result === 'device-quota' || j.kind === 'quota') quota7d.add(dKey);
+          if (/smc_unreachable|device_no_sim|not_transmitted/i.test(String(j.result || ''))) { const tsS = Date.parse(j.ts || ''); const cdH = Number(process.env.SMS_SMC_COOLDOWN_H || 72) || 72; if (!Number.isFinite(tsS) || Date.now() - tsS < cdH * 3600 * 1000) { badDevs.add(dKey); if (j.sim) badDevs.add(String(j.sim)); } }
           if (j.result === 'page-advanced' || j.result === 'delivered' || j.kind === 'page_advanced') {
             verified7d.set(dKey, (verified7d.get(dKey) || 0) + 1);
           }
@@ -718,16 +723,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     const j = Math.floor(Math.random() * (i + 1));
     const t = all[i]; all[i] = all[j]; all[j] = t;
   }
-  // 低使用/新设备优先；发送记录只在同等使用次数时做辅助权重，不强制要求有发送记录。
-  all.sort((a, b) => {
-    const au = usageCount.get(devKey(a)) || 0;
-    const bu = usageCount.get(devKey(b)) || 0;
-    if (au !== bu) return au - bu;
-    const as = sentDevs.has(devKey(a)) ? 1 : 0;
-    const bs = sentDevs.has(devKey(b)) ? 1 : 0;
-    if (as !== bs) return bs - as;
-    return 0;
-  });
+  // 过滤后随机打散：能发的设备里随机挑（使用上限已由 MAX_SMS_USES 过滤）。
   // 复用指定设备（跨账号复用测试）：仍然经过在线、国家、坏卡、配额、使用上限过滤。
   const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
   if (preferred.length) {
@@ -737,7 +733,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     all.splice(0, all.length, ...pref, ...rest);
     log('[' + label + '] 优先设备 ' + (pref.length ? preferred.filter((sn) => pref.some((x) => devKey(x) === sn)).join(',') : '无可用命中'));
   }
-  log('[' + label + '] 同国家在线可发设备 ' + all.length + ' 台（按历史使用次数升序）');
+  log('[' + label + '] 同国家在线可发设备 ' + all.length + ' 台（随机顺序）');
   const list = all;
   log('[' + label + '] 可发设备 ' + list.length + ' 台（phone 型优先，不做 imessage 过滤）');
   if (!list.length) return { ok: false, reason: 'no-device', number: target.number };
@@ -756,7 +752,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     try {
     const r = await D.sendSmsViaEdge(EDGE, { sn, number: target.number, body: target.body });
     log('[' + label + '] 发信 ' + sn + ' → http=' + r.status + ' ' + (r.ok ? 'created' : JSON.stringify(r.data).slice(0, 80)));
-    const usage = { kind: 'send', purpose: label, account, target: target.number, device: sn, device_id: dev.device_id || sn };
+    const usage = { kind: 'send', purpose: label, account, target: target.number, device: sn, device_id: dev.device_id || sn, sim: dev.sim_phone_number || '' };
     if (!r.ok) recordPhone({ ...usage, http: r.status, result: 'create-failed', error: JSON.stringify(r.data || {}).slice(0, 120) });
     if (r.ok) {
       try {
@@ -782,6 +778,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
       const deadline = Date.now() + SEND_CONFIRM_MS;
       let st = 'pending';
       let deliveredLogged = false;
+      let failMsg = '';
       while (Date.now() < deadline) {
         await new Promise((rr) => setTimeout(rr, 4000));
         if (pageA) {
@@ -809,7 +806,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
           }
         }
         const t = await D.waitSmsResult(EDGE, r.data.task_id, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
-        if (t) st = t.status;
+        if (t) { st = t.status; failMsg = String(t.result_message || ''); }
         if (st === 'delivered' && !deliveredLogged) {
           deliveredLogged = true;
           log('[' + label + '] ' + sn + ' delivered（仅短信送达，继续等 Google 页面推进）');
@@ -849,7 +846,9 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         return { ok: false, reason: 'delivered-not-advanced', delivered: true, number: target.number, sn, taskStatus: st };
       }
       log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
-      recordPhone({ ...usage, http: r.status, taskStatus: st, result: st === 'failed' ? 'failed' : 'timeout' });
+      const badKind = /smc_unreachable/i.test(failMsg) ? 'smc_unreachable' : /device_no_sim/i.test(failMsg) ? 'device_no_sim' : /not_transmitted/i.test(failMsg) ? 'not_transmitted' : '';
+      if (badKind) { try { badDevs.add(devKey(dev)); if (dev.sim_phone_number) badDevs.add(String(dev.sim_phone_number)); } catch { /* ignore */ } }
+      recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: st === 'failed' ? (badKind || 'failed') : 'timeout', failReason: badKind || undefined });
     }
       lastErr = JSON.stringify(r.data).slice(0, 120);
     } finally {
@@ -920,7 +919,7 @@ function exportLoginState(acctProfileId, nativeProfileId, log) {
 }
 
 /** 在注册时的同一窗口里过 upleveling：选手机验证 → 独占取号 → Google 下发验证码到我们的号 → 读回填入 → 进收件箱 */
-async function passUplevelByReceive(page, log, account = null, profileId = '') {
+async function passUplevelByReceive(page, log, account = null, profileId = '', password = '') {
   const MAX_NUMBERS = Number(process.env.RECEIVE_MAX_NUMBERS || 3);
   const WAIT_S = Number(process.env.RECEIVE_WAIT_S || 150);  // 默认 150 秒：6 次收码实测 4~18 秒到 5 次、132 秒到 1 次，120 秒会漏掉慢的那次
   const res = { ok: false, attempts: [] };
@@ -932,7 +931,7 @@ async function passUplevelByReceive(page, log, account = null, profileId = '') {
   };
   const openGmail = async () => {
     await page.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
-    await F.handleGoogleVerifyChallenge(page, { log });
+    await F.handleGoogleVerifyChallenge(page, { log, password });
     return waitPathSettled(page);
   };
   const toPhoneForm = async () => {
@@ -975,6 +974,15 @@ async function passUplevelByReceive(page, log, account = null, profileId = '') {
       let sentPageText = '';
       const pageTextNow = await bodyText(page);
       const pagePathNow = await pagePath(page);
+      const usedTooMany = /used too many times for verification|This number has been used too many times/i.test(pageTextNow);
+      if (usedTooMany) {
+        log('[upleveling] 号码 ' + lease.phone + ' 被 Google 判「使用过多」，标记该号并换下一个号码');
+        recordPhone({ kind: 'receive', stage: 'submit', purpose: 'upleveling', account, phone: lease.phone, device_id: lease.device_id, result: 'used-too-many', pageText: pageTextNow.slice(0, 400) });
+        res.attempts.push({ phone: lease.phone, sent: false, pageText: pageTextNow.slice(0, 400), result: 'used-too-many' });
+        await dropLease('used-too-many');
+        await sleep(3000);
+        continue;
+      }
       const stuckPhoneForm = /Enter a phone number/i.test(pageTextNow) && /\/challenge\/iap/i.test(pagePathNow);
       if (stuckPhoneForm && process.env.HOLD_ON_RECEIVE_STUCK !== '0') {
         sentPageText = pageTextNow.slice(0, 1000);
@@ -1312,10 +1320,10 @@ async function runOne(idx, exit) {
     // DPV 读码浏览器是一次性的「读码器」，crossflow 过了就优雅关掉，别让同一 IP 上多挂一个会话
     try { if (B) await B.stop(); } catch { /* ignore */ }
     B = null;
-    const fin = await V.finishSignup(pa, { log });
+    const fin = await V.finishSignup(pa, { log, email, password });
     let totp = null;
     try {
-      const r = await F.bindTotp2fa(pa, { email, log });
+      const r = await F.bindTotp2fa(pa, { email, log, password });
       if (r && r.totpSecret) totp = r.totpSecret;
     } catch (e) { log('#' + idx + ' 2FA 失败: ' + String(e.message).slice(0, 80)); }
     await gate('5-2FA', { email, totpSecret: totp || '' });
@@ -1326,7 +1334,7 @@ async function runOne(idx, exit) {
       const QRm = await import(ROOT + '/farm/core/qr-verify.mjs');
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-        await F.handleGoogleVerifyChallenge(pa, { log });
+        await F.handleGoogleVerifyChallenge(pa, { log, password });
         await pa.waitForTimeout(12000);
         const curPath = String(await pa.evaluate(() => location.pathname).catch(() => ''));
         if (/mail\/u\//.test(curPath)) return { ok: true, via: 'qr', alreadyInbox: true };
@@ -1353,7 +1361,7 @@ async function runOne(idx, exit) {
 
     // RECEIVE_UPLEVEL=1：绑定 2FA 后仍在同一账号窗口；先收码，失败后再扫码 5 轮。
     if (process.env.RECEIVE_UPLEVEL === '1') {
-      let up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email, A.profileId);
+      let up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email, A.profileId, password);
       if (!up.ok) {
         log('#' + idx + ' Gmail upleveling 收码未过，回退到扫码 5 轮（每轮最多 2 台设备）');
         const qrUp = await runQrUplevel(MAX_QR_ROUNDS);
@@ -1401,7 +1409,14 @@ async function runOne(idx, exit) {
           const rt = await AF.runRtInPage({ page: pa, session: A, email, exitSn: exit.sn, proxy: proxyOf(exit.entry), nativeProfile: A.profileId, log: (m) => log('#' + idx + ' ' + m) });
           if (flow !== 'rt' && rt.ok && rt.eligibility !== 'ready' && rt.validationUrl) {
             log('#' + idx + ' 同会话继续 Antigravity 资格验证（不关闭浏览器）');
-            await AF.runValidationInPage({ page: pa, email, exitSn: exit.sn, exitIp: ip, proxy: proxyOf(exit.entry), token: rt.token, validationUrl: rt.validationUrl, version: rt.version, tracker: activeTracker, log: (m) => log('#' + idx + ' ' + m) });
+            const vRounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 2) || 2);
+            let vRes = null;
+            for (let vRound = 1; vRound <= vRounds; vRound += 1) {
+              vRes = await AF.runValidationInPage({ page: pa, email, exitSn: exit.sn, exitIp: ip, proxy: proxyOf(exit.entry), token: rt.token, validationUrl: rt.validationUrl, version: rt.version, tracker: activeTracker, log: (m) => log('#' + idx + ' ' + m) });
+              if (vRes && vRes.ok) break;
+              if (vRes && /sessionexpired/i.test(String(vRes.error || vRes.reason || ''))) { log('#' + idx + ' 验证会话已过期（sessionexpired），停止换码重试'); break; }
+              if (vRound < vRounds) log('#' + idx + ' 资格验证未过（' + ((vRes && (vRes.reason || vRes.error)) || '') + '），换新二维码重试 ' + vRound + '/' + (vRounds - 1));
+            }
           }
         } catch (e) {
           log('#' + idx + ' 同会话 RT/资格验证失败: ' + String((e && e.message) || e).slice(0, 180));

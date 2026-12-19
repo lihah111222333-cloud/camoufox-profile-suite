@@ -131,12 +131,17 @@ export async function allocateFreshNumber(log = () => {}) {
         const g = msgs.find((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')));
         const gAgeD = g ? (Date.now() - Date.parse(String(g.created_at || ''))) / 86400000 : Infinity;
         const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
+        // 近期收过 Google 验证码的号码也跳过：复用会被 Google 判 used too many times。
+        const googleDays = Number(process.env.RECEIVE_GOOGLE_CODE_DAYS || 30) || 30;
+        const googleCodes = msgs.filter((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')) && (Date.now() - Date.parse(String(x.created_at || ''))) <= googleDays * 86400000).length;
+        const googleHot = googleCodes > 0;
         // 已经绑成某个账号「恢复手机号」的号码专号专用，不再分配给别的账号
         const reserved = recoveryPhones().has(String(lease.phone));
         const blocked = isPhoneBlocked(lease.phone);
         safeLog('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : '') + (blocked ? ' | 历史 Google 拒绝/使用过多，排除' : ''));
-        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : blocked ? 'skipped-blocked' : 'ok' });
-        if (!stale && !reserved && !blocked) return lease;
+        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, googleCodes, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : blocked ? 'skipped-blocked' : googleHot ? 'skipped-google-code' : 'ok' });
+        if (googleHot) safeLog('  号码近期收过 Google 验证码 ' + googleCodes + ' 条（' + googleDays + ' 天内），跳过');
+        if (!stale && !reserved && !blocked && !googleHot) return lease;
         await releaseNumber(lease, 'cancelled', safeLog);
     }
     safeLog('  连续 ' + tries + ' 次未取到符合 48h 来件与专号去重规则的可用号码（fail-closed）');

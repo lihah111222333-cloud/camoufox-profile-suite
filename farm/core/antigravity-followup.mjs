@@ -12,6 +12,7 @@ const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const SD = await import(ROOT + '/farm/core/state-dir.mjs');
 const VO = await import(ROOT + '/farm/core/vault-outbox.mjs');
+const L = await import(ROOT + '/farm/core/resource-lock.mjs');
 
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18085';
 const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
@@ -22,7 +23,8 @@ const pathOf = (page) => page.evaluate(() => String(location.pathname)).catch(()
 const textOf = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 1600)).catch(() => '');
 
 async function jsonFetch(url) {
-  try { const r = await fetch(url); if (!r.ok) return null; return await r.json(); } catch { return null; }
+  // phone-edge 对带 gzip 的请求会返回 502（body 是 gzip 片段）；强制 identity 才能拿到 JSON。
+  try { const r = await fetch(url, { headers: { 'accept-encoding': 'identity' } }); if (!r.ok) return null; return await r.json(); } catch { return null; }
 }
 
 function appendLedger(email, extra) {
@@ -196,25 +198,33 @@ function keyOf(x) { return String(x.device_number || x.sys_device_uid || x.sn ||
 function keysOf(x) { return [...new Set([x.device_number, x.sys_device_uid, x.sn, x.device_id].map((v) => String(v || '').trim()).filter(Boolean))]; }
 
 /** 在同一个 page 内做 QR 资格验证：解 QR -> B 打开 -> 取 target -> 发 SMS -> 等推进 -> finalize。 */
-export async function runValidationInPage({ page, email, exitSn, exitIp = '', proxy, token, validationUrl, version, tracker = null, log = () => {} }) {
+export async function runValidationInPage({ page, email, exitSn, exitIp = '', proxy, token, validationUrl, version, tracker = null, log = () => {}, nativeProfile = '' }) {
   try {
+    if (!nativeProfile) nativeProfile = token?.native_profile || '';
     await page.goto(validationUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
     await page.waitForTimeout(9000);
     let info = { path: await pathOf(page), text: await textOf(page) };
     log('AF 验证页 ' + info.path + ' | ' + info.text.slice(0, 160));
+    if (/sessionexpired|You.re not signed in/i.test(info.path + ' ' + info.text)) throw new Error('AF 验证会话已过期（sessionexpired）');
     if (/used too many times|Try using another device/i.test(info.text)) throw new Error('AF 资格验证：设备配额页');
     const scan = page.getByText('Scan QR code', { exact: false }).first();
     if (await scan.count().catch(() => 0)) { await scan.click().catch(() => {}); log('AF 已点 Scan QR code'); await sleep(7000); }
     const qrUrl = await QR.waitForQr(page, { log });
-    if (!qrUrl) throw new Error('AF 没有解出资格验证二维码');
+    if (!qrUrl) {
+      const t2 = { path: await pathOf(page), text: await textOf(page) };
+      if (/sessionexpired|You.re not signed in/i.test(t2.path + ' ' + t2.text)) throw new Error('AF 验证会话已过期（sessionexpired）');
+      throw new Error('AF 没有解出资格验证二维码');
+    }
     log('AF 二维码已解出，准备 B 打开');
     let B = null;
     try {
-      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, headless: true });
+      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, headless: false });
       const pb = await B.getPage();
       const target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('AF [B] ' + m) });
       if (!target) throw new Error('AF B 没有抓到目标号码/正文');
       log('AF 抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
+      const qrWindowMs = Math.max(30000, Number(process.env.VALIDATE_WINDOW_MS || 120000) || 120000);
+      const qrDeadline = Date.now() + qrWindowMs;
       // 收码/发信设备筛选：在线、有 SIM、排除 SIM 历史 blocked、排除服务端配额/7d 成功>=2。
       const [sj, du, recent] = await Promise.all([
         jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400'),
@@ -223,6 +233,20 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       ]);
       const devs = (sj && sj.devices) || (sj && sj.items) || [];
       const phoneRows = PD.readPhoneUsage();
+      // phone-usage 里 result=device-quota / used-too-many 的设备整体排除（与 validate-qr 的 selectAntigravitySmsDevices 对齐）。
+      const usageBlockedKeys = new Set();
+      for (const r of (Array.isArray(phoneRows) ? phoneRows : [])) {
+        const resStr = String(r.result || r.status || '').toLowerCase();
+        if (/device-quota|device_quota|used-too-many|too-many|too many|rejected|blocked|delivered-not-advanced/.test(resStr)) {
+          for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid]) if (k) usageBlockedKeys.add(String(k));
+        }
+        if (/smc_unreachable|device_no_sim|not_transmitted/i.test(resStr)) {
+          const tsS = Date.parse(r.ts || ''); const cdH = Number(process.env.SMS_SMC_COOLDOWN_H || 72) || 72;
+          if (!Number.isFinite(tsS) || Date.now() - tsS < cdH * 3600 * 1000) {
+            for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid, r.sim]) if (k) usageBlockedKeys.add(String(k));
+          }
+        }
+      }
       const quotaKeys = new Set(), verifiedKeys = new Set(), badKeys = new Set();
       for (const item of ((du && du.items) || [])) {
         for (const k of [item.device_number, item.sys_device_uid, item.device_id, item.sn].map((v) => String(v || '')).filter(Boolean)) {
@@ -270,22 +294,32 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
         if (String(x.country_code || '').toUpperCase() !== desiredCountry) return false;
         if (PD.isPhoneBlocked(String(x.sim_phone_number), { records: phoneRows })) return false;
         const ks = keysOf(x);
+        if (ks.some((k) => usageBlockedKeys.has(k))) return false;
         if (ks.some((k) => quotaKeys.has(k) || verifiedKeys.has(k) || badKeys.has(k))) return false;
         if (ks.some((k) => (localVerifiedCounts.get(k) || 0) >= 2)) return false;
         if (ks.some((k) => localBlockedKeys.has(k))) return false;
         return true;
       });
+      // 可用设备都已经是过滤后的（quota / 使用上限 / 近期失败都排除了），没有历史可排序；打散避免总是偏好接口顺序里靠前的设备。
+      for (let i = ordered.length - 1; i > 0; i -= 1) { const j = Math.floor(Math.random() * (i + 1)); [ordered[i], ordered[j]] = [ordered[j], ordered[i]]; }
       if (!ordered.length) throw new Error('AF 没有可用发信设备');
-      const maxDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2) || 2);
+      const maxDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 4) || 4);
+      const perDeviceMs = Math.max(10000, Number(process.env.SEND_CONFIRM_MS || 150000) || 150000);
       let sendDev = null, sentTaskId = '', landed = '', stop = '';
-      for (const dev of ordered.slice(0, maxDevices)) {
+      let sawDelivered = false;
+      let quotaRetryUsed = false;
+      for (const dev of ordered.slice(0, maxDevices + 1)) {
+        if (Date.now() >= qrDeadline) { if (!stop) stop = 'qr-window'; log('AF 二维码窗口超时，本轮不再发新设备'); break; }
+        const lk = await L.acquireResource(L.lockKeys.smsDevice(dev.device_id || keyOf(dev)), { ttlMs: 10 * 60 * 1000, meta: { role: 'send', flow: 'antigravity_validation', account: email, device: keyOf(dev) } });
+        if (!lk) { log('AF 设备 ' + keyOf(dev) + ' 正被其他并发任务占用，跳过'); continue; }
+        try {
         const rr = await D.sendSmsViaEdge(EDGE, { sn: keyOf(dev), number: target.number, body: target.body });
         log('AF 发信 ' + keyOf(dev) + ' → http=' + rr.status);
         if (!rr.ok) { log('AF 发信任务建单失败，换下一台设备'); continue; }
         sendDev = dev;
         sentTaskId = String(rr.data?.task_id || rr.data?.id || '');
         log('AF 短信任务已建 ' + (sentTaskId || '') + '，等待页面推进');
-        const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
+        const deadline = Date.now() + perDeviceMs;
         let taskStatus = 'pending', delivered = false;
         while (Date.now() < deadline) {
           await page.waitForTimeout(4000);
@@ -301,24 +335,35 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             if (taskStatus === 'delivered') delivered = true;
           }
         }
-        if (landed) break;
-        if (stop === 'device-quota' || stop === 'selfie-required' || stop === 'verify-failed') break;
-        if (delivered) {
-          stop = 'delivered-not-advanced';
-          log('AF 短信已 delivered 但页面未推进，停止对同一目标号重发');
+          if (!stop && Date.now() >= qrDeadline) stop = 'qr-window';
+          if (landed) break;
+          if (stop === 'device-quota') {
+            const atQ = new Date().toISOString();
+            const didQ = dev.device_id || keyOf(dev);
+            log('AF 设备 ' + keyOf(dev) + ' 报 device-quota，记录该设备');
+            appendLocalVerificationEvent({ event_type: 'device_attempt', flow_type: 'antigravity_validation', device_id: didQ, sender_device_id: didQ, sms_task_id: sentTaskId || undefined, target_number: target.number, reason: 'device-quota', exit_ip: exitIp || '', occurred_at: atQ });
+            await syncVaultDeviceAttempt({ email, acctId: token?.native_profile || '', deviceId: didQ, flowType: 'antigravity_validation', reason: 'device-quota', targetNumber: target.number, taskId: sentTaskId, exitIp: exitIp || '', occurredAt: atQ, log });
+            if (!quotaRetryUsed) { quotaRetryUsed = true; stop = ''; log('AF device-quota：按规则再换下一台设备试一次'); continue; }
+            break;
+          }
+          if (stop === 'selfie-required' || stop === 'verify-failed' || stop === 'qr-window') break;
+          if (delivered) sawDelivered = true;
+          const reason = taskStatus === 'failed' ? 'sms-failed' : (delivered ? 'delivered-not-advanced' : 'not-verified');
+          log('AF 设备 ' + keyOf(dev) + ' 未通过（' + reason + '），继续换下一台发送');
           const at = new Date().toISOString();
           const did = dev.device_id || keyOf(dev);
           appendLocalVerificationEvent({
             event_type: 'device_attempt', flow_type: 'antigravity_validation',
             device_id: did, sender_device_id: did, sms_task_id: sentTaskId || undefined,
-            target_number: target.number, reason: stop, exit_ip: exitIp || '', occurred_at: at,
+            target_number: target.number, reason, exit_ip: exitIp || '', occurred_at: at,
           });
-          await syncVaultDeviceAttempt({ email, acctId: token?.native_profile || '', deviceId: did, flowType: 'antigravity_validation', reason: stop, targetNumber: target.number, taskId: sentTaskId, exitIp: exitIp || '', occurredAt: at, log });
-          break;
+          await syncVaultDeviceAttempt({ email, acctId: token?.native_profile || '', deviceId: did, flowType: 'antigravity_validation', reason, targetNumber: target.number, taskId: sentTaskId, exitIp: exitIp || '', occurredAt: at, log });
+        } finally {
+          try { await lk.release(); } catch {}
         }
-        log('AF 第 ' + keyOf(dev) + ' 台未通过（' + (taskStatus || 'pending') + '），继续下一台');
       }
       if (!sendDev) throw new Error('AF 发信任务建单失败');
+      if (!landed && !stop) stop = sawDelivered ? 'delivered-not-advanced' : 'not-verified';
       appendLedger(email, { event: 'antigravity-validation', ok: Boolean(landed), stopReason: stop, path: info.path, via: 'same-session' });
       if (!landed) { log('AF 资格验证未通过: ' + (stop || 'timeout') + ' | ' + info.path); return { ok: false, eligibility: '', landed: '', reason: stop || 'timeout' }; }
       let verifyLocal = null;

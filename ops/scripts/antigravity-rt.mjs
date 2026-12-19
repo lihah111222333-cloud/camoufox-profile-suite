@@ -336,12 +336,19 @@ try {
                                     try {
                                         const AF = await import(ROOT + '/farm/core/antigravity-followup.mjs');
                                         log('OAuth 完成，浏览器不关，直接同会话做 Antigravity 资格验证');
-                                        const v = await AF.runValidationInPage({
+                                        const vRounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 2) || 2);
+                                        let v = null;
+                                        for (let vRound = 1; vRound <= vRounds; vRound += 1) {
+                                        v = await AF.runValidationInPage({
                                             page, email: EMAIL, exitSn: acct.exit,
                                             proxy: t.scanner_entry.replace('socks5h://', 'socks5://'),
                                             token: { email: EMAIL, refresh_token: tokens.refresh_token, access_token: tokens.access_token, id_token: tokens.id_token || '', scope: tokens.scope || '', expires_at: expiresAt },
                                             validationUrl: pr.validationUrl, version, log: (m) => log('  ' + m),
                                         });
+                                        if (v && v.ok) break;
+                                        if (v && /sessionexpired/i.test(String(v.error || v.reason || ''))) { log('验证会话已过期（sessionexpired），停止换码重试'); break; }
+                                        if (vRound < vRounds) log('资格验证未过，换新二维码重试 ' + vRound + '/' + (vRounds - 1));
+                                        }
                                         if (v.ok) {
                                             out.ok = true; out.eligibility = 'ready'; out.projectId = v.projectId || out.projectId; out.modelsCount = v.modelsCount || out.modelsCount; out.validationRequired = false;
                                             if (vaultOAuthPayload) { vaultOAuthPayload.eligibility = 'ready'; vaultOAuthPayload.validation_required = false; vaultOAuthPayload.models_count = out.modelsCount; }
