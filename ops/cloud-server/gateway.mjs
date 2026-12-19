@@ -7950,6 +7950,7 @@ export function createCloudGateway({
                 return {
                     id: p.id,
                     name: p.name ?? '',
+                    serial_number: Number.isInteger(p.serial_number) ? p.serial_number : undefined,
                     project_id: p.project_id ?? null,
                     project_name: p.project_name ?? proj?.name ?? null,
                     proxy_id: p.proxy_id ?? null,
@@ -7958,7 +7959,9 @@ export function createCloudGateway({
                     tags: Array.isArray(p.tags) ? p.tags : [],
                     notes: p.notes ? String(p.notes) : null,
                     updated_at: p.updated_at ?? p.last_opened_at ?? null,
+                    last_opened_at: p.last_opened_at ?? null,
                     running: Boolean(p.running || streams.getSession(p.id)),
+                    local_session_active: Boolean(getActiveLocalLease(p.id)),
                     account_email: p.account_email ? String(p.account_email) : null
                 };
             });

@@ -104,6 +104,9 @@ test('admin-only profile sync endpoints enforce 401/403, forward RPCs with 120s 
         {
             id: 'prof-1',
             name: '云端环境01',
+            serial_number: 9,
+            account_password: 'not-for-list',
+            account_totp: 'not-for-list',
             project_id: 'proj-1',
             proxy_id: 'px-1',
             status: 'active',
@@ -281,6 +284,7 @@ test('admin-only profile sync endpoints enforce 401/403, forward RPCs with 120s 
         assert.deepEqual(p1, {
             id: 'prof-1',
             name: '云端环境01',
+            serial_number: 9,
             project_id: 'proj-1',
             project_name: '云端组A',
             proxy_id: 'px-1',
@@ -289,7 +293,9 @@ test('admin-only profile sync endpoints enforce 401/403, forward RPCs with 120s 
             tags: ['vip', 'us'],
             notes: '主号',
             updated_at: '2026-12-08T11:30:00.000Z',
+            last_opened_at: null,
             running: false,
+            local_session_active: false,
             account_email: 'cloud01@example.com'
         });
 
@@ -297,6 +303,7 @@ test('admin-only profile sync endpoints enforce 401/403, forward RPCs with 120s 
         assert.equal(p2.proxy_label, 'http://203.0.113.20:8080');
         assert.equal(p2.running, true); // active cloud stream session marks running=true
         assert.equal(p2.updated_at, '2026-12-08T10:00:00.000Z');
+        assert.equal(p2.last_opened_at, p2.updated_at);
         assert.equal(p2.account_email, null);
 
         // Proxy list includes label without leaking password
@@ -851,6 +858,41 @@ test('end-to-end bidirectional Local Studio <-> Cloud Gateway <-> Cloud Studio p
         assert.equal(syncedCloudProf.name, 'E2E双向同步环境');
         assert.equal(syncedCloudProf.project_name, 'E2E同步组');
         assert.equal(syncedCloudProf.proxy_label, 'socks5://198.51.100.77:1080');
+
+        // A member creates a second environment from a different client. The admin must see
+        // its summary immediately, even though nothing was pulled to this desktop.
+        const post = (route, body, cookie) => fetch(gwBase + route, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) },
+            body: JSON.stringify(body)
+        });
+        const member = await post('/api/admin/users', {
+            display_name: 'Profile creator', role: 'member',
+            project_grants: [{ project_id: syncedCloudProf.project_id, perms: ['view', 'create_profile'] }]
+        }, proxyLogin.headers.get('set-cookie').split(';')[0]);
+        assert.equal(member.status, 201);
+        const login = await post('/api/auth/login', (await member.json()).credentials);
+        assert.equal(login.status, 200);
+        const memberCookie = login.headers.get('set-cookie').split(';')[0];
+        const create = await post('/api/profiles', {
+            name: 'Member profile', project_id: syncedCloudProf.project_id, proxy_id: syncedCloudProf.proxy_id,
+            notes: 'Created in User Mode'
+        }, memberCookie);
+        assert.equal(create.status, 201);
+        const { profile: { id } } = await create.json();
+        const memberList = await fetch(gwBase + '/api/profiles', { headers: { Cookie: memberCookie } });
+        assert.equal(memberList.status, 200);
+        const profile = (await memberList.json()).profiles.find(p => p.id === id);
+        assert.ok(profile.serial_number > 0);
+        const refreshed = await localRpc('cloud_sync_list_cloud');
+        assert.equal(refreshed.status, 200);
+        const summary = refreshed.result.profiles.find(p => p.id === profile.id);
+        assert.equal(summary.name, 'Member profile');
+        assert.equal(summary.serial_number, profile.serial_number);
+        assert.equal(summary.notes, 'Created in User Mode');
+        assert.equal('account_password' in summary, false);
+        assert.equal('account_totp' in summary, false);
+        assert.equal((await localRpc('profiles')).result.some(p => p.id === profile.id), false);
 
         // Verify cookies.sqlite arrived intact on cloud server disk, then mutate it to verify pull
         const cloudBrowserDataDir = process.platform === 'darwin'

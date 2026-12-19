@@ -25235,8 +25235,11 @@ if res.returncode != 0:
             if (CLOUD_MODE) {
                 throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
             }
-            const cfg = normalizeCloudConfig(state.cloudConfig || {});
-            const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+            // The embedded console can be signed in as someone else. The home list belongs
+            // to the verified Studio administrator, while the sync dialog uses its own login.
+            const home = params.adminWorkspace === true;
+            const cfg = home ? resolveTrustedAdminGateCloudConfig(state) : normalizeCloudConfig(state.cloudConfig || {});
+            const cookie = home ? adminGateSession?.cookie : getCloudSyncSessionCookie(cfg.serverUrl);
             if (!cookie) {
                 throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
             }
@@ -25251,7 +25254,7 @@ if res.returncode != 0:
             });
             maybeSyncServerDictFromSyncHeaders(res.headers, syncDuplex);
             if (res.status === 401) {
-                setCloudSyncSessionCookie(cfg.serverUrl, '');
+                if (!home && getCloudSyncSessionCookie(cfg.serverUrl) === cookie) setCloudSyncSessionCookie(cfg.serverUrl, '');
                 throw new RpcError(401, res.json?.error || '云端管理员登录已过期，请重新登录。', 'cloud_sync_unauthenticated');
             }
             if (res.status === 403) {

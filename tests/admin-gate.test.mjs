@@ -83,6 +83,13 @@ function createMockCloudGateway(cert) {
             const tok = m ? m[1] : null;
             const sess = tok && !state.revokedTokens.has(tok) ? sessions.get(tok) : null;
 
+            if (req.url === '/api/admin/sync/profiles' && req.method === 'GET') {
+                const allowed = sess?.isAdmin && !state.downgradedUsers.has(sess.username);
+                res.writeHead(allowed ? 200 : 403, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(allowed ? { ok: true, profiles: [{ id: sess.username }] } : { ok: false }));
+                return;
+            }
+
             if (req.url === '/api/auth/me' && req.method === 'GET') {
                 if (!sess) {
                     res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -196,7 +203,7 @@ test('Admin Gate: locked by default, hides default server URL until user sets it
     assert.equal(status.serverUrl, null);
 
     // Protected admin RPCs must fail closed with 401 admin_gate_locked
-    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'cloud_sync_list_cloud']) {
         await assert.rejects(
             () => H.handleRpc(method, {}),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked',
@@ -283,6 +290,16 @@ test('Admin Gate: validates custom serverUrl, remembers it persistently, and unl
     assert.equal(shell.admin_gate_server_url, gwUrl);
 });
 
+test('admin home and an independently signed-in sync dialog list profiles under their own identities', async () => {
+    await H.handleRpc('admin_gate_login', { username: 'opsadmin', password: 'OpsSecret#2026', serverUrl: gwUrl });
+    const other = await H.handleRpc('cloud_sync_login', { username: 'boss', password: 'AdminSecret#2026' });
+    assert.equal(other.isAdmin, true);
+    const home = await H.handleRpc('cloud_sync_list_cloud', { adminWorkspace: true });
+    assert.deepEqual(home.profiles, [{ id: 'opsadmin' }]);
+    const dialog = await H.handleRpc('cloud_sync_list_cloud', {});
+    assert.deepEqual(dialog.profiles, [{ id: 'boss' }]);
+});
+
 test('Admin Gate: rejects tampered HMAC or expired 24h session in persisted state', async () => {
     const st = H.loadState();
     assert.ok(st.adminGateSession?.mac, 'Session should be HMAC-signed');
@@ -350,7 +367,11 @@ test('Admin Gate: dual-role login (allowUserMode=true) routes non-admin member t
     // Admin Gate MUST remain strictly locked for local Admin RPCs
     const status = await H.handleRpc('admin_gate_status', {});
     assert.equal(status.unlocked, false);
-    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
+    await assert.rejects(
+        () => H.handleRpc('cloud_sync_list_cloud', { adminWorkspace: true }),
+        err => err?.status === 401 && err?.code === 'admin_gate_locked'
+    );
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'cloud_sync_list_cloud']) {
         await assert.rejects(
             () => H.handleRpc(method, {}),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked',

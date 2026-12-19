@@ -7,6 +7,7 @@ import { canManage, managed } from "../localProfile";
 import { useI18n } from "../i18n";
 import { Icon, IconButton } from "./Icon";
 import type { Me, Profile } from "../api";
+import { isProfileActive, type CloudProfileRow } from "../profileList";
 import { platformOf } from "../platform";
 import { assess } from "../consistency";
 import { isSuggested, statusHue } from "../status";
@@ -109,6 +110,8 @@ function formatSize(bytes: number): string {
 
 export function ProfileTable({
   profiles: given,
+  cloudProfiles = [],
+  onCloudConsole,
   allProfiles,
   me,
   thisMachine,
@@ -137,6 +140,8 @@ export function ProfileTable({
   showProject,
 }: {
   profiles: Profile[];
+  cloudProfiles?: CloudProfileRow[];
+  onCloudConsole?: () => void;
   /** Full unfiltered profiles list for cross-profile consistency checks (e.g. same-account country conflict). */
   allProfiles?: Profile[];
   me: Me | null;
@@ -287,7 +292,7 @@ export function ProfileTable({
   // Sorted here, before windowing, so the window is a slice of the sorted
   // list. Selection is by id, so a re-sort keeps what was ticked.
   const sort = useSort<SortKey>("fury.sort.profiles", SORT_KEYS);
-  const profiles = sortRows(given, sort, (p, key) => {
+  const profiles = sortRows([...cloudProfiles, ...given], sort, (p, key) => {
     switch (key) {
       case "name":
         return p.name;
@@ -296,6 +301,7 @@ export function ProfileTable({
       case "project":
         return [p.project_name, p.name];
       case "proxy": {
+        if (p.origin === "cloud") return [null, p.proxy_label, p.name];
         // Exit country first, then the saved label that identifies it.
         const action = p.proxy && (p.origin === "local" || p.origin === "team")
           ? proxyActions?.get(proxyActionKey(p.origin, p.proxy.id))
@@ -306,6 +312,7 @@ export function ProfileTable({
       case "status": {
         // The account's stage first: that is what a farm sorts by. Then
         // open here, in use elsewhere, idle.
+        if (p.origin === "cloud") return [(p.status ?? "").trim().toLowerCase(), isProfileActive(p) ? 1 : 2, p.name];
         const open = isOpenHere(p, { local, userId: me?.user_id, machine: thisMachine });
         return [(p.status ?? "").trim().toLowerCase(), open ? 0 : p.lock ? 1 : 2, p.name];
       }
@@ -362,6 +369,7 @@ export function ProfileTable({
   }
 
   const visible = windowed ? profiles.slice(range.start, range.end) : profiles;
+  const selectedCount = given.filter(p => selected.has(p.id)).length;
   const columns = 7 + (showProject ? 1 : 0);
 
   return (
@@ -371,12 +379,13 @@ export function ProfileTable({
           <th className="checkCol">
             <input
               type="checkbox"
-              aria-label="select all"
-              checked={selected.size > 0 && selected.size === profiles.length}
+              aria-label={cloudProfiles.length ? (isZh ? "全选本机环境" : "Select all local profiles") : "select all"}
+              disabled={!given.length}
+              checked={selectedCount > 0 && selectedCount === given.length}
               // Neither on nor off: some rows are picked. Without this the box
               // reads as "nothing selected" while a bulk action is armed.
               ref={(el) => {
-                if (el) el.indeterminate = selected.size > 0 && selected.size < profiles.length;
+                if (el) el.indeterminate = selectedCount > 0 && selectedCount < given.length;
               }}
               onChange={onToggleAll}
             />
@@ -399,6 +408,38 @@ export function ProfileTable({
           </tr>
         )}
         {visible.map((p) => {
+          if (p.origin === "cloud") {
+            const lastOpened = p.last_opened_at ? when(p.last_opened_at, whenStyle, resolved) : null;
+            return (
+              <tr key={p.id} data-row data-origin="cloud">
+                <td className="checkCol" />
+                <td>
+                  <div className="name">
+                    {p.serial_number != null && <span className="serialBadge">#{p.serial_number}</span>}
+                    {p.name}
+                    <span className="mark tag navPillKey">{isZh ? "仅云端" : "Cloud only"}</span>
+                  </div>
+                  {p.tags.length > 0 && <div className="tags">{p.tags.map(tag => <span key={tag}>{tag}</span>)}</div>}
+                  {p.notes && <div className="muted small" style={{ overflowWrap: "anywhere" }}>{isZh ? "备注: " : "Note: "}{p.notes}</div>}
+                </td>
+                <td>{p.account_email || "—"}</td>
+                {showProject && <td>{p.project_name || "—"}</td>}
+                <td className="mono small">{p.proxy_label || "—"}</td>
+                <td>
+                  {p.running ? <span className="state lock">{isZh ? "云端运行中" : "Running in cloud"}</span>
+                    : p.local_session_active ? <span className="state lock">{isZh ? "设备占用中" : "In use on a device"}</span>
+                    : p.local_session_active === false ? <span className="state free">{t("row.idle")}</span> : "—"}
+                  {p.status && <div className="stage">{isSuggested(p.status) ? t(`status.${p.status.trim().toLowerCase()}` as never) : p.status}</div>}
+                </td>
+                <td className="muted small">
+                  {lastOpened ? <span title={lastOpened.title}>{lastOpened.text}</span> : "—"}
+                </td>
+                <td className="actions">
+                  {onCloudConsole && <button onClick={onCloudConsole}>{isZh ? "云端控制台" : "Cloud Console"}</button>}
+                </td>
+              </tr>
+            );
+          }
           const canLaunch = p.permissions.includes("launch");
           const canForce = p.permissions.includes("manage_access");
           const canReveal = p.permissions.includes("reveal_secrets");

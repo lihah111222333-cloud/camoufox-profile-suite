@@ -13,6 +13,8 @@ import { LocalProfileDisplay } from "./components/LocalProfileDisplay";
 import { canManage, deletionPrompt, latestLocalRefresh, localCommitNotice, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
 import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
+import { adminCloudScope, cloudOnlyProfiles, filterProfiles, isProfileActive } from "./profileList";
+import { useAdminCloudProfiles } from "./useAdminCloudProfiles";
 import { Sidebar, type View } from "./components/Sidebar";
 import { IconButton } from "./components/Icon";
 import { hydrateTheme, useTheme } from "./theme";
@@ -606,6 +608,8 @@ export function App() {
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
   const ready = shell !== null && !adminGateLocked && !inUserWorkspace && (local || shell.signed_in);
+  // Sidebar projects belong to this machine. Only the unscoped environment list spans the gateway.
+  const cloud = useAdminCloudProfiles(ready && view === "profiles" && !active ? adminCloudScope(shell) : null);
 
   useEffect(() => {
     if (!shell || adminGateLocked || inUserWorkspace) return;
@@ -1236,18 +1240,18 @@ export function App() {
   // Tags in use. Groups were a second, weaker version of this — one label where
   // a tag list allows several — and two ways to sort the same profiles is one
   // too many. Projects are the unit that carries access, so nothing was lost.
-  const tags = Array.from(new Set(profiles.flatMap((p) => p.tags))).sort();
+  const cloudOnly = cloudOnlyProfiles(profiles, cloud.profiles);
+  const listed = [...cloudOnly, ...profiles];
+  const tags = Array.from(new Set(listed.flatMap((p) => p.tags))).sort();
   // Stages in use, lower-cased so "Banned" and "banned" are one filter.
-  const stages = Array.from(new Set(profiles.map((p) => (p.status ?? "").trim().toLowerCase()).filter(Boolean))).sort();
+  const stages = Array.from(new Set(listed.map((p) => (p.status ?? "").trim().toLowerCase()).filter(Boolean))).sort();
 
-  const shown = matching(profiles, query)
-    .filter(
-      (p) =>
-        tag === "" ||
-        (tag === "\u0000none" ? p.tags.length === 0 : p.tags.includes(tag)),
-    )
-    .filter((p) => stage === "" || (stage === "\u0000none" ? !p.status : (p.status ?? "").trim().toLowerCase() === stage))
-    .filter((p) => !openOnly || p.running);
+  // Cloud-only filter choices can disappear on disconnect or when entering a local project.
+  const activeTag = tag === "\u0000none" || tags.includes(tag) ? tag : "";
+  const activeStage = stage === "\u0000none" || stages.includes(stage) ? stage : "";
+  // Bulk actions, proxy checks, launch and delete must only receive real Studio profiles.
+  const shown = filterProfiles(profiles, query, activeTag, activeStage, openOnly);
+  const shownCloud = filterProfiles(cloudOnly, query, activeTag, activeStage, openOnly);
 
   // Exit sharing over EVERY profile, not the filtered view: the question is
   // how many accounts a site sees from one address.
@@ -1359,7 +1363,7 @@ export function App() {
       // Everything visible, not everything that exists: a search is narrowing
       // on purpose, and selecting rows nobody can see is how bulk deletes go
       // wrong.
-      prev.size === shown.length ? new Set() : new Set(shown.map((p) => p.id)),
+      shown.every(p => prev.has(p.id)) ? new Set() : new Set(shown.map((p) => p.id)),
     );
 
   const chosen = shown.filter((p) => selected.has(p.id));
@@ -1785,7 +1789,11 @@ export function App() {
                     : (active?.name ?? t("nav.profiles"))}
           </h1>
           {view === "profiles" && (
-            <span className="muted">{t("app.profileCount", { n: profiles.length })}</span>
+            <span className="muted">
+              {t("app.profileCount", { n: listed.length })}
+              {cloudOnly.length > 0 && (isZh ? ` · 仅云端 ${cloudOnly.length}` : ` · ${cloudOnly.length} cloud only`)}
+              {cloud.loading && (isZh ? " · 正在加载云端环境…" : " · Loading cloud profiles…")}
+            </span>
           )}
           {view === "sharedWithMe" && (
             <span className="muted">{t("app.profileCount", { n: shared.length })}</span>
@@ -2329,6 +2337,12 @@ export function App() {
           </div>
         )}
 
+        {cloud.failed && (
+          <div className="notice warnBar" role="status">
+            {isZh ? "云端环境加载失败，当前仅显示本机环境。请检查云端登录和连接。" : "Cloud profiles unavailable. Showing local profiles only. Check your cloud sign-in and connection."}
+            <button className="ghost" onClick={cloud.refresh}>{isZh ? "重试" : "Retry"}</button>
+          </div>
+        )}
         {view === "profiles" && (
           <div className="toolbar">
             {/* No "New profile" here. It is the first thing in the sidebar,
@@ -2381,7 +2395,7 @@ export function App() {
               onChange={(e) => setQuery(e.target.value)}
             />
             {tags.length > 0 && (
-              <Select style={{ width: "auto" }} value={tag} onChange={(e) => setTag(e.target.value)}>
+              <Select style={{ width: "auto" }} value={activeTag} onChange={(e) => setTag(e.target.value)}>
                 <option value="">{t("bar.allTags")}</option>
                 <option value={"\u0000none"}>{t("bar.untagged")}</option>
                 {tags.map((x) => (
@@ -2392,12 +2406,12 @@ export function App() {
               </Select>
             )}
             {stages.length > 0 && (
-              <Select style={{ width: "auto" }} value={stage} onChange={(e) => setStage(e.target.value)}>
+              <Select style={{ width: "auto" }} value={activeStage} onChange={(e) => setStage(e.target.value)}>
                 <option value="">{t("bar.allStages")}</option>
                 <option value={"\u0000none"}>{t("bar.noStage")}</option>
                 {stages.map((x) => (
                   <option key={x} value={x}>
-                    {isSuggested(x) ? t(`status.${x}` as never) : x} ({profiles.filter((p) => (p.status ?? "").trim().toLowerCase() === x).length})
+                    {isSuggested(x) ? t(`status.${x}` as never) : x} ({listed.filter((p) => (p.status ?? "").trim().toLowerCase() === x).length})
                   </option>
                 ))}
               </Select>
@@ -2410,14 +2424,14 @@ export function App() {
                 onChange={(e) => setOpenOnly(e.target.checked)}
               />
               <span className="muted small">
-                {t("bar.openOnly", { n: profiles.filter((p) => p.running).length })}
+                {t("bar.openOnly", { n: listed.filter(isProfileActive).length })}
               </span>
             </label>
             <div className="spacer" />
             <IconButton
               icon="refresh"
               label={t("bar.refresh")}
-              onClick={() => void refreshProfiles()}
+              onClick={() => { void refreshProfiles(); cloud.refresh(); }}
             />
             {/* Its own line, always: it appears and disappears with the
                 selection, and a block that reflows the filters above it every
@@ -2856,6 +2870,8 @@ export function App() {
           <div className="tableWrap">
             <ProfileTable
               profiles={shown}
+              cloudProfiles={shownCloud}
+              onCloudConsole={() => setView("cloudConsole")}
               allProfiles={profiles}
               showProject={active === null}
               selected={selected}
@@ -3210,27 +3226,6 @@ export function App() {
         </Suspense>
       </main>
     </div>
-  );
-}
-
-/** Search across the three things someone actually looks a profile up by. */
-function matching(profiles: Profile[], query: string): Profile[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return profiles;
-  return profiles.filter((p) =>
-    [
-      p.serial_number != null ? `#${p.serial_number}` : "",
-      p.serial_number != null ? String(p.serial_number) : "",
-      p.name,
-      p.account_email ?? "",
-      p.project_name ?? "",
-      p.persona_id,
-      p.proxy?.display ?? "",
-      ...p.tags,
-    ]
-      .join(" ")
-      .toLowerCase()
-      .includes(q),
   );
 }
 

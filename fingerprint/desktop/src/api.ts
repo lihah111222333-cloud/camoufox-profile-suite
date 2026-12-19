@@ -1768,8 +1768,8 @@ export const api = {
     cmd<{ ok: boolean; remaining?: number }>("cloud_local_sync_now", profileId ? { profileId, force: true } : {}),
   cloudSyncLogin: (username: string, password: string): Promise<CloudSyncLoginResult> =>
     cmd<CloudSyncLoginResult>("cloud_sync_login", { username, password }),
-  cloudSyncListCloud: (): Promise<CloudSyncListResult> =>
-    cmd<CloudSyncListResult>("cloud_sync_list_cloud"),
+  cloudSyncListCloud: (options?: { adminWorkspace: boolean }): Promise<CloudSyncListResult> =>
+    cmd<CloudSyncListResult>("cloud_sync_list_cloud", options),
   cloudSyncPush: (
     profileIds: string[],
     mode: CloudSyncMode,
@@ -2475,6 +2475,7 @@ export interface CloudSyncLoginResult {
 export interface CloudSyncProfile {
   id: string;
   name: string;
+  serial_number?: number;
   project_id: string | null;
   project_name: string | null;
   proxy_id: string | null;
@@ -2483,7 +2484,9 @@ export interface CloudSyncProfile {
   tags: string[];
   notes: string | null;
   updated_at: string | null;
+  last_opened_at?: string | null;
   running: boolean;
+  local_session_active?: boolean;
   account_email: string | null;
 }
 

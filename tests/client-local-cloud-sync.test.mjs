@@ -300,6 +300,17 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         assert.equal(listRes.json.profiles[0].local_session?.active, true);
         assert.equal(listRes.json.profiles[0].local_session?.username, 'op_local_1');
         assert.equal(listRes.json.profiles[0].local_session?.machine_name, 'Client-MacBook-Pro');
+        const adminSummary = async () => {
+            const res = await requestCloudGatewayJson(stack.serverUrl, {
+                path: '/api/admin/sync/profiles', method: 'GET', cookie: stack.adminCookie
+            });
+            assert.equal(res.status, 200);
+            return res.json.profiles.find(p => p.id === 'prof-reg-01');
+        };
+        const occupied = await adminSummary();
+        assert.equal(occupied.local_session_active, true);
+        assert.equal(occupied.running, false);
+        assert.equal('local_session' in occupied, false);
 
         const conflictPull = await requestCloudGatewayJson(stack.serverUrl, {
             path: '/api/sync/pull-profile',
@@ -336,6 +347,7 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
             cookie: op1.cookie
         });
         assert.equal(afterRelease.json.profiles[0].local_session, null);
+        assert.equal((await adminSummary()).local_session_active, false);
 
         // 5. Re-pulling immediately hits SHA-256 cache -> 0 archive bytes transferred!
         const pull2 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
