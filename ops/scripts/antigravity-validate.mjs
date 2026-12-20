@@ -33,6 +33,8 @@ function curlGet(url, timeoutSec = 25) {
 
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
 const AO = await import(ROOT + '/farm/core/antigravity-oauth.mjs');
+const { loadVaultClientIfConfigured } = await import(ROOT + '/farm/core/vault-session.mjs');
+const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const { passUplevelingGate } = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
 
 // 1) 读令牌
@@ -158,6 +160,45 @@ try {
     log('资格回读失败: ' + String((e && e.message) || e).slice(0, 140));
 }
 if (finalized) log('资格回读并落账: eligibility=' + finalized.eligibility + ' | project=' + (finalized.projectId || '(空)') + (finalized.eligibility === 'ready' ? ' | models=' + finalized.modelsCount : ''));
+
+// 手动扫码后同样回写 Account Vault；否则后台仍显示旧的 verification/0 模型。
+if (finalized && finalized.eligibility === 'ready') {
+    try {
+        const tokenRows = fs.readFileSync(AO.TOKEN_FILE, 'utf8').split('\n').filter((l) => l.includes(EMAIL)).map((l) => JSON.parse(l));
+        const latest = tokenRows[tokenRows.length - 1] || rec;
+        const nowIso = new Date().toISOString();
+        const vaultClient = loadVaultClientIfConfigured();
+        await pushOrEnqueueIngest({
+            email: EMAIL,
+            acctId: out.nativeProfileId || rec.native_profile || AP.profileIdForAccount(EMAIL),
+            rotate: true,
+            accountPatch: {
+                lastEvent: 'antigravity-validation-ready',
+                eligibility: 'ready',
+                validationRequired: false,
+                projectId: finalized.projectId || 'aicode-consumers',
+                modelsCount: Number(finalized.modelsCount || latest.models_count || 0),
+                lastCheckedAt: nowIso,
+            },
+            oauthToken: {
+                provider: 'antigravity',
+                refresh_token: latest.refresh_token,
+                access_token: latest.access_token,
+                id_token: latest.id_token || '',
+                scope: latest.scope || '',
+                tier_id: latest.tier_id || null,
+                project_id: finalized.projectId || latest.project_id || null,
+                eligibility: 'ready',
+                validation_required: false,
+                models_count: Number(finalized.modelsCount || latest.models_count || 0),
+                expires_at: latest.expires_at,
+            },
+            events: [{ eventType: 'antigravity-validation', occurredAt: nowIso, payload: { ok: true, landed: landed || '', eligibility: 'ready', projectId: finalized.projectId || '', modelsCount: finalized.modelsCount || 0, validationRequired: false } }],
+        }, { vaultClient, log: (m) => log(String(m).slice(0, 160)) });
+    } catch (e) {
+        log('Vault 同步失败: ' + String((e && e.message) || e).slice(0, 160));
+    }
+}
 
 if (process.env.HOLD === '1') {
     log('浏览器保持打开；退出：touch /tmp/hold_quit_' + (out.nativeProfileId || '') );

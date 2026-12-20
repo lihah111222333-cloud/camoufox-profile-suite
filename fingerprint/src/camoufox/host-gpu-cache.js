@@ -242,7 +242,7 @@ function patchCamoufoxUtilsDeps(utilsMod, stateDirHint = null) {
             process.platform,
             process.arch,
             canonicalExecKey,
-            Boolean(headless),
+            headless ?? false,
             displayEnv,
             gpuPrefs
         ]);

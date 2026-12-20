@@ -21,6 +21,7 @@ import {
     resolveNetworkPolicyMode
 } from './network-policy.js';
 import { installPersistentHostGpuCache } from './host-gpu-cache.js';
+import { resolveHeadlessMode, usesHostDisplay } from './display-mode.js';
 import { loadCamoufoxModule } from './sdk-resolution.js';
 import {
     acquireProfileDeletionStaging,
@@ -475,25 +476,20 @@ export function ensureProfileStorage(profileId, profilesDir = getConfiguredProfi
     const location = locateProfile(profileId, profilesDir, true);
     const lease = leaseForStorageUpdate(location);
     try {
-        let existingMetadata = null;
-        let missingMetadataFile = false;
+        let existingMetadata;
         try {
             existingMetadata = readProfileMetadata(location);
         } catch (err) {
-            if (err?.code === 'ENOENT') {
-                missingMetadataFile = true;
-            } else {
-                throw err;
-            }
-        }
-        if (existingMetadata) return ensureProfileStorageAt(location);
-        if (missingMetadataFile) {
+            // Studio may pre-create an empty directory. Never adopt unrelated
+            // files or a partial import whose profile identity is missing.
+            if (err?.code !== 'ENOENT' || fs.readdirSync(location.profileDir).length !== 0) throw err;
             writeProfileMetadata(
                 getProfileMetadataPath(location.id, location.profilesDir),
                 { ...defaultProfileMetadata(location), _storageGeneration: randomUUID() }
             );
             return ensureProfileStorageAt(location);
         }
+        if (existingMetadata) return ensureProfileStorageAt(location);
         return initializeProfileStorageAt(location, defaultProfileMetadata(location)).storage;
     } finally {
         if (lease) releaseProfileLease(lease);
@@ -788,7 +784,7 @@ export async function checkCamoufoxConnection() {
 async function getOrCreateSharedBrowser(options) {
     assertFirefoxCoherence(options);
     const targetOs = normalizeTargetOs(options.os);
-    const headless = options.headless ?? (process.env.CAMOUFOX_HEADLESS === 'true');
+    const { headless } = options;
     const cloudMode = Boolean(options.cloudMode);
     const humanize = options.humanize !== undefined ? options.humanize : true;
     const canvasNoise = resolveDefaultCanvasNoise({
@@ -1130,13 +1126,20 @@ function annotateMonitorConstraintError(error, { profileId, effectiveWindow, eff
     return wrapped;
 }
 
+// Display selection belongs to the current process. Never take it from
+// profile.json, including launchOptions on profiles imported from another host.
+function resolveProfileDisplayMode(options) {
+    const display = buildBrowserEnvironment({ ...options.launchOptions?.env, ...options.env }, process.env);
+    return resolveHeadlessMode(options.headless ?? options.launchOptions?.headless, process.env, process.platform, display);
+}
+
 function createProfileAt(location, cleanName, requestedProxy, options, managedProxyBinding) {
     const { id: profileId } = location;
     const targetOs = normalizeTargetOs(options.os);
     const normalizedProxy = managedProxyBinding?.proxy ?? normalizeProxy(requestedProxy);
     const geoip = options.geoip !== undefined ? Boolean(options.geoip) : Boolean(normalizedProxy);
     const humanize = options.humanize !== undefined ? options.humanize : true;
-    const headless = options.headless ?? (process.env.CAMOUFOX_HEADLESS === 'true' ? true : false);
+    const headless = resolveProfileDisplayMode(options);
     const useSharedBrowser = Boolean(options.useSharedBrowser);
     const persistedWindow = normalizePersistedWindowOption(options.window);
     const persistedScreen = normalizePersistedScreenOption(options.screen);
@@ -1151,7 +1154,7 @@ function createProfileAt(location, cleanName, requestedProxy, options, managedPr
     const deviceProfile = resolveDeterministicDeviceProfile(profileId, {
         os: targetOs,
         presetId: explicitPresetId || undefined,
-        preferHostAffinity: !explicitPresetId && !headless && !cloudMode,
+        preferHostAffinity: !explicitPresetId && usesHostDisplay(headless, cloudMode),
         headless,
         cloudMode,
         country: options.country || undefined,
@@ -1178,7 +1181,6 @@ function createProfileAt(location, cleanName, requestedProxy, options, managedPr
         proxy: normalizedProxy,
         geoip,
         humanize,
-        headless,
         useSharedBrowser,
         profileDir,
         storageStatePath,
@@ -1370,6 +1372,9 @@ const RECORDING_OPTIONS = {
 
 function checkProfileReuse(existing, requested) {
     assertManagedProxyReuse(existing.managedProxyBinding, requested.managedProxyBinding);
+    if (requested.explicitDisplayMode && existing.headless !== requested.headless) {
+        throw new Error('Stop this Camoufox profile before changing its display mode');
+    }
     if (!isDeepStrictEqual(existing.networkSettings, requested.networkSettings)) {
         throw new Error('Stop this Camoufox profile before changing its network or URL guard settings or context permissions');
     }
@@ -1400,10 +1405,11 @@ function resolveSessionStartSettings(options, savedMetadata, managedProxyBinding
     const definedOptions = Object.fromEntries(
         Object.entries(options).filter(([, value]) => value !== undefined)
     );
+    definedOptions.headless = resolveProfileDisplayMode(definedOptions);
     const startOptions = { ...savedMetadata, ...definedOptions };
     const normalizedProxy = managedProxyBinding?.proxy ?? normalizeProxy(startOptions.proxy);
     const useSharedBrowser = Boolean(startOptions.useSharedBrowser);
-    const { recordHar: _launchHar, env: launchEnv, ...launchOptions } = startOptions.launchOptions || {};
+    const { recordHar: _launchHar, env: launchEnv, headless: _launchMode, ...launchOptions } = startOptions.launchOptions || {};
     const { recordHar: nativeHarOptions, storageState: _storageState, ...contextOptions } =
         startOptions.contextOptions || {};
     const env = buildBrowserEnvironment({ ...launchEnv, ...startOptions.env }, process.env);
@@ -1442,6 +1448,8 @@ function resolveSessionStartSettings(options, savedMetadata, managedProxyBinding
     };
     const reuseSettings = {
         managedProxyBinding,
+        headless: definedOptions.headless,
+        explicitDisplayMode: options.headless != null || options.launchOptions?.headless != null,
         networkSettings: {
             normalizedProxy: structuredClone(normalizedProxy),
             useSharedBrowser,
@@ -1840,7 +1848,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             const humanize = mergedOptions.humanize !== undefined
                 ? mergedOptions.humanize
                 : true;
-            const headless = mergedOptions.headless ?? false;
+            const { headless } = definedOptions;
             const storageInfo = ensureProfileStorageAt(location);
             const { storageStatePath } = storageInfo;
             const storageState = readStorageState(storageStatePath);
@@ -2009,7 +2017,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                           const resolved = resolveDeterministicDeviceProfile(profileId, {
                               os: targetOs,
                               presetId: resolvedPresetId || undefined,
-                              preferHostAffinity: !resolvedPresetId && !headless && !cloudMode,
+                              preferHostAffinity: !resolvedPresetId && usesHostDisplay(headless, cloudMode),
                               headless,
                               cloudMode
                           });
@@ -2025,7 +2033,6 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 (mergedOptions.preset && typeof mergedOptions.preset === 'object' ? mergedOptions.preset : undefined);
 
             const resolvedDisplayBounds = (() => {
-                if (headless && !cloudMode) return {};
                 if (cloudMode) {
                     const envW = Number(process.env.CAMOUFOX_CLOUD_WIDTH || 1440);
                     const envH = Number(process.env.CAMOUFOX_CLOUD_HEIGHT || 900);
@@ -2440,6 +2447,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 securityGuards,
                 metadata: {
                     ...metadata,
+                    headless,
                     os: targetOs,
                     proxy: normalizedProxy,
                     geoip,

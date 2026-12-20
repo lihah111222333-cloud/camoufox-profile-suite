@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { isPhoneBlocked } from './phone-dedupe.mjs';
+import { isPhoneBlocked, readPhoneUsage } from './phone-dedupe.mjs';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
@@ -91,11 +91,37 @@ export async function releaseNumber(lease, reason, log = () => {}) {
 const pickLease = (j) => (j && j.phone) ? { lease_id: j.lease_id, device_id: j.device_id, phone: j.phone, country: j.country || POOL_COUNTRY, expires_at: j.expires_at } : null;
 
 /** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用）且非已绑定专号，不满足就退掉重取；尝试耗尽 fail-closed 返回 null */
+function blockedPhoneNumbers() {
+    const rows = readPhoneUsage();
+    const seen = new Map();
+    for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        for (const p of [row.phone, row.number, row.phoneE164, row.recoveryPhone]) {
+            const v = String(p || '').trim();
+            if (v) seen.set(v, v);
+        }
+    }
+    const out = new Set();
+    for (const p of seen.values()) {
+        if (isPhoneBlocked(p, { records: rows })) out.add(p);
+    }
+    return out;
+}
+
 export async function allocateFreshNumber(log = () => {}) {
     const safeLog = typeof log === 'function' ? log : () => {};
-    const tries = Math.max(1, Number(process.env.RECEIVE_ALLOC_TRIES || 5) || 5);
+    const tries = Math.max(1, Number(process.env.RECEIVE_ALLOC_TRIES || 30) || 30);
+    const freshHours = Number(process.env.RECEIVE_FRESH_H || 48) || 48;
+    const maxAttempts = Number(process.env.RECEIVE_ALLOC_MAX_ATTEMPTS || 20) || 20;
+    const excludePhones = [...new Set([...recoveryPhones(), ...blockedPhoneNumbers()])];
     for (let i = 1; i <= tries; i += 1) {
-        const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
+        const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', {
+            country: POOL_COUNTRY,
+            ttl_seconds: 900,
+            fresh_hours: freshHours,
+            exclude_phones: excludePhones,
+            max_attempts: maxAttempts,
+        }));
         if (!lease) { safeLog('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
         const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=100', null, 30000);
         const msgs = (m && m.messages) || [];
@@ -105,12 +131,17 @@ export async function allocateFreshNumber(log = () => {}) {
         const g = msgs.find((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')));
         const gAgeD = g ? (Date.now() - Date.parse(String(g.created_at || ''))) / 86400000 : Infinity;
         const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
+        // 近期收过 Google 验证码的号码也跳过：复用会被 Google 判 used too many times。
+        const googleDays = Number(process.env.RECEIVE_GOOGLE_CODE_DAYS || 30) || 30;
+        const googleCodes = msgs.filter((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')) && (Date.now() - Date.parse(String(x.created_at || ''))) <= googleDays * 86400000).length;
+        const googleHot = googleCodes > 0;
         // 已经绑成某个账号「恢复手机号」的号码专号专用，不再分配给别的账号
         const reserved = recoveryPhones().has(String(lease.phone));
         const blocked = isPhoneBlocked(lease.phone);
         safeLog('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : '') + (blocked ? ' | 历史 Google 拒绝/使用过多，排除' : ''));
-        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : blocked ? 'skipped-blocked' : 'ok' });
-        if (!stale && !reserved && !blocked) return lease;
+        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, googleCodes, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : blocked ? 'skipped-blocked' : googleHot ? 'skipped-google-code' : 'ok' });
+        if (googleHot) safeLog('  号码近期收过 Google 验证码 ' + googleCodes + ' 条（' + googleDays + ' 天内），跳过');
+        if (!stale && !reserved && !blocked && !googleHot) return lease;
         await releaseNumber(lease, 'cancelled', safeLog);
     }
     safeLog('  连续 ' + tries + ' 次未取到符合 48h 来件与专号去重规则的可用号码（fail-closed）');

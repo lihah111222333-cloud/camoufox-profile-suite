@@ -632,6 +632,7 @@ import {
     verifyTrafficIntegrity
 } from '../src/camoufox/traffic-recorder.js';
 import { installPersistentHostGpuCache } from '../src/camoufox/host-gpu-cache.js';
+import { parseHeadlessMode, usesHostDisplay } from '../src/camoufox/display-mode.js';
 import {
     isCamoufoxModuleResolvable,
     isPackageEntryResolvable
@@ -6704,7 +6705,7 @@ function resolveHostWebgpuBlacklistPolicy({
 
     // Block WebGPU in headless, cloudMode, Linux server hosts (prevents llvmpipe/server GPU leak),
     // or whenever canvas noise / cross-OS isolation is active.
-    if (!webgpuShouldEnable || canvasNoiseActive || cloudMode || headless || hostPlatform === 'linux') {
+    if (!webgpuShouldEnable || canvasNoiseActive || !usesHostDisplay(headless, cloudMode) || hostPlatform === 'linux') {
         return { webgpuShouldEnable, webgpuBlacklistCode: 4 };
     }
 
@@ -6766,7 +6767,7 @@ function resolveStudioCanvasNoise({
         hostCpuModel: hostCpuModel !== undefined ? hostCpuModel : (hostPlatform === process.platform ? String(os.cpus()?.[0]?.model || '') : ''),
         webglDonor,
         cloudMode: Boolean(cloudMode),
-        headless: Boolean(headless),
+        headless,
         explicitCanvasMode: resolvedExplicit
     });
     if (resolvedExplicit !== undefined) {
@@ -6774,7 +6775,7 @@ function resolveStudioCanvasNoise({
     }
     // Option A + tp5 headless/server hardening: headless, cloudMode, and Linux servers (llvmpipe/Xvfb)
     // always default canvas_noise to true unless explicitly overridden to 'real'/false.
-    if (headless || cloudMode || hostPlatform === 'linux') {
+    if (!usesHostDisplay(headless, cloudMode) || hostPlatform === 'linux') {
         return true;
     }
     return Boolean(builderDecision);
@@ -6857,13 +6858,17 @@ async function buildCamoufoxLaunchBundle({
     browserMajor,
     browserKind,
     geoLocale,
-    headless = false,
+    headless: requestedMode = false,
     homepageUrl = null,
     profileTmpDir = null,
     display = null,
     cloudMode = CLOUD_MODE,
     isPinnedRelay = false
 }) {
+    const headless = parseHeadlessMode(requestedMode);
+    if (headless === undefined) throw new TypeError('Unknown Camoufox display mode');
+    const pureHeadless = headless === true;
+    const physicalDisplay = usesHostDisplay(headless, cloudMode);
     const major = browserMajor || String(getInstalledCamoufoxMajorVersion(executablePath));
     const uaByOs = {
         macos: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:${major}.0) Gecko/20100101 Firefox/${major}.0`,
@@ -6948,7 +6953,7 @@ async function buildCamoufoxLaunchBundle({
         targetOs: preset.os,
         webglDonor: donorTuple,
         cloudMode: Boolean(cloudMode),
-        headless: Boolean(headless),
+        headless,
         explicitCanvasMode
     });
 
@@ -7052,7 +7057,7 @@ async function buildCamoufoxLaunchBundle({
         ...buildProxyPrefsObject(relay || proxy, { ipv4Only: ipv4OnlyProxy })
     };
 
-    const interactiveHistoryAndSessionPrefs = headless
+    const interactiveHistoryAndSessionPrefs = pureHeadless
         ? {}
         : {
             'places.history.enabled': true,
@@ -7091,10 +7096,10 @@ async function buildCamoufoxLaunchBundle({
     const osTaskbarReserve = Number(SDK_LAUNCHER_CONSTANTS.baselineTaskbarHeight?.[osShort] ?? (preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0));
     const baseAvailW = geoLocale.effectiveScreenW;
     const baseAvailH = Math.max(600, geoLocale.effectiveScreenH - osTaskbarReserve);
-    // Reserve >=48px headroom below baseAvailH in headed desktop mode so live macOS/desktop chrome
+    // Virtual displays also draw window decorations. Reserve >=48px so desktop chrome
     // up to 124px (innerHeight = outerHeight - 88 + 124 real chrome = outerHeight + 36) never causes
     // runtime window.outerHeight to exceed screen.availHeight (e.g. 1440x900 MBA13 availHeight=824).
-    const outerHeightHeadroom = (!headless && !cloudMode) ? 48 : 24;
+    const outerHeightHeadroom = !pureHeadless && !cloudMode ? 48 : 24;
     let requestedOuterW = Math.min(baseAvailW, Math.max(960, baseAvailW - 40));
     let requestedOuterH = Math.min(baseAvailH, Math.max(600, baseAvailH - outerHeightHeadroom));
     let requestedScreenX = 20;
@@ -7117,6 +7122,7 @@ async function buildCamoufoxLaunchBundle({
                 },
             targetOs: osShort,
             dpr: geoLocale.effectiveDpr,
+            headless,
             cloudMode: Boolean(cloudMode),
             ...(cloudMode ? { maxDisplayWidth: cloudDisplayW, maxDisplayHeight: cloudDisplayH } : {})
         });
@@ -7127,7 +7133,7 @@ async function buildCamoufoxLaunchBundle({
             webgpuMode,
             canvasNoiseActive: Boolean(canvasNoiseOpt),
             cloudMode: Boolean(cloudMode),
-            headless: Boolean(headless)
+            headless
         });
         const allowedFonts = Array.isArray(OS_FONT_CATALOG[preset.os]) ? OS_FONT_CATALOG[preset.os].join(', ') : '';
         return {
@@ -7162,9 +7168,9 @@ async function buildCamoufoxLaunchBundle({
         await installPersistentHostGpuCache(stateDirForGpuCache, utilsMod);
     }
 
-    let hostScreenMaxKey = headless ? 'headless' : (cloudMode ? `cloud-vnc-${cloudDisplayW}x${cloudDisplayH}` : 'desktop');
+    let hostScreenMaxKey = cloudMode ? `cloud-vnc-${cloudDisplayW}x${cloudDisplayH}` : 'desktop';
     let hostScreenCons = null;
-    if (!headless && !cloudMode) {
+    if (physicalDisplay) {
         try {
             const screenCons = utilsMod.utilsDeps?.getScreenCons?.(false);
             if (screenCons?.maxWidth && screenCons?.maxHeight) {
@@ -7209,6 +7215,7 @@ async function buildCamoufoxLaunchBundle({
             },
         targetOs: osShort,
         dpr: geoLocale.effectiveDpr,
+        headless,
         cloudMode: Boolean(cloudMode),
         ...(cloudMode ? { maxDisplayWidth: cloudDisplayW, maxDisplayHeight: cloudDisplayH } : {})
     });
@@ -7238,7 +7245,7 @@ async function buildCamoufoxLaunchBundle({
         cpuArch,
         cpuManufacturer,
         major,
-        Boolean(headless),
+        headless,
         hostScreenMaxKey,
         canvasNoiseOpt,
         colorSchemeMode,
@@ -7298,11 +7305,15 @@ async function buildCamoufoxLaunchBundle({
         const built = await launchOptions({
             executable_path: executablePath,
             os: preset.os,
-            headless: Boolean(headless),
+            // launchOptions is the low-level SDK builder. The display owner
+            // supplies DISPLAY separately and Firefox receives a boolean.
+            headless: pureHeadless,
+            ...(typeof headless === 'string' && baseEnvForLaunchOptions.DISPLAY
+                ? { virtual_display: baseEnvForLaunchOptions.DISPLAY } : {}),
             humanize: true,
             exclude_addons: ['UBO'],
             ...(hostScreenCons ? { screen: hostScreenCons } : {}),
-            ...(headless && hasEnabledExtensions ? { addons: profileAddons } : {}),
+            ...(pureHeadless && hasEnabledExtensions ? { addons: profileAddons } : {}),
             canvas_noise: canvasNoiseOpt,
             locale: geoLocale.languages,
             webgl_config: donorTuple,
@@ -7326,7 +7337,7 @@ async function buildCamoufoxLaunchBundle({
             // Camoufox disable-extension-newtab.patch rejects browser.tabs.create() unless allowAddonNewtab is true.
             parsedCfg.allowAddonNewtab = true;
         }
-        if (headless && hasEnabledExtensions) {
+        if (pureHeadless && hasEnabledExtensions) {
             parsedCfg.addons = profileAddons;
         } else {
             delete parsedCfg.addons;
@@ -14328,7 +14339,7 @@ function getStudioRandomPresetPool({
         hostArch,
         hostCpuModel: hostCpuModel !== undefined ? hostCpuModel : (hostPlatform === process.platform ? String(os.cpus()?.[0]?.model || '') : ''),
         cloudMode: Boolean(cloudMode),
-        headless: Boolean(headless)
+        headless: parseHeadlessMode(headless) ?? false
     });
     if (Array.isArray(affinityPool) && affinityPool.length > 0) {
         return affinityPool;
@@ -14390,7 +14401,8 @@ function getPersonasList() {
 }
 
 function buildPreview(spec) {
-    const preset = findPreset(spec?.persona_id);
+    const headless = parseHeadlessMode(spec?.headless) ?? false;
+    const preset = findPreset(spec?.persona_id, { headless });
     const seed = Number(spec?.fp_seed) || 1;
     const overrides = spec?.overrides || {};
     const hintCountry = spec?.country
@@ -14466,6 +14478,7 @@ function buildPreview(spec) {
         screen: rawEffectiveScreen,
         targetOs: targetOsShort,
         dpr: rawEffectiveScreen.devicePixelRatio,
+        headless,
         cloudMode: Boolean(CLOUD_MODE),
         ...(CLOUD_MODE
             ? {
@@ -14555,7 +14568,7 @@ function buildPreview(spec) {
         targetOs: preset.os,
         webglDonor: resolvedHw.webglDonor,
         cloudMode: Boolean(CLOUD_MODE),
-        headless: Boolean(spec?.headless),
+        headless,
         explicitCanvasMode: explicitPreviewCanvasMode
     });
     const rawPreviewWebgpuMode = String(overrides.webgpu || '').trim().toLowerCase();
@@ -14569,7 +14582,7 @@ function buildPreview(spec) {
         webgpuMode: previewWebgpuMode,
         canvasNoiseActive: resolvedCanvasNoise,
         cloudMode: Boolean(CLOUD_MODE),
-        headless: Boolean(spec?.headless)
+        headless
     });
     const previewWebgpuLabel = previewWebgpuPolicy.webgpuShouldEnable
         ? (previewWebgpuPolicy.webgpuBlacklistCode === 1 && effectiveWebGpu
@@ -17352,7 +17365,6 @@ function readResultsHistory() {
 }
 
 const BOOLEAN_EDITABLE_ENV_KEYS = new Set([
-    'CAMOUFOX_HEADLESS',
     'CAMOUFOX_HUMANIZE',
     'CAMOUFOX_GEOIP',
     'CAMOUFOX_CANVAS_NOISE',
@@ -17393,7 +17405,8 @@ function readEditableEnv() {
             if (!m) continue;
             const key = m[1];
             if (EDITABLE_ENV_KEYS.includes(key)) {
-                values[key] = stripInlineEnvValue(m[2]);
+                const val = stripInlineEnvValue(m[2]);
+                values[key] = key === 'CAMOUFOX_HEADLESS' ? String(parseHeadlessMode(val) ?? val) : val;
             }
         }
     } catch {
@@ -17405,6 +17418,13 @@ function readEditableEnv() {
 function normalizeEditableEnvValue(key, rawValue) {
     const val = String(rawValue ?? '').replace(/[\r\n]/g, '').trim();
     if (val === '') return '';
+    if (key === 'CAMOUFOX_HEADLESS') {
+        const mode = parseHeadlessMode(val);
+        if (mode === undefined) {
+            throw new RpcError(400, 'CAMOUFOX_HEADLESS 仅支持 true、false、virtual 或 virtual-gpu');
+        }
+        return String(mode);
+    }
     if (BOOLEAN_EDITABLE_ENV_KEYS.has(key)) {
         const lower = val.toLowerCase();
         if (lower === 'true' || lower === '1' || lower === 'yes') return 'true';
@@ -21943,7 +21963,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                 ? getStudioRandomPresetPool({
                     targetOs: tpl.os || null,
                     cloudMode: CLOUD_MODE,
-                    headless: Boolean(tpl.headless)
+                    headless: tpl.headless
                 })
                 : getStudioUsablePresets();
             const created = [];
@@ -22121,7 +22141,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                 const affinityPool = getStudioRandomPresetPool({
                     targetOs: params.os || null,
                     cloudMode: CLOUD_MODE,
-                    headless: Boolean(params.headless)
+                    headless: params.headless
                 });
                 if (affinityPool.length > 0) {
                     const candidates = affinityPool.filter((cand) => cand.presetId !== p.persona_id);
@@ -23039,7 +23059,7 @@ if res.returncode != 0:
             const pool = getStudioRandomPresetPool({
                 targetOs: params.os || (!CLOUD_MODE && process.platform === 'darwin' ? 'macos' : null),
                 cloudMode: CLOUD_MODE,
-                headless: Boolean(params.headless)
+                headless: params.headless
             });
             const usedPresetIds = new Set(state.profiles.map((x) => x.persona_id));
 
@@ -29016,6 +29036,7 @@ export const __serverTestHooks = {
     clampAppleSiliconCores,
     toPosixUtf8Locale,
     buildSanitizedDesktopBrowserEnv,
+    normalizeEditableEnvValue,
     resolveProfileCameraOptions,
     sanitizeProxyForTelemetry,
     sanitizeTelemetryProfileName,

@@ -1,6 +1,7 @@
 import { parseAccountCount, parseThreadCount } from './cli-counts.js';
 import { configurationError, loadApplicationEnvironment, resolveRecordingOptions } from './private-env.js';
 import { getDefaultProfilesDirectory } from './state-paths.js';
+import { resolveHeadlessMode } from '../camoufox/display-mode.js';
 
 function buildApplicationConfig(env) {
     const profileService = env.PROFILE_SERVICE?.trim() || 'gpm';
@@ -26,7 +27,7 @@ function buildApplicationConfig(env) {
             os: env.CAMOUFOX_OS || 'windows', // 'windows', 'macos', 'linux'
             presetId: env.CAMOUFOX_PRESET_ID || env.CAMOUFOX_PRESET || null, // Optional exact SKU preset ID from USABLE_DEVICE_PRESET_CATALOG
             country: env.CAMOUFOX_COUNTRY || null, // Optional ISO-3166 country code (e.g. 'US', 'GB', 'DE', 'JP', 'SG')
-            headless: env.CAMOUFOX_HEADLESS === 'true' ? true : (env.CAMOUFOX_HEADLESS === 'virtual' ? 'virtual' : false),
+            headless: resolveHeadlessMode(undefined, env),
             humanize: env.CAMOUFOX_HUMANIZE !== 'false', // Default: true
             geoip: env.CAMOUFOX_GEOIP !== 'false', // Default: true when proxy is used
             canvasNoise: env.CAMOUFOX_CANVAS_NOISE !== 'false', // Default: true for cross-OS isolation

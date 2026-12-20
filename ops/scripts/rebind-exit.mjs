@@ -39,6 +39,7 @@ const EMAIL = normEmail(process.env.V_EMAIL || '');
 const APPLY = process.argv.includes('--apply');
 const FORCE = process.argv.includes('--force');
 const ALLOW_COUNTRY = process.env.REBIND_ALLOW_COUNTRY === '1';
+const ALLOW_REPEAT = process.env.REBIND_ALLOW_REPEAT === '1';
 const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => res(s)); p.on('error', () => res('')); });
 const AP = await import(new URL('../../farm/core/account-profile.mjs', import.meta.url).href);
 const { isVaultServerMode } = await import(new URL('../../farm/core/vault-session.mjs', import.meta.url).href);
@@ -59,14 +60,15 @@ for (const line of fs.readFileSync(LEDGER, 'utf8').split(/\r?\n/)) {
   } catch { /* 坏行跳过 */ }
 }
 const acct = Object.assign({}, ...rows);
-if (!acct.exit || !acct.exitIp) { log('账本里没有这个号的建号隧道 / 建号 IP'); process.exit(2); }
+if (!acct.exit || (!acct.exitIp && !ALLOW_COUNTRY)) { log('账本里没有这个号的建号隧道 / 建号 IP'); process.exit(2); }
 const priorRebind = rows.find((r) => r.event === 'exit-rebind');
-if (priorRebind) {
+if (priorRebind && !ALLOW_REPEAT) {
   log('账号 ' + EMAIL + ' 已执行过一次 exit-rebind（' + (priorRebind.prevExit || '?') + ' → ' + (priorRebind.exit || '?') + '），按规则每个账号只允许换绑一次，拒绝重复换绑');
   process.exit(5);
 }
-const want = { org: String(acct.exitOrg || ''), city: String(acct.exitCity || ''), country: String(acct.exitCountry || '') };
-if (!want.org) Object.assign(want, await AP.exitMeta(acct.exitIp));
+if (priorRebind && ALLOW_REPEAT) log('已显式设置 REBIND_ALLOW_REPEAT=1，允许再次换绑');
+const want = { org: String(acct.exitOrg || ''), city: String(acct.exitCity || ''), country: String(acct.exitCountry || (ALLOW_COUNTRY ? 'VN' : '')) };
+if ((!want.org || !want.city || !want.country) && acct.exitIp) await AP.exitMeta(acct.exitIp).then((m) => { if (!want.org && m?.org) want.org = m.org; if (!want.city && m?.city) want.city = m.city; if (!want.country && m?.country) want.country = m.country; }).catch(() => {});
 log('账号 ' + EMAIL + ' | 建号隧道 ' + acct.exit + ' / ' + acct.exitIp + ' | ' + (want.org || '?') + ' / ' + (want.city || '?'));
 
 let items = [];

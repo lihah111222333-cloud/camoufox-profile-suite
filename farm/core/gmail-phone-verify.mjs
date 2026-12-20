@@ -29,6 +29,20 @@ export const ADVANCE_WAIT_MS = 240000;   // 等桌面从 crossflow 推进
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
+let _recaptchaGrid = null; let _recaptchaGridInit = false;
+async function getRecaptchaGrid(log = () => {}) {
+    if (_recaptchaGridInit) return _recaptchaGrid;
+    _recaptchaGridInit = true;
+    try {
+        const { createVisionCaptcha } = await import(ROOT + '/farm/core/adapters/vision-captcha.mjs');
+        const { createRecaptchaGrid } = await import(ROOT + '/farm/core/adapters/recaptcha-grid.mjs');
+        const vision = createVisionCaptcha({ log: (m) => log('[vision] ' + (typeof m === 'string' ? m : JSON.stringify(m)).slice(0, 200)) });
+        _recaptchaGrid = createRecaptchaGrid({ vision, log: (m) => log('[recaptcha-grid] ' + (typeof m === 'string' ? m : JSON.stringify(m)).slice(0, 200)) });
+    } catch (e) { log('reCAPTCHA 适配器加载失败: ' + String(e?.message || e).slice(0, 120)); _recaptchaGrid = null; }
+    return _recaptchaGrid;
+}
+
 /** 从页面里解出 crossflow URL（免扫码） */
 export async function decodeCrossflowUrl(page, { tries = 14, gapMs = 2500 } = {}) {
     if (!PNG || !jsQR) throw new Error('decodeCrossflowUrl: 缺少 pngjs / jsqr');
@@ -90,7 +104,7 @@ export async function waitForAdvance(page, { timeoutMs = ADVANCE_WAIT_MS, log = 
 }
 
 /** 走完 recovery email / confirmation / 条款，直到账号落地 */
-export async function finishSignup(page, { log = () => {}, maxSteps = 12 } = {}) {
+export async function finishSignup(page, { log = () => {}, maxSteps = 12, email = '', password = '' } = {}) {
     for (let i = 0; i < maxSteps; i += 1) {
         const path = await page.evaluate(() => location.pathname).catch(() => '');
         const txt = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 160)).catch(() => '');
@@ -119,6 +133,43 @@ export async function finishSignup(page, { log = () => {}, maxSteps = 12 } = {})
                 return { stage: path, done: false, reason: 'still-waiting-verification' };
             }
             // 离开等待态后继续本轮找按钮（不 return，往下走）
+        }
+
+        if (/challenge\/pwd/i.test(path) && password) {
+            const pw = page.locator('input[type="password"]').first();
+            if (await pw.count().catch(() => 0)) {
+                try {
+                    await pw.click({ timeout: 5000 }).catch(() => {});
+                    await pw.fill('').catch(() => {});
+                    await page.keyboard.type(String(password), { delay: 40 });
+                    log('finishSignup 密码页：已填入密码并点 Next（' + email + '）');
+                    await page.waitForTimeout(500);
+                    const nb = page.getByRole('button', { name: /^Next$/i }).first();
+                    if (await nb.count().catch(() => 0)) await nb.click({ timeout: 8000 }).catch(() => {});
+                    await page.waitForTimeout(6000);
+                    continue;
+                } catch (e) { log('finishSignup 密码填写异常: ' + String(e?.message || e).slice(0, 120)); }
+            }
+        }
+        if (/challenge\/ipp\/consent/i.test(path)) {
+            log('finishSignup 遇到 ipp/consent（Verify it\'s you / Get a verification code）');
+            try {
+                const F2 = await import('./gmail-2fa.mjs');
+                const okIpp = await F2.handleGoogleVerifyChallenge(page, { log, password });
+                log('finishSignup ipp/consent 处理结果: ' + okIpp);
+            } catch (e) { log('finishSignup ipp/consent 处理异常: ' + String(e?.message || e).slice(0, 120)); }
+            await page.waitForTimeout(3000);
+            continue;
+        }
+        if (/challenge\/recaptcha/i.test(path)) {
+            log('finishSignup 遇到 reCAPTCHA：先点复选框；出现九宫格会停下来等人工');
+            try {
+                const F2 = await import('./gmail-2fa.mjs');
+                const okCaptcha = await F2.handleGoogleVerifyChallenge(page, { log, password });
+                log('finishSignup reCAPTCHA 处理结果: ' + okCaptcha);
+            } catch (e) { log('finishSignup reCAPTCHA 处理异常: ' + String(e?.message || e).slice(0, 120)); }
+            await page.waitForTimeout(3000);
+            continue;
         }
         if (/verification\/selfie|myaccount|welcome/i.test(path)) return { stage: path, done: true };
 

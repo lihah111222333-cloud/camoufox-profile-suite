@@ -237,8 +237,21 @@ try {
                     const frames = page.frames().filter((fr) => /recaptcha/i.test(fr.url()));
                     log('reCAPTCHA iframe 数: ' + frames.length);
                     for (const fr of frames) {
-                      const cb = fr.locator('input[type="checkbox"]').first();
-                      if (await cb.count().catch(() => 0)) { await cb.click({ timeout: 5000 }).catch(() => {}); clicked = true; break; }
+                      // 用可见的 anchor 元素；input[type=checkbox] 是隐藏节点，click 会超时被吞掉。
+                      const cb = fr.locator('#recaptcha-anchor, .recaptcha-checkbox').first();
+                      if (await cb.count().catch(() => 0) && await cb.isVisible().catch(() => false)) {
+                        const okClick = await cb.click({ timeout: 8000 }).then(() => true).catch(() => false);
+                        if (okClick) { clicked = true; break; }
+                      }
+                    }
+                    if (!clicked) {
+                      for (const fr of frames) {
+                        const cb = fr.locator('input[type="checkbox"]').first();
+                        if (await cb.count().catch(() => 0) && await cb.isVisible().catch(() => false)) {
+                          const okClick = await cb.click({ timeout: 5000 }).then(() => true).catch(() => false);
+                          if (okClick) { clicked = true; break; }
+                        }
+                      }
                     }
                   } catch { /* fallthrough to bbox click */ }
                   if (!clicked) {

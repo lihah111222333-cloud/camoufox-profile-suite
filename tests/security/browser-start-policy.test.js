@@ -80,6 +80,45 @@ function configureEnv(t, values) {
     });
 }
 
+test('display mode is local to a launch, including when reopening a legacy profile', async (t) => {
+    const { options, launches } = setup(t);
+    configureEnv(t, { CAMOUFOX_HEADLESS_MODE: '', CAMOUFOX_HEADLESS: '', CAMOUFOX_NO_XVFB: '' });
+    const profileId = 'display-portability';
+    const file = getProfileMetadataPath(profileId, options.profilesDir);
+    const created = await createProfile(profileId, null, { ...options, profileId, headless: true });
+    assert.equal(Object.hasOwn(created, 'headless'), false);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(Object.hasOwn(saved, 'headless'), false);
+
+    fs.writeFileSync(file, JSON.stringify({ ...saved, headless: 'virtual' }));
+    const desktop = await startProfile(profileId, { ...options, useSharedBrowser: true, env: { DISPLAY: ':1' } });
+    assert.equal(launches[0].options.headless, false);
+    assert.equal(desktop.metadata.headless, false);
+    await stopProfile(profileId, options);
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(file, 'utf8')), 'headless'), false);
+
+    fs.writeFileSync(file, JSON.stringify({ ...saved, headless: false, launchOptions: { headless: false } }));
+    await startProfile(profileId, { ...options, env: { DISPLAY: '', WAYLAND_DISPLAY: '' } });
+    assert.equal(launches[1].options.headless, process.platform === 'linux' ? 'virtual' : false);
+    await stopProfile(profileId, options);
+    const reopened = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(Object.hasOwn(reopened.launchOptions, 'headless'), false);
+    assert.equal(reopened.presetId, created.presetId);
+});
+
+test('a running window keeps its mode and rejects incompatible explicit starts', async (t) => {
+    const { options, launches } = setup(t);
+    configureEnv(t, { CAMOUFOX_HEADLESS_MODE: '', CAMOUFOX_HEADLESS: 'true' });
+    const id = 'display-override';
+    const initial = await startProfile(id, { ...options, launchOptions: { headless: 'false' } });
+    assert.equal(launches[0].options.headless, false);
+    assert.equal(await startProfile(id, options), initial);
+    await assert.rejects(startProfile(id, { ...options, headless: true }), /display mode/);
+    await stopProfile(id, options);
+    await startProfile(id, options);
+    assert.equal(launches[1].options.headless, true);
+});
+
 test('pending and active reuse require the same effective routing and normalized URL guard', async (t) => {
     let releaseLaunch;
     const gate = new Promise((resolve) => { releaseLaunch = resolve; });

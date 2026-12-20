@@ -52,6 +52,7 @@
 - 已核对：YouTube **21.33.6**（MinimumOSVersion 16.0）带 `applinks:accounts.google.com`；AASA 只把 `/devicephoneverification/begin` 给 YouTube appID，Gmail 不在名单且 Gmail app 无该域名。YouTube **20.21.6**（iOS 15 能装的旧版）不接管，相机扫码进 Safari。阈值暂按「iOS 16+ 且 YouTube ≥21.33.6」；更早的 21.x 是否接管未验证。
 - 入口选择：满足上面阈值走 YouTube 内静默验证；其余走浏览器第二 tab 取短信目标——`farm/core/dpv-sms.mjs` 的 `captureSmsTarget`（打开一次性验证 URL → 点 Send SMS → 从 `MTflnb` 响应取 `[目标号码, 正文]`）→ phone-edge 设备池 `sendSmsViaEdge`/`waitSmsResult`。
 - 第二 tab 必须与注册页同浏览器 context、同出口 IP；一次性验证 URL 不要先给相机/Safari 消耗。
+- **2026-12-19 实测确认**：iOS 15.8.6 + YouTube 20.21.6（插件在线、`open` 投递成功）验证页**直接跳 Safari**（插件 `paneltiny` 返回 `no_panel_container`，无 `YTEngagementPanelContainerView`，随后 Sekiro 掉线），静默不可用；iOS 16.1 + YouTube 21.33.6 可静默（见 §13）。结论：静默扫码走 iOS 16+ 且 YouTube ≥21.33.6，iOS 15 只能走浏览器第二 tab 短信/或浏览器流程。
 
 ## 5. 浏览器会话安全（2026-12-16 定）
 
@@ -116,3 +117,32 @@
 手机反向隧道：locd_v55.m（静态编入 xfrpc-mobile fwd_local）→ nat1:11446 netd-relay → 扫描器 11001
 账号/管理接口：batch_sms → 127.0.0.1:18083 phone-edge（netd-edge deb）→ admin.g484...:8443 netd-edge → nginx → phone-api（phone-stack）
 ```
+
+## 13. iOS 16+ 用 YouTube 插件静默过扫码验证（2026-12-19 实测打通）
+
+- **结论**：iOS 16.1 设备（`FFNCD0AFJC6H`，client `ios-chip-0019043434F1802E`，YouTube 21.33.6）+ `yt-iosguard` 插件，经 Sekiro 驱动 YouTube 自己弹出的 `devicephoneverification` WKWebView，可以静默通过 Antigravity 资格验证。已实测 `yneg876083` / `djht518544` / `ixu439125` / `wfyn238448` 四个号：`eligibility=ready`、`project=aicode-consumers`、`modelsCount=28`。
+- **原理**：
+  1. 桌面 Camoufox 打开账号的 `validationUrl` → 点 `Scan QR code` → 从页面解出二维码 URL（`accounts.google.com/devicephoneverification/begin?flow=browser&plt=...`）。
+  2. Sekiro action `open` 把该 URL 投给 YouTube App，App 走自己的原生 URL 处理链弹出验证 WebView（`flow=ios`）。**必须用 App 自己创建的验证页**（自建离屏 WKWebView 的合成点击不可靠）。
+  3. 页面状态机：`begin → initiate → modacintro`（"Are you trying to verify your info?"，按钮 `Yes, continue`）→ 点 Yes 后 Google 判 `success` 或 `consent`（短信分支）。
+  4. 判 success 依赖 App 内设备证明链（IOSGuard / App Attest，`YTAttestationChallengeProvider`、`YTModacChallengeControllerImpl`；插件 `attest` 单独调用应返回 `ok=true`）。成功的信号：设备页 URL 含 `/devicephoneverification/success`。
+  5. 桌面 A 页随后会进 `/gemini-code-assist/auth/auth_success_gemini`；再用 `AO.finalizeAccountEligibility` 复查为 `ready`，并 `pushOrEnqueueIngest` 同步 Vault。
+- **静默（无感）做法**：
+  - 用 `paneltiny`：把 `YTEngagementPanelContainerView` 就地设成 frame `{{0,0},{1,1}}`，页面仍在 keyWindow 内、不黑屏。`paneloff`（移到屏幕外）也可但曾出现 A 页不推进；`shrink`（缩 `YTAppViewControllerImpl` 根 VC）会整屏黑，不要用。
+  - 点按钮：`jsbuttons` 读可见按钮（只读）→ 确认有 `Yes, continue` → `jsclick` 在原生验证 WebView 内 `el.click()`，**只点一次**；到 success 或 /error 都别再补点（会 /success → /error）。
+- **免重启 YouTube**：
+  - 成功后残留的验证面板会挡住下一个 `open`（旧 success 页不会被新二维码替换），这时才需要重启 YouTube。
+  - Sekiro action `panelclose` → `YTVPanelClean()`：沿 responder 链找 `YTEngagementPanelContainerViewController`，调 `dismissActiveEngagementPanelsAnimated:NO` + `cleanUpEngagementPanel`，无动画、无感。实测成功后 `paneltiny` 返回 `no_panel_container`。
+  - 实测链路：`ixu` 成功 → `panelclose` → 不重启 YouTube 直接 `open` 下一个号 `wfyn` 的新二维码 → 也成功。**只在验证通过之后调 `panelclose`**，验证进行中不要调。
+- **排障要点**：
+  - `jslast` 的 `at` 是「上次 JS 执行完成时间」，旧结果会残留（上一次的 success）；每次 `jsbuttons` 后必须等到 `at >= 调用时刻` 再用，否则会把上一轮的 success 当成这轮、误判后立刻关浏览器。
+  - `jslast.result.text` 是上次点击元素的文本，不代表当前页面正文；看页面文案用 `jsbuttons` 的 `body`。
+  - 桌面 A 页要给足 `auth_success` 等待（现用 30s）；没等到也再用 `finalizeAccountEligibility` 复查（可能已 ready）。
+  - 设备需解锁、YouTube 在前台，Sekiro client 才在线（`groupList` / `clients bindings` 可看 client id ↔ SN）。
+  - 验证期间不要往页面注入 JS hooks（fetch wrapper 之类），诊断时才用（`jsevalall` / `nethook` 等），否则会干扰页面状态机。
+  - 走到 `consent`（"Are you trying to verify your info?" 后是 "Get a verification code" / Send）是 SMS 分支（`MypxBd → consent → yIUmVe → MTflnb → sms_required`），重试往往还是短信；换账号/设备/出口再试。
+  - 反复尝试会加重 Google 风控，进入 consent/SMS 后停手冷却。同一设备 7 天 2 次成功上限在 YouTube 资格验证这里不作限制（用户 2026-12-19 明确：此场景可继续）。
+- **相关代码**：
+  - 插件 `../yt-iosguard-rpc/yt-iosguard-sekiro`：`src/YTVSekiro.m` 的 actions（`open`/`paneltiny`/`panelfull`/`panelclose`/`jsbuttons`/`jsclick`/`jslast`/`netobs`/`jsevalall` 等）；`src/YTVProbeUI.m` 的 `YTVPanelTiny`/`YTVPanelFull`/`YTVPanelClean`；`src/YTVAttest.m` 的 attestation 抓取。
+  - 本仓 `farm/core/gmail-2fa.mjs`、`farm/core/gmail-phone-verify.mjs`：补了 `ipp/consent` 分支（点 Send → 从手机池短信读 Google 验证码 → 填码）。
+

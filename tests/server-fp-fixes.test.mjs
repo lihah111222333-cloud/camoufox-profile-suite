@@ -92,6 +92,40 @@ test('P0 #1: proxied sessions force localhost through proxy and disable pwContex
     assert.equal(res.routeInterceptionEnabled, false);
 });
 
+test('Studio allows virtual display modes only for CAMOUFOX_HEADLESS', () => {
+    const normalize = (value) => hooks.normalizeEditableEnvValue('CAMOUFOX_HEADLESS', value);
+    assert.equal(normalize(''), '');
+    assert.equal(normalize(' No '), 'false');
+    assert.equal(normalize('1'), 'true');
+    assert.equal(normalize(' VIRTUAL '), 'virtual');
+    assert.equal(normalize('virtual-gpu'), 'virtual-gpu');
+    assert.throws(() => normalize('typo'), /CAMOUFOX_HEADLESS/);
+    assert.throws(() => hooks.normalizeEditableEnvValue('CAMOUFOX_RECORD_HAR', 'virtual'), /CAMOUFOX_RECORD_HAR/);
+});
+
+test('Studio reserves window space on virtual displays and keeps probes separate', async () => {
+    const preset = hooks.findPreset('mac-mba13-m1-8c-16g');
+    const profile = { id: 'display-modes', persona_id: preset.presetId, fp_seed: 12345 };
+    const geoLocale = hooks.resolveProfileGeoAndLocale(profile, preset, null);
+    const build = (headless) => hooks.buildCamoufoxLaunchBundle({
+        profile, preset, geoLocale, headless, cloudMode: false,
+        proxy: null, relay: null, executablePath: '/nonexistent/firefox',
+        browserMajor: '159', browserKind: 'firefox', homepageUrl: 'about:blank'
+    });
+    const desktop = await build(false);
+    const probe = await build(true);
+    assert.equal(probe.firefoxUserPrefs['browser.startup.homepage'], undefined);
+    for (const mode of ['virtual', 'virtual-gpu']) {
+        const bundle = await build(mode);
+        const { screen, window } = bundle.geometry;
+        assert.equal(window.outerHeight, desktop.geometry.window.outerHeight);
+        assert.ok(window.outerHeight <= screen.availHeight - 48);
+        assert.equal(bundle.firefoxUserPrefs['browser.startup.homepage'], 'about:blank');
+        assert.equal(bundle.firefoxUserPrefs['places.history.enabled'], true);
+        assert.equal(bundle.firefoxUserPrefs['browser.formfill.enable'], true);
+    }
+});
+
 test('P0 #2 & #3 & #9 & #17 & #18: Firefox user prefs omit fake streams, non-stock WebIDL/speculative disables, and set Windows scrollbars on macOS', async () => {
     const winPreset = hooks.findPreset('win-dell-xps16-9640-rtx4070-32g');
     const profile = { id: 'pref-check-win', name: 'WinPref', persona_id: winPreset.presetId, fp_seed: 12345 };

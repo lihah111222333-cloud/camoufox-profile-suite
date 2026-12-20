@@ -64,7 +64,14 @@ function rebindExit(email, logFile) {
 
 async function validateOnce(email, logFile) {
   const env = { V_EMAIL: email };
-  const r = await runNode('ops/scripts/antigravity-validate-qr.mjs', [], env, logFile);
+  const rounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 3) || 3);
+  let r = null;
+  for (let i = 1; i <= rounds; i += 1) {
+    r = await runNode('ops/scripts/antigravity-validate-qr.mjs', [], env, logFile);
+    if (ready(email)) break;
+    if (/sessionexpired/i.test(tail(logFile, 60))) { console.log('[queue] sessionexpired, stop retry', email); break; }
+    if (i < rounds) console.log('[queue] validate retry ' + i + '/' + (rounds - 1), email);
+  }
   return { ...r, ready: ready(email), log: tail(logFile, 60) };
 }
 

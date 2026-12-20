@@ -2660,6 +2660,7 @@ export interface AccountManagerItem {
   modelsCount: number | null;
   recoveryPhone: string | null;
   recoveryEmail: string | null;
+  externalImported?: boolean;
   device: AccountDeviceInfo;
   exit: AccountExitInfo;
   risk: string | null;

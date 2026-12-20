@@ -81,13 +81,204 @@ async function clickFirst(page, locators, label, log) {
 }
 
 /**
+ * Google 的「Verify it's you」页：
+ * - confirmidentifier：先点 Next 进入安全检查
+ * - reCAPTCHA 复选框：自动点 I'm not a robot
+ * - 九宫格图片题：不自动点，保留页面并等待用户在浏览器里完成
+ *
+ * 返回 true 表示页面已经离开验证页；false 表示等待人工超时。
+ */
+async function inspectGoogleVerify(page) {
+    const path = String(await page.evaluate(() => location.pathname).catch(() => ''));
+    const body = String(await page.evaluate(() => (document.body?.innerText || '')).catch(() => ''));
+    let grid = false;
+    let checkbox = false;
+    let recaptchaFrame = false;
+    for (const frame of page.frames()) {
+        try {
+            const u = String(frame.url() || '');
+            const t = String(await frame.evaluate(() => (document.body?.innerText || '')).catch(() => ''));
+            if (/recaptcha/i.test(u)) recaptchaFrame = true;
+            if (/Select all (?:images|squares)|Select all that apply|Choose all|select all matching/i.test(t)) grid = true;
+            if (await frame.locator('#rc-imageselect, #rc-imageselect-desc, #rc-imageselect-desc-wrapper').count().catch(() => 0)) grid = true;
+            if (await frame.locator('#recaptcha-anchor, .recaptcha-checkbox').count().catch(() => 0)) checkbox = true;
+        } catch { /* frame 可能正在切换 */ }
+    }
+    const challenge = /challenge\/recaptcha|confirmidentifier|verify it.s you/i.test(path + ' ' + body) || recaptchaFrame;
+    return { path, body, grid, checkbox, recaptchaFrame, challenge, confirmIdentifier: /confirmidentifier/i.test(path) };
+}
+
+async function clickRecaptchaCheckbox(page) {
+    for (const frame of page.frames()) {
+        try {
+            if (!/recaptcha/i.test(String(frame.url() || ''))) continue;
+            const cb = frame.locator('#recaptcha-anchor, .recaptcha-checkbox').first();
+            if (await cb.count().catch(() => 0) && await cb.isVisible().catch(() => false)) {
+                await cb.click({ timeout: 8000 });
+                return true;
+            }
+        } catch { /* 尝试下一个 frame */ }
+    }
+    return false;
+}
+
+async function waitForHumanGrid(page, log, timeoutMs = 600000) {
+    log('[captcha-human] 九宫格验证已出现：现在由你在浏览器里完成，完成后我继续（页面保持打开，不会关闭）');
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+        await page.waitForTimeout(3000);
+        const st = await inspectGoogleVerify(page);
+        if (!st.grid && !st.challenge) {
+            log('[captcha-human] 九宫格已通过，继续后续流程');
+            return true;
+        }
+        // 用户点完 Verify 后页面可能还停留在 challenge URL，但已经离开九宫格/确认页。
+        if (!st.grid && !/challenge\/recaptcha|confirmidentifier/i.test(st.path)) {
+            log('[captcha-human] 页面已离开验证屏，继续后续流程');
+            return true;
+        }
+    }
+    log('[captcha-human] 等待人工完成超时');
+    return false;
+}
+
+/**
+ * ipp/consent「Verify it's you → Get a verification code」：从手机池短信里取最近的 Google 验证码。
+ * Google 把码发到它记着的掩码号码（通常是做 crossflow 的那张 SIM）；不按号码过滤，
+ * 只按 contact=google / 文本里的 G-xxxxxx + 发送时间取最新一条。
+ */
+export async function readGoogleCodeFromPool({ sinceMs = 0, log = () => {} } = {}) {
+    const base = (process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083').replace(/\/$/, '');
+    try {
+        const r = await fetch(base + '/api/v1/sms/messages?limit=100', { headers: { 'accept-encoding': 'identity' } });
+        if (!r.ok) return null;
+        const j = await r.json();
+        const list = (j && (j.messages || j.items)) || [];
+        let best = null;
+        for (const m of list) {
+            const txt = String(m.message_text || '');
+            const from = String(m.contact_number || '').toLowerCase();
+            if (!/google/.test(from) && !/google/i.test(txt) && !/G-\d{6}/.test(txt)) continue;
+            const mm = txt.match(/G-\s?(\d{6})/) || txt.match(/\b(\d{6})\b/);
+            if (!mm) continue;
+            const ts = Date.parse(m.message_date || m.created_at || '') || 0;
+            if (sinceMs && ts && ts < sinceMs - 60000) continue;
+            if (!best || ts > best.ts) best = { code: mm[1], ts };
+        }
+        if (best) log('[ipp] 手机池里找到 Google 验证码');
+        return best ? best.code : null;
+    } catch (e) {
+        log('[ipp] 读手机池短信异常: ' + String(e?.message || e).slice(0, 120));
+        return null;
+    }
+}
+
+export async function handleGoogleVerifyChallenge(page, { log = () => {}, timeoutMs = 600000, password = '', totpSecret = '' } = {}) {
+    let ippCodeSince = 0;
+    let ippSends = 0;
+    for (let i = 0; i < 24; i += 1) {
+        await page.waitForTimeout(1500);
+        const st = await inspectGoogleVerify(page);
+        if (/challenge\/pwd/i.test(st.path) && password) {
+            const pw = page.locator('input[type="password"]').first();
+            if (await pw.count().catch(() => 0)) {
+                await pw.click({ timeout: 5000 }).catch(() => {});
+                await pw.fill('').catch(() => {});
+                await page.keyboard.type(String(password), { delay: 40 });
+                log('[captcha] 密码页：已填入密码并点 Next');
+                const nb = page.getByRole('button', { name: /^Next$/i }).first();
+                if (await nb.count().catch(() => 0)) await nb.click({ timeout: 8000 }).catch(() => {});
+                await page.waitForTimeout(5000);
+                continue;
+            }
+        }
+        if (totpSecret) {
+            const ti = page.locator('input#totpPin, input[name="totpPin"], input[inputmode="numeric"]').first();
+            if (await ti.count().catch(() => 0)) {
+                const code = generateTotp(totpSecret);
+                await ti.fill('').catch(() => {});
+                await ti.fill(code).catch(() => {});
+                await page.getByRole('button', { name: /^(Next|Verify)$/ }).first().click({ timeout: 8000 }).catch(() => {});
+                log('[captcha] 已填 TOTP 验证码');
+                await page.waitForTimeout(5000);
+                continue;
+            }
+        }
+        // ★ ipp/consent：Verify it's you → "Get a verification code"。
+        //   Google 往掩码号码（之前 crossflow 的 SIM）发码：点 Send →（可能夹 reCAPTCHA/密码）
+        //   → 出现验证码输入框 → 从手机池短信里读 Google 码填入。
+        if (/challenge\/ipp\/consent/i.test(st.path) && /Get a verification code/i.test(st.body)) {
+            const codeInput = page.locator('input[name="code"], #code, input[autocomplete="one-time-code"], input[type="tel"]').first();
+            const hasCodeInput = (await codeInput.count().catch(() => 0)) && (await codeInput.isVisible().catch(() => false));
+            if (hasCodeInput) {
+                const code = await readGoogleCodeFromPool({ sinceMs: ippCodeSince, log });
+                if (code) {
+                    await codeInput.click({ timeout: 5000 }).catch(() => {});
+                    await codeInput.fill('').catch(() => {});
+                    await codeInput.fill(code).catch(() => {});
+                    log('[captcha] ipp/consent：已填手机池里的 Google 验证码');
+                    await page.getByRole('button', { name: /^(Next|Verify)$/i }).first().click({ timeout: 8000 }).catch(() => {});
+                    await page.waitForTimeout(4000);
+                    continue;
+                }
+                log('[captcha] ipp/consent：已有验证码输入框，等手机池里的 Google 验证码…');
+                await page.waitForTimeout(3000);
+                continue;
+            }
+            if (ippSends < 3) {
+                const send = page.getByRole('button', { name: /^Send$/i }).first();
+                if (await send.count().catch(() => 0) && await send.isVisible().catch(() => false)) {
+                    await send.click({ timeout: 8000 }).catch(() => {});
+                    if (!ippCodeSince) ippCodeSince = Date.now() - 60000;
+                    ippSends += 1;
+                    log('[captcha] ipp/consent：已点 Send（第 ' + ippSends + ' 次），等手机池里的 Google 验证码');
+                    await page.waitForTimeout(4000);
+                    continue;
+                }
+            }
+        }
+        if (!st.challenge) {
+            if (i > 0) log('[captcha] 已通过验证页');
+            return true;
+        }
+        if (st.confirmIdentifier && !st.recaptchaFrame && !st.checkbox && !st.grid) {
+            const next = page.getByRole('button', { name: /^Next$/i }).first();
+            if (await next.count().catch(() => 0)) {
+                await next.click({ timeout: 8000 }).catch(() => {});
+                log('[captcha] confirmidentifier 点 Next');
+                await page.waitForTimeout(2500);
+                continue;
+            }
+        }
+        if (st.grid) {
+            const okGrid = await waitForHumanGrid(page, log, timeoutMs);
+            if (!okGrid) return false;
+            continue;
+        }
+        if (st.checkbox) {
+            const clicked = await clickRecaptchaCheckbox(page);
+            if (clicked) {
+                log('[captcha] 已点 I\'m not a robot，等待结果');
+                await page.waitForTimeout(4000);
+                continue;
+            }
+        }
+        // 复选框已点但仍在 challenge：不重复点 Next，继续观察；出现九宫格就转人工。
+        await page.waitForTimeout(2000);
+    }
+    log('[captcha] 复选框验证未自动通过，不暂停，继续后续流程');
+    return false;
+}
+
+/**
  * 绑定 TOTP 2FA。调用前页面已登录该账号。
  * 返回 { ok, totpSecret, otpauthUri, stage }
  */
-export async function bindTotp2fa(page, { email, log = () => {}, signal } = {}) {
+export async function bindTotp2fa(page, { email, log = () => {}, signal, password = '' } = {}) {
     signal?.throwIfAborted();
     await page.goto('https://myaccount.google.com/signinoptions/two-step-verification', { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForTimeout(6000);
+    await handleGoogleVerifyChallenge(page, { log, password });
 
     const body = await page.evaluate(() => (document.body?.innerText || '')).catch(() => '');
     if (/Your account is protected with 2-Step Verification/i.test(body)) {
@@ -143,6 +334,7 @@ export async function bindTotp2fa(page, { email, log = () => {}, signal } = {}) 
     // ⑤ 回列表页点 Turn on，再 Skip 掉加手机号
     await page.goto('https://myaccount.google.com/signinoptions/two-step-verification', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
     await page.waitForTimeout(5000);
+    await handleGoogleVerifyChallenge(page, { log, password });
     await clickFirst(page, [
         (p) => p.getByRole('button', { name: /^Turn on$/ }),
         (p) => p.locator('button:has-text("Turn on")'),

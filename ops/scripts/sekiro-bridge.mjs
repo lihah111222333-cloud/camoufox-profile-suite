@@ -116,6 +116,29 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/sv2/state') return json(res, 200, await invoke('sv2state'));
     if (u.pathname === '/sv2/showpage') return json(res, 200, await invoke('sv2show'));
     if (u.pathname === '/sv2/hidepage') return json(res, 200, await invoke('sv2hide'));
+    if (u.pathname === '/silent' || u.pathname === '/silent2') {
+      const url = u.searchParams.get('url') || '';
+      if (!url) return json(res, 400, { ok: false, error: 'url_required' });
+      return json(res, 200, await invoke(u.pathname === '/silent' ? 'silent' : 'silent2', { url }));
+    }
+    if (u.pathname === '/silent/state') return json(res, 200, await invoke('silentstate'));
+    if (u.pathname === '/silent/stop') return json(res, 200, await invoke('silentstop'));
+    if (u.pathname === '/open') {
+      const url = u.searchParams.get('url') || '';
+      if (!url) return json(res, 400, { ok: false, error: 'url_required' });
+      const params = { url };
+      const activate = u.searchParams.get('activate'); if (activate !== null) params.activate = activate;
+      return json(res, 200, await invoke('open', params));
+    }
+    if (u.pathname === '/paneloff') return json(res, 200, await invoke('paneloff'));
+    if (u.pathname === '/panelrestore') return json(res, 200, await invoke('panelrestore'));
+    if (u.pathname === '/shrink') return json(res, 200, await invoke('shrink'));
+    if (u.pathname === '/unshrink') return json(res, 200, await invoke('unshrink'));
+    if (u.pathname === '/jsclick') {
+      const text = u.searchParams.get('text') || 'Yes, continue';
+      return json(res, 200, await invoke('jsclick', { text }));
+    }
+    if (u.pathname === '/jslast') return json(res, 200, await invoke('jslast'));
     return json(res, 404, { ok: false, error: 'not_found' });
   } catch (e) {
     return json(res, 503, { ok: false, error: String(e && e.message || e) });
