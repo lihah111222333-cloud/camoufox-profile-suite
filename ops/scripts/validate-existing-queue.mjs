@@ -64,7 +64,7 @@ function rebindExit(email, logFile) {
 
 async function validateOnce(email, logFile) {
   const env = { V_EMAIL: email };
-  const rounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 2) || 2);
+  const rounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 3) || 3);
   let r = null;
   for (let i = 1; i <= rounds; i += 1) {
     r = await runNode('ops/scripts/antigravity-validate-qr.mjs', [], env, logFile);

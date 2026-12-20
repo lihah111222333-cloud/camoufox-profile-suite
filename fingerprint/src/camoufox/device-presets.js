@@ -1827,7 +1827,7 @@ export function resolveDeterministicDeviceProfile(profileId = 'camoufox-profile-
                   hostArch: options.hostArch,
                   hostCpuModel: options.hostCpuModel,
                   cloudMode: Boolean(options.cloudMode),
-                  headless: Boolean(options.headless)
+                  headless: options.headless
               })
             : baseCandidates;
         preset =

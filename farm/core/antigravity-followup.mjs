@@ -24,7 +24,7 @@ const textOf = (page) => page.evaluate(() => ((document.body && document.body.in
 
 async function jsonFetch(url) {
   // phone-edge 对带 gzip 的请求会返回 502（body 是 gzip 片段）；强制 identity 才能拿到 JSON。
-  try { const r = await fetch(url, { headers: { 'accept-encoding': 'identity' } }); if (!r.ok) return null; return await r.json(); } catch { return null; }
+  try { const r = await fetch(url, { headers: { 'accept-encoding': 'identity' } }); if (!r.ok) { if (process.env.AF_DEBUG_FETCH === '1') console.error('[jsonFetch non-ok]', r.status, url); return null; } return await r.json(); } catch (e) { if (process.env.AF_DEBUG_FETCH === '1') console.error('[jsonFetch err]', String(e && e.message || e).slice(0,160), url); return null; }
 }
 
 function appendLedger(email, extra) {
@@ -112,7 +112,7 @@ function appendLocalVerificationEvent(body) {
 }
 
 /** 在同一个 page 内打开 OAuth，拿 RT/项目/validationUrl。 */
-export async function runRtInPage({ page, session, email, exitSn, proxy, version, nativeProfile, log = () => {} }) {
+export async function runRtInPage({ page, session, email, exitSn, proxy, version, nativeProfile, password = '', totpSecret = '', log = () => {} }) {
   const state = AO.newState();
   const cb = await AO.startCallbackServer({ state });
   let localProxy = null;
@@ -146,12 +146,93 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
     const t0 = Date.now();
     let nativeNotice = false, consent = false, chooser = false;
     let lastLog = 0;
-    while (Date.now() - t0 < 180000 && !fromBrowser && !serverRes) {
+    let humanSince = 0, humanPausedMs = 0;
+    let ippCodeSince = 0, ippSends = 0;
+    while (Date.now() - t0 - humanPausedMs < 180000 && !fromBrowser && !serverRes) {
       const p = await pathOf(page);
       const b = await textOf(page);
-      if (/challenge\/(recaptcha|pwd|totp|iap|ipp)/i.test(p) || /verify it['’]s you|not a robot|couldn.t verify/i.test(b)) {
-        throw new Error('AF OAuth 遇到人工验证/风控: ' + p);
+      if (password && (/challenge\/pwd/i.test(p) || /Enter your password|输入密码/i.test(b))) {
+        const pwIn = page.locator('input[type="password"]').first();
+        if (await pwIn.count().catch(() => 0)) {
+          await pwIn.fill(password).catch(() => {});
+          const btn = page.getByRole('button', { name: /^(Next|下一步|Sign in|Continue|继续)$/i }).first();
+          if (await btn.count().catch(() => 0)) await btn.click().catch(() => {});
+          log('AF OAuth 已填入密码并提交');
+          await sleep(6000);
+          continue;
+        }
       }
+      // ipp/consent：Verify it's you → Get a verification code（SMS 发到手机池 SIM）
+      if (/challenge\/ipp\/consent/i.test(p) && /Get a verification code/i.test(b)) {
+        const codeInput = page.locator('input[name="code"], #code, input[autocomplete="one-time-code"], input[type="tel"]').first();
+        const hasCodeInput = (await codeInput.count().catch(() => 0)) && (await codeInput.isVisible().catch(() => false));
+        if (hasCodeInput) {
+          const code = await F.readGoogleCodeFromPool({ sinceMs: ippCodeSince, log: (m) => log('AF ' + String(m).slice(0, 160)) });
+          if (code) {
+            await codeInput.fill('').catch(() => {});
+            await codeInput.fill(code).catch(() => {});
+            log('AF OAuth ipp/consent：已填手机池里的 Google 验证码');
+            const btn = page.getByRole('button', { name: /^(Next|Verify)$/i }).first();
+            if (await btn.count().catch(() => 0)) await btn.click().catch(() => {});
+            await sleep(4000);
+            continue;
+          }
+          log('AF OAuth ipp/consent：已有验证码输入框，等手机池短信…');
+          await page.waitForTimeout(3000).catch(() => {});
+          continue;
+        }
+        if (ippSends < 3) {
+          const send = page.getByRole('button', { name: /^Send$/i }).first();
+          if (await send.count().catch(() => 0) && await send.isVisible().catch(() => false)) {
+            await send.click().catch(() => {});
+            if (!ippCodeSince) ippCodeSince = Date.now() - 60000;
+            ippSends += 1;
+            log('AF OAuth ipp/consent：已点 Send，等手机池短信里的 Google 验证码');
+            await sleep(4000);
+            continue;
+          }
+        }
+      }
+      // ipp 短信验证码输入页（Send 之后，文案：A text message with a 6-digit verification code was just sent to ...）
+      if (/just sent to|6-digit verification code/i.test(b)) {
+        if (/Too many attempts/i.test(b)) throw new Error('AF OAuth 短信验证码 Too many attempts');
+        const smsIn = page.locator('input[name="code"], #code, input[autocomplete="one-time-code"], input[type="tel"]').first();
+        if (await smsIn.count().catch(() => 0) && await smsIn.isVisible().catch(() => false)) {
+          const smsCode = await F.readGoogleCodeFromPool({ sinceMs: ippCodeSince, log: (m) => log('AF ' + String(m).slice(0, 160)) });
+          if (smsCode) {
+            await smsIn.fill('').catch(() => {});
+            await smsIn.fill(smsCode).catch(() => {});
+            const sb = page.getByRole('button', { name: /^(Next|Verify)$/i }).first();
+            if (await sb.count().catch(() => 0)) await sb.click().catch(() => {});
+            log('AF OAuth 已填报 SMS 验证码');
+            await sleep(4000);
+            continue;
+          }
+          log('AF OAuth 等手机池短信验证码…');
+          await page.waitForTimeout(3000).catch(() => {});
+          continue;
+        }
+      }
+      if (/Too many attempts/i.test(b)) throw new Error('AF OAuth Too many attempts');
+      if (totpSecret && (/challenge\/totp/i.test(p) || (await page.locator('input[name="totpPin"], input#totpPin').count().catch(() => 0)) > 0)) {
+        const otpIn = page.locator('input[name="totpPin"], input[id="totpPin"], input[inputmode="numeric"]').first();
+        if (await otpIn.count().catch(() => 0)) {
+          const code = F.generateTotp(totpSecret);
+          await otpIn.fill(code).catch(() => {});
+          const btn = page.getByRole('button', { name: /^(Next|下一步|Verify|Continue|继续)$/i }).first();
+          if (await btn.count().catch(() => 0)) await btn.click().catch(() => {});
+          log('AF OAuth 已填入 TOTP 验证码并提交');
+          await sleep(6000);
+          continue;
+        }
+      }
+      if (/challenge\/(recaptcha|pwd|totp|iap|ipp)/i.test(p) || /verify it['’]s you|not a robot|couldn.t verify/i.test(b)) {
+        if (!humanSince) { humanSince = Date.now(); log('AF OAuth 等待人工处理: ' + p); }
+        else if (Date.now() - humanSince > 600000) throw new Error('AF OAuth 人工验证超时: ' + p);
+        await page.waitForTimeout(2000).catch(() => {});
+        continue;
+      }
+      if (humanSince) { humanPausedMs += Date.now() - humanSince; humanSince = 0; log('AF OAuth 人工验证已通过，继续'); }
       if (/downloaded this app from Google/i.test(b) || /\/signin\/oauth\/[^/]+\/(nativeapp|firstparty)/i.test(p)) {
         if (!nativeNotice) { nativeNotice = true; const btn = page.getByRole('button', { name: /^Sign in$/i }).first(); if (await btn.count().catch(() => 0)) await btn.click().catch(() => {}); await sleep(5000); }
       } else if (/accountchooser/i.test(p) || /Choose an account/i.test(b)) {
@@ -223,21 +304,48 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       const target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('AF [B] ' + m) });
       if (!target) throw new Error('AF B 没有抓到目标号码/正文');
       log('AF 抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
-      const qrWindowMs = Math.max(30000, Number(process.env.VALIDATE_WINDOW_MS || 120000) || 120000);
-      const qrDeadline = Date.now() + qrWindowMs;
       // 收码/发信设备筛选：在线、有 SIM、排除 SIM 历史 blocked、排除服务端配额/7d 成功>=2。
-      const [sj, du, recent] = await Promise.all([
-        jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400'),
-        jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=168&limit=1000'),
+      let sj = null;
+      for (let a = 1; a <= 5; a += 1) {
+        sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=2000').catch(() => null);
+        if (sj && ((sj.devices && sj.devices.length) || (sj.items && sj.items.length))) break;
+        log('AF 设备列表为空（edge 502/抖动），3 秒后重试 ' + a + '/5');
+        await sleep(3000);
+      }
+      const [du, recent] = await Promise.all([
+        jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=24&limit=1000'),
         jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300'),
       ]);
       const devs = (sj && sj.devices) || (sj && sj.items) || [];
       const phoneRows = PD.readPhoneUsage();
+      // 全流程发送使用计数（crossflow / upleveling / antigravity_validation 都计入）
+      const sendUseCount = new Map();
+      for (const r of (Array.isArray(phoneRows) ? phoneRows : [])) {
+        if (String(r.kind || '') !== 'send') continue;
+        for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid]) if (k) sendUseCount.set(String(k), (sendUseCount.get(String(k)) || 0) + 1);
+      }
+      const maxUsesAll = Math.max(1, Number(process.env.SMS_MAX_USES || 3) || 3);
       // phone-usage 里 result=device-quota / used-too-many 的设备整体排除（与 validate-qr 的 selectAntigravitySmsDevices 对齐）。
+      const quotaCooldownH = Math.max(1, Number(process.env.SMS_QUOTA_COOLDOWN_H || 24) || 24);
+      const quotaCooldownMs = quotaCooldownH * 3600 * 1000;
+      const phoneSuccessCount = new Map();
+      for (const r of (Array.isArray(phoneRows) ? phoneRows : [])) {
+        if (String(r.result || '').toLowerCase() !== 'page-advanced') continue;
+        const tsS = Date.parse(r.ts || '');
+        if (Number.isFinite(tsS) && Date.now() - tsS >= quotaCooldownMs) continue;
+        for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid]) if (k) phoneSuccessCount.set(String(k), (phoneSuccessCount.get(String(k)) || 0) + 1);
+      }
       const usageBlockedKeys = new Set();
       for (const r of (Array.isArray(phoneRows) ? phoneRows : [])) {
         const resStr = String(r.result || r.status || '').toLowerCase();
-        if (/device-quota|device_quota|used-too-many|too-many|too many|rejected|blocked|delivered-not-advanced/.test(resStr)) {
+        const quotaHit = /device-quota|device_quota|used-too-many|too-many|too many/.test(resStr);
+        const otherHit = /rejected|blocked|delivered-not-advanced/.test(resStr);
+        if (quotaHit) {
+          const tsQ = Date.parse(r.ts || '');
+          if (!Number.isFinite(tsQ) || Date.now() - tsQ < quotaCooldownMs) {
+            for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid]) if (k) usageBlockedKeys.add(String(k));
+          }
+        } else if (otherHit) {
           for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid]) if (k) usageBlockedKeys.add(String(k));
         }
         if (/smc_unreachable|device_no_sim|not_transmitted/i.test(resStr)) {
@@ -250,7 +358,8 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       const quotaKeys = new Set(), verifiedKeys = new Set(), badKeys = new Set();
       for (const item of ((du && du.items) || [])) {
         for (const k of [item.device_number, item.sys_device_uid, item.device_id, item.sn].map((v) => String(v || '')).filter(Boolean)) {
-          if (Number(item.quota || 0) > 0) quotaKeys.add(k);
+          const lqRaw = Date.parse(String(item.last_quota_at || ''));
+          if (Number(item.quota || 0) > 0 && (!Number.isFinite(lqRaw) || Date.now() - lqRaw < quotaCooldownMs)) quotaKeys.add(k);
           if (Number(item.verified || item.page_advanced || 0) >= 2) verifiedKeys.add(k);
         }
       }
@@ -273,6 +382,8 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             if (Number.isFinite(ts0) && ts0 < Date.now() - 168 * 3600 * 1000) continue;
             const keys0 = [...new Set([ev.device_id, ev.deviceId, ev.sender_device_id, ev.senderDeviceId, ev.scan_device_sn, ev.scanDeviceSn].map((v) => String(v || '').trim()).filter(Boolean))];
             if (evType === 'quota' || evType === 'device_attempt') {
+              const isQuotaEv = evType === 'quota' || /quota/i.test(String(ev.reason || ''));
+              if (isQuotaEv && Number.isFinite(ts0) && ts0 < Date.now() - quotaCooldownMs) continue;
               for (const k of keys0) localBlockedKeys.add(k);
               continue;
             }
@@ -281,35 +392,47 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             if (id && seenEv.has(id)) continue;
             if (id) seenEv.add(id);
             const ts = Date.parse(String(ev.occurred_at || ev.occurredAt || ev.ts || ''));
-            if (Number.isFinite(ts) && ts < cutoff) continue;
+            if (Number.isFinite(ts) && ts < Date.now() - quotaCooldownMs) continue;
             const ks = [...new Set([ev.device_id, ev.deviceId, ev.sender_device_id, ev.senderDeviceId, ev.scan_device_sn, ev.scanDeviceSn].map((v) => String(v || '').trim()).filter(Boolean))];
             for (const k of ks) localVerifiedCounts.set(k, (localVerifiedCounts.get(k) || 0) + 1);
           } catch { /* 坏行跳过 */ }
         }
       } catch { /* 本地事件文件不存在 */ }
-      const desiredCountry = String(process.env.AG_SIM_COUNTRY || '').toUpperCase() || 'VN';
+      const forceSns = String(process.env.AG_FORCE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
+      const desiredCountries = String(process.env.AG_SIM_COUNTRY || '').toUpperCase().split(',').map((x) => x.trim()).filter(Boolean);
+      const allowAnyCountry = !desiredCountries.length || desiredCountries.includes('ANY') || desiredCountries.includes('ALL');
+      const desiredCountry = desiredCountries[0] || 'VN';
       const ordered = devs.filter((x) => {
         if (!x || x.online === false || x.frozen === true) return false;
         if (!String(x.sim_phone_number || '').trim()) return false;
-        if (String(x.country_code || '').toUpperCase() !== desiredCountry) return false;
+        if (forceSns.length && keysOf(x).some((k) => forceSns.includes(k))) return true;
+        if (!allowAnyCountry && !desiredCountries.includes(String(x.country_code || '').toUpperCase())) return false;
         if (PD.isPhoneBlocked(String(x.sim_phone_number), { records: phoneRows })) return false;
         const ks = keysOf(x);
         if (ks.some((k) => usageBlockedKeys.has(k))) return false;
         if (ks.some((k) => quotaKeys.has(k) || verifiedKeys.has(k) || badKeys.has(k))) return false;
         if (ks.some((k) => (localVerifiedCounts.get(k) || 0) >= 2)) return false;
+        if (ks.some((k) => (sendUseCount.get(k) || 0) >= maxUsesAll)) return false;
+        if (ks.some((k) => (phoneSuccessCount.get(k) || 0) >= 2)) return false;
         if (ks.some((k) => localBlockedKeys.has(k))) return false;
         return true;
       });
       // 可用设备都已经是过滤后的（quota / 使用上限 / 近期失败都排除了），没有历史可排序；打散避免总是偏好接口顺序里靠前的设备。
       for (let i = ordered.length - 1; i > 0; i -= 1) { const j = Math.floor(Math.random() * (i + 1)); [ordered[i], ordered[j]] = [ordered[j], ordered[i]]; }
+      const prefSns = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
+      if (prefSns.length) {
+        const pref = ordered.filter((x) => keysOf(x).some((k) => prefSns.includes(k)));
+        const rest = ordered.filter((x) => !pref.includes(x));
+        ordered.splice(0, ordered.length, ...pref, ...rest);
+      }
       if (!ordered.length) throw new Error('AF 没有可用发信设备');
-      const maxDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 4) || 4);
-      const perDeviceMs = Math.max(10000, Number(process.env.SEND_CONFIRM_MS || 150000) || 150000);
+      const maxDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2) || 2);
+      const perDeviceMs = Math.max(10000, Number(process.env.SEND_CONFIRM_MS || 90000) || 90000);
       let sendDev = null, sentTaskId = '', landed = '', stop = '';
       let sawDelivered = false;
       let quotaRetryUsed = false;
-      for (const dev of ordered.slice(0, maxDevices + 1)) {
-        if (Date.now() >= qrDeadline) { if (!stop) stop = 'qr-window'; log('AF 二维码窗口超时，本轮不再发新设备'); break; }
+      for (let devIdx = 0; devIdx < ordered.length && devIdx < maxDevices + (quotaRetryUsed ? 1 : 0); devIdx += 1) {
+        const dev = ordered[devIdx];
         const lk = await L.acquireResource(L.lockKeys.smsDevice(dev.device_id || keyOf(dev)), { ttlMs: 10 * 60 * 1000, meta: { role: 'send', flow: 'antigravity_validation', account: email, device: keyOf(dev) } });
         if (!lk) { log('AF 设备 ' + keyOf(dev) + ' 正被其他并发任务占用，跳过'); continue; }
         try {
@@ -335,7 +458,6 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             if (taskStatus === 'delivered') delivered = true;
           }
         }
-          if (!stop && Date.now() >= qrDeadline) stop = 'qr-window';
           if (landed) break;
           if (stop === 'device-quota') {
             const atQ = new Date().toISOString();
@@ -343,10 +465,10 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             log('AF 设备 ' + keyOf(dev) + ' 报 device-quota，记录该设备');
             appendLocalVerificationEvent({ event_type: 'device_attempt', flow_type: 'antigravity_validation', device_id: didQ, sender_device_id: didQ, sms_task_id: sentTaskId || undefined, target_number: target.number, reason: 'device-quota', exit_ip: exitIp || '', occurred_at: atQ });
             await syncVaultDeviceAttempt({ email, acctId: token?.native_profile || '', deviceId: didQ, flowType: 'antigravity_validation', reason: 'device-quota', targetNumber: target.number, taskId: sentTaskId, exitIp: exitIp || '', occurredAt: atQ, log });
-            if (!quotaRetryUsed) { quotaRetryUsed = true; stop = ''; log('AF device-quota：按规则再换下一台设备试一次'); continue; }
+            log('AF device-quota：结束本轮，等待换新二维码');
             break;
           }
-          if (stop === 'selfie-required' || stop === 'verify-failed' || stop === 'qr-window') break;
+          if (stop === 'selfie-required' || stop === 'verify-failed') break;
           if (delivered) sawDelivered = true;
           const reason = taskStatus === 'failed' ? 'sms-failed' : (delivered ? 'delivered-not-advanced' : 'not-verified');
           log('AF 设备 ' + keyOf(dev) + ' 未通过（' + reason + '），继续换下一台发送');

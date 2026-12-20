@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { usesHostDisplay } from './display-mode.js';
 import * as camouCoherence from 'camoufox/dist/coherence.js';
 import { firefoxGpus as sdkFirefoxGpus } from 'camoufox/dist/webgl.js';
 import { installedVerStr as sdkInstalledVerStr } from 'camoufox/dist/pkgman.js';
@@ -840,7 +841,7 @@ function classifyGpuVendorFamily(text) {
 /**
  * Policy Option A for `canvas_noise` (including Cross-OS + Cross-Device + Headless `tp5` Linux):
  * - Explicit override (`true`/`'noise'` or `false`/`'real'`) ALWAYS wins.
- * - `headless === true` or `cloudMode === true` defaults to `true` (never leak headless/Xvfb/llvmpipe pixels).
+ * - Pure headless, virtual displays and cloud mode default to `true`.
  * - Cross-OS or heterogeneous GPU defaults to `true`.
  * - Linux server/software rendering (`hostPlatform === 'linux'` without a verified matching hardware `hostGpu`)
  *   defaults to `true` even for `targetOs === 'linux'` so server/llvmpipe hashes never leak or collide.
@@ -852,7 +853,7 @@ function classifyGpuVendorFamily(text) {
  *   hostCpuModel?: string,
  *   hostGpu?: string | [string, string] | { vendor?: string, renderer?: string } | null,
  *   webglDonor?: string | [string, string] | { vendor?: string, renderer?: string } | null,
- *   headless?: boolean,
+ *   headless?: import('./display-mode.js').HeadlessMode,
  *   cloudMode?: boolean,
  *   explicitCanvasMode?: boolean | 'noise' | 'real' | 'on' | 'off' | null
  * }} [params]
@@ -918,7 +919,7 @@ export function resolveDefaultCanvasNoise({
         if (mode === 'real' || mode === 'false' || mode === 'off' || mode === '0') return false;
     }
 
-    if (headless || cloudMode) {
+    if (!usesHostDisplay(headless, cloudMode)) {
         return true;
     }
 
@@ -1026,6 +1027,7 @@ export function resolveDefaultCanvasNoise({
  *   window?: [number, number] | { outerWidth?: number, outerHeight?: number, innerWidth?: number, innerHeight?: number, screenX?: number, screenY?: number, devicePixelRatio?: number, chromeHeight?: number },
  *   targetOs?: string,
  *   dpr?: number,
+ *   headless?: import('./display-mode.js').HeadlessMode,
  *   cloudMode?: boolean,
  *   maxDisplayWidth?: number,
  *   maxDisplayHeight?: number
@@ -1064,10 +1066,10 @@ export function buildCoherentBfpGeometry({
         height = Math.max(height, 768);
     }
 
-    // In pure headless mode there is no physical monitor to clamp against,
-    // so all 1x/1.25x/1.5x/2x desktop & Retina presets keep their exact logical geometry.
-    const capW = headless && !cloudMode ? NaN : toNumeric(maxDisplayWidth);
-    const capH = headless && !cloudMode ? NaN : toNumeric(maxDisplayHeight);
+    // Cloud bounds describe the stream. A private virtual display has no host monitor limit.
+    const applyDisplayLimits = cloudMode || usesHostDisplay(headless);
+    const capW = applyDisplayLimits ? toNumeric(maxDisplayWidth) : NaN;
+    const capH = applyDisplayLimits ? toNumeric(maxDisplayHeight) : NaN;
     const hasCapW = Number.isFinite(capW) && capW >= 1024;
     const hasCapH = Number.isFinite(capH) && capH >= 600;
 
@@ -1338,6 +1340,7 @@ export function assertCoherentCamouConfig(finalConfig, shortOs, options = {}) {
  *   hostPlatform?: string,
  *   hostCpuModel?: string,
  *   hostGpu?: string | [string, string] | { vendor?: string, renderer?: string } | null,
+ *   headless?: import('./display-mode.js').HeadlessMode,
  *   cloudMode?: boolean,
  *   maxDisplayWidth?: number,
  *   maxDisplayHeight?: number,
@@ -1410,7 +1413,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
         window: overrides?.window ?? windowOpt,
         targetOs: resolvedHardware.shortOs,
         dpr: screenInput.devicePixelRatio,
-        headless: Boolean(headless),
+        headless,
         cloudMode: Boolean(cloudMode),
         maxDisplayWidth,
         maxDisplayHeight
@@ -1437,7 +1440,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
         hostCpuModel,
         hostGpu,
         webglDonor: resolvedHardware.webglDonor,
-        headless: Boolean(headless),
+        headless,
         cloudMode: Boolean(cloudMode),
         explicitCanvasMode:
             explicitCanvasMode !== undefined
@@ -1449,8 +1452,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
 
     const hostShort = normalizeShortOs(hostPlatform);
     const shouldBlockWebgpu =
-        Boolean(headless) ||
-        Boolean(cloudMode) ||
+        !usesHostDisplay(headless, cloudMode) ||
         resolvedHardware.shortOs !== hostShort ||
         (hostShort === 'lin' && !hostGpu);
 
@@ -1544,14 +1546,13 @@ function detectX86CpuVendor(text) {
 }
 
 /**
- * Filter/rank an eligible device preset pool by host architecture affinity in
- * local headed mode (`!cloudMode && !headless`).
+ * Filter/rank an eligible device preset pool by host architecture affinity
+ * when using the host display.
  *
  * - Always excludes `supportedByCamoufox === false` and `excludeFromRandomPool === true`.
  * - Filters by `targetOs` when provided.
- * - When `cloudMode || headless`: returns the full eligible pool without host-architecture restriction
- *   (cross-OS / cross-device headless execution on `tp5`).
- * - When local headed mode (`!cloudMode && !headless`):
+ * - Cloud, virtual and pure headless modes use the full eligible pool.
+ * - On the host display:
  *   - `darwin` + `arm64` targeting `macos`: prefers Apple Silicon (`arm`) presets, and if host Apple M
  *     generation is detectable (`M1/M2` `common-3` vs `M3/M4/M5` `metal-3`), further prefers the
  *     matching WebGPU/generation tier.
@@ -1567,7 +1568,7 @@ function detectX86CpuVendor(text) {
  *   hostArch?: string,
  *   hostCpuModel?: string | null,
  *   cloudMode?: boolean,
- *   headless?: boolean
+ *   headless?: import('./display-mode.js').HeadlessMode
  * }} [options]
  * @returns {Array<object>}
  */
@@ -1594,7 +1595,7 @@ export function selectHostAffinityPresetPool(
     if (eligible.length === 0) return [];
 
     // Cloud / headless execution (e.g. tp5 Linux server) keeps the full cross-OS / cross-device pool
-    if (cloudMode || headless) {
+    if (!usesHostDisplay(headless, cloudMode)) {
         return eligible;
     }
 

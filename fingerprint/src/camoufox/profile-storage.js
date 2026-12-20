@@ -115,8 +115,10 @@ function requireProfileIdentity(metadata, expectedId) {
     )) {
         throw new Error(`Camoufox profile metadata does not match ID: ${expectedId}`);
     }
-    // Reopening republishes the metadata without the retired host calibration.
+    // Reopening republishes the metadata without host-specific settings.
     delete metadata.gpuPerformance;
+    delete metadata.headless;
+    if (metadata.launchOptions) delete metadata.launchOptions.headless;
     return metadata;
 }
 

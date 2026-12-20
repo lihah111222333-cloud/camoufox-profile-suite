@@ -686,7 +686,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   }
   log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次（7d 成功验证上限 ' + devVerifyLimit + ' 次）');
   log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 有发送记录 ' + sentDevs.size + ' 台（仅本时段）');
-  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=400', 30);
+  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=2000', 30);
   // 按用户要求：不做快卡评分。规则三条 —— 在线、有真实号码能发 SMS、国家与出口 IP 一致；
   // 然后在符合条件的池子里随机打散，避免反复打同一批卡。
   let exitCountry = process.env.EXIT_COUNTRY || '';
@@ -1169,6 +1169,70 @@ async function guardAndAdoptExitIpDrift(idx, exit, newIp) {
   return { ok: true, drifted: true, ip, prevIp };
 }
 
+/**
+ * YT_SILENT（2026-12-19）：用 YouTube 插件（Sekiro）静默过二维码验证，不建浏览器 B、不发短信。
+ * panelclose 清旧面板 → open 投 QR URL → paneltiny → jsbuttons 只读 → 见 "Yes, continue" 单次 jsclick
+ * → 等桌面 A 页离开当前验证路径 → panelclose 清面板。
+ * 环境变量：YT_SILENT=1；YT_SILENT_CLIENT 设备 client（默认 FFNC）；SEKIRO_MGMT（默认 15614）。
+ */
+async function passGateByYtSilent(pageA, url, { label = 'crossflow', log = () => {}, waitMs = 180000 } = {}) {
+  const mgmt = String(process.env.SEKIRO_MGMT || 'http://127.0.0.1:15614').replace(/\/$/, '');
+  const cid = process.env.YT_SILENT_CLIENT || 'ios-chip-0019043434F1802E';
+  const group = process.env.YT_SILENT_GROUP || 'youtube-iosguard';
+  const inv = async (action, params = {}) => {
+    const q = new URLSearchParams({ group, action, bind_client: cid });
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, String(v));
+    const r = await fetch(mgmt + '/business/invoke?' + q.toString());
+    return await r.json().catch(() => ({}));
+  };
+  await inv('panelclose');
+  let op = await inv('open', { url });
+  if (!op.ok) op = await inv('open', { url, activate: '1' });
+  if (!op.ok) { log(label + ' yt-silent: open 失败 ' + JSON.stringify(op).slice(0, 120)); return { ok: false, reason: 'open-failed' }; }
+  for (let i = 0; i < 80; i += 1) { const sh = await inv('paneltiny'); if (sh.ok) break; await sleep(150); }
+  let clicked = 0;
+  let last = '';
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    const p = String(await pageA.evaluate(() => location.pathname).catch(() => ''));
+    if (p && !/crossflowverification|challenge\/iap|uplevelingstep/i.test(p)) {
+      await inv('panelclose');
+      return { ok: true, advanced: p };
+    }
+    const t0 = Date.now() / 1000;
+    await inv('jsbuttons');
+    let jl = null;
+    for (let k = 0; k < 8; k += 1) {
+      await sleep(400);
+      const j = await inv('jslast');
+      if (j && Number(j.at || 0) >= t0 - 0.2) { jl = j; break; }
+    }
+    if (jl) {
+      const rj = jl.result || {};
+      const u = String(rj.url || '');
+      const vis = (rj.buttons || []).filter((b) => b.vis).map((b) => String(b.text || ''));
+      const sig = u.slice(-40) + '|' + JSON.stringify(vis);
+      if (sig !== last) { last = sig; log(label + ' yt-silent state ' + sig); }
+      if (u.includes('/devicephoneverification/success')) log(label + ' yt-silent: 设备页 success');
+      if (vis.includes('Send SMS')) {
+        log(label + ' yt-silent: 进入短信分支（Send SMS），停止');
+        await inv('panelclose');
+        return { ok: false, reason: 'sms-branch' };
+      }
+      if (vis.includes('Yes, continue') && clicked < 1) {
+        clicked += 1;
+        log(label + ' yt-silent: 点击 Yes, continue（1 次）');
+        await inv('jsclick', { text: 'Yes, continue' });
+        await sleep(1200);
+      }
+    }
+    await sleep(800);
+  }
+  log(label + ' yt-silent: 等待超时');
+  await inv('panelclose');
+  return { ok: false, reason: 'timeout' };
+}
+
 async function runOne(idx, exit) {
   let A = null, B = null, pb = null;
   let acctProfileId = null;  // 账号专属 profileId（acct-…）；finally 里导出登录态要用
@@ -1276,8 +1340,15 @@ async function runOne(idx, exit) {
     // 等人工确认会把 token 等死。闸门放在「表单之前」（无 token）与「发信之后」。
 
     let g1 = null;
+    const ytSilent = process.env.YT_SILENT === '1';
     // 每张二维码最多给 2 台设备发；失败后换新二维码，最多 VERIFY_MAX_QR_ROUNDS 轮。
     for (let cAttempt = 1; cAttempt <= MAX_QR_ROUNDS; cAttempt += 1) {
+      if (ytSilent) {
+        log('#' + idx + ' crossflow YT_SILENT: 用 YouTube 插件静默过二维码');
+        g1 = await passGateByYtSilent(pa, url, { label: 'crossflow', log: (m) => log('#' + idx + ' ' + m) });
+        if (g1.ok) break;
+        break;
+      }
       if (B) { try { await B.stop(); } catch { /* ignore */ } B = null; }
       B = await createAndStartProfile('bsmsB' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...PROFILE_OPTS, headless: B_HEADLESS });
       const pb = await B.getPage();
@@ -1342,6 +1413,16 @@ async function runOne(idx, exit) {
         if (await qrOpt.count().catch(() => 0)) { await qrOpt.click().catch(() => {}); await pa.waitForTimeout(6000); }
         const uurl = await QRm.waitForQr(pa, { log });
         if (!uurl) { log('#' + idx + ' upleveling QR 第 ' + attempt + ' 次没取到 URL'); continue; }
+        if (process.env.YT_SILENT === '1') {
+          log('#' + idx + ' upleveling YT_SILENT: 用 YouTube 插件静默过二维码');
+          const g2 = await passGateByYtSilent(pa, uurl, { label: 'upleveling-' + attempt, log: (m) => log('#' + idx + ' ' + m) });
+          if (g2.ok) {
+            log('#' + idx + ' upleveling 第 ' + attempt + ' 轮 YT_SILENT 推进 → ' + (g2.advanced || ''));
+            return { ok: true, via: 'qr' };
+          }
+          log('#' + idx + ' upleveling 第 ' + attempt + ' 轮 YT_SILENT 未过: ' + (g2.reason || 'unknown'));
+          continue;
+        }
         try { if (B) await B.stop(); } catch { /* ignore */ }
         B = await createAndStartProfile('bsmsU' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...PROFILE_OPTS, headless: B_HEADLESS });
         pb = await B.getPage();
@@ -1409,7 +1490,7 @@ async function runOne(idx, exit) {
           const rt = await AF.runRtInPage({ page: pa, session: A, email, exitSn: exit.sn, proxy: proxyOf(exit.entry), nativeProfile: A.profileId, log: (m) => log('#' + idx + ' ' + m) });
           if (flow !== 'rt' && rt.ok && rt.eligibility !== 'ready' && rt.validationUrl) {
             log('#' + idx + ' 同会话继续 Antigravity 资格验证（不关闭浏览器）');
-            const vRounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 2) || 2);
+            const vRounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 3) || 3);
             let vRes = null;
             for (let vRound = 1; vRound <= vRounds; vRound += 1) {
               vRes = await AF.runValidationInPage({ page: pa, email, exitSn: exit.sn, exitIp: ip, proxy: proxyOf(exit.entry), token: rt.token, validationUrl: rt.validationUrl, version: rt.version, tracker: activeTracker, log: (m) => log('#' + idx + ' ' + m) });

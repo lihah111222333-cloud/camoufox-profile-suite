@@ -953,6 +953,7 @@ export function createAccountManagerStore({
             const modelsCount = tok?.modelsCount ?? ledger?.modelsCount ?? null;
             const recoveryPhone = ledger?.recoveryPhone || phoneRec?.phone || null;
             const recoveryEmail = ledger?.recoveryEmail || null;
+            const externalImported = Boolean(!has2fa && recoveryEmail);
             const risk = ledger?.risk || null;
             const cooldownUntil = ledger?.cooldownUntil || null;
             const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
@@ -987,6 +988,7 @@ export function createAccountManagerStore({
                 modelsCount,
                 recoveryPhone,
                 recoveryEmail,
+                externalImported,
                 device,
                 exit: {
                     sn: exitSn,
@@ -1092,6 +1094,7 @@ export function createAccountManagerStore({
         const f = String(filter || 'all').trim().toLowerCase();
         if (f === 'has_2fa') items = items.filter((x) => x.has2fa);
         else if (f === 'has_rt') items = items.filter((x) => x.hasRt);
+        else if (f === 'external_import') items = items.filter((x) => Boolean(x.externalImported));
         else if (f === 'unused') items = items.filter((x) => !x.used);
         else if (f === 'has_rt_unused') items = items.filter((x) => Boolean(x.hasRt) && !x.used);
         else if (f === 'has_device') items = items.filter((x) => Boolean(x.device?.primaryNativeProfileId));
@@ -1170,6 +1173,7 @@ export function createAccountManagerStore({
                 modelsCount: raw?.modelsCount ?? null,
                 recoveryPhone: raw?.recoveryPhone || null,
                 recoveryEmail: raw?.recoveryEmail || null,
+                externalImported: Boolean(!has2fa && raw?.recoveryEmail),
                 device: {
                     primaryNativeProfileId: devId,
                     matchedCount: raw?.device?.matchedCount ?? (hasDevice ? 1 : 0),

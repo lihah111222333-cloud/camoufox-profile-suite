@@ -336,7 +336,7 @@ try {
                                     try {
                                         const AF = await import(ROOT + '/farm/core/antigravity-followup.mjs');
                                         log('OAuth 完成，浏览器不关，直接同会话做 Antigravity 资格验证');
-                                        const vRounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 2) || 2);
+                                        const vRounds = Math.max(1, Number(process.env.VALIDATE_ROUNDS || 3) || 3);
                                         let v = null;
                                         for (let vRound = 1; vRound <= vRounds; vRound += 1) {
                                         v = await AF.runValidationInPage({

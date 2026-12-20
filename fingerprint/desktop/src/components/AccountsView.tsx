@@ -31,6 +31,7 @@ type FilterKey =
   | "tunnel_lost";
 
 type UsedFilter = "all" | "unused" | "used";
+type ImportFilter = "all" | "external" | "non_external";
 
 function formatTime(iso: string | null): string {
   if (!iso) return "—";
@@ -129,7 +130,7 @@ function formatDateTime(iso: string | null | undefined): string {
 const CREDENTIAL_EXPORT_DELIMITER = "----";
 
 function canExportFullCredentials(item: AccountManagerItem): boolean {
-  return Boolean(item.hasPassword && item.has2fa && item.hasRt);
+  return Boolean(item.hasPassword && item.hasRt && (item.has2fa || item.recoveryEmail));
 }
 
 function credentialExportLine(item: AccountManagerItem, password: string, twoFaSecret: string, refreshToken: string): string {
@@ -147,6 +148,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [usedFilter, setUsedFilter] = useState<UsedFilter>("all");
+  const [importFilter, setImportFilter] = useState<ImportFilter>("all");
   const [busyEmails, setBusyEmails] = useState<Set<string>>(new Set());
   const [selectedEmails, setSelectedEmails] = useState<Set<string>>(new Set());
   const [exportingEmails, setExportingEmails] = useState<Set<string>>(new Set());
@@ -299,6 +301,8 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       if (filter === "has_rt" && !(item.hasRt && item.eligibility === "ready" && !item.validationRequired)) return false;
       if (usedFilter === "unused" && item.used) return false;
       if (usedFilter === "used" && !item.used) return false;
+      if (importFilter === "external" && !item.externalImported) return false;
+      if (importFilter === "non_external" && item.externalImported) return false;
       if (filter === "has_device" && !item.device.primaryNativeProfileId) return false;
       if (filter === "risk" && !item.risk && !item.inCooldown) return false;
       if (filter === "tunnel_lost" && !item.exit.tunnelLost) return false;
@@ -315,7 +319,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         String(item.stage || "").toLowerCase().includes(q)
       );
     });
-  }, [data, query, filter, usedFilter]);
+  }, [data, query, filter, usedFilter, importFilter]);
 
   const validRtCount = useMemo(
     () => (data?.items ?? []).filter((item) => item.hasRt && item.eligibility === "ready" && !item.validationRequired).length,
@@ -336,7 +340,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   // 搜索/筛选变化时清空跨筛选选择，避免不可见账号被一起导出。
   useEffect(() => {
     setSelectedEmails(new Set());
-  }, [query, filter, usedFilter]);
+  }, [query, filter, usedFilter, importFilter]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -397,15 +401,18 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   };
 
   const fetchFullCredentialLine = async (item: AccountManagerItem): Promise<string> => {
-    const [password, twoFa, refreshToken] = await Promise.all([
+    const [password, refreshToken] = await Promise.all([
       api.accountsSecretReveal(item.email, "password", true),
-      api.accountsSecretReveal(item.email, "totp_secret", true),
       api.accountsSecretReveal(item.email, "refresh_token", true),
     ]);
-    if (!password.value || !twoFa.value || !refreshToken.value) {
-      throw new Error("缺少完整的密码 / 2FA种子 / RT");
+    // 外部导入账号没有 TOTP 种子，用恢复邮箱占第二列（导出格式：账号----密码----恢复邮箱----RT）
+    const second = item.has2fa
+      ? await api.accountsSecretReveal(item.email, "totp_secret", true)
+      : { value: item.recoveryEmail || "" };
+    if (!password.value || !second.value || !refreshToken.value) {
+      throw new Error("缺少完整的密码 / 2FA种子（或恢复邮箱） / RT");
     }
-    return credentialExportLine(item, password.value, twoFa.value, refreshToken.value);
+    return credentialExportLine(item, password.value, second.value, refreshToken.value);
   };
 
   const collectCredentialLines = async (items: AccountManagerItem[]) => {
@@ -453,7 +460,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     setNotice(null);
     try {
       const { lines, skipped, failed } = await collectCredentialLines(selectedItems);
-      if (!lines.length) throw new Error("所选账号缺少完整的密码 / 2FA种子 / RT，未生成导出内容");
+      if (!lines.length) throw new Error("所选账号缺少完整的密码 / 2FA种子（或恢复邮箱） / RT，未生成导出内容");
       await navigator.clipboard.writeText(lines.join("\n"));
       const extras = [
         skipped.length ? `跳过 ${skipped.length} 个缺少完整凭据` : "",
@@ -474,7 +481,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     setNotice(null);
     try {
       const { lines, skipped, failed } = await collectCredentialLines(selectedItems);
-      if (!lines.length) throw new Error("所选账号缺少完整的密码 / 2FA种子 / RT，未生成导出内容");
+      if (!lines.length) throw new Error("所选账号缺少完整的密码 / 2FA种子（或恢复邮箱） / RT，未生成导出内容");
       const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -1586,6 +1593,29 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         </div>
       )}
 
+      {/* Independent external-import filter: combines with the pills above */}
+      {data?.configured && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ fontSize: 12, color: "var(--text-faint)" }}>是否外部导入</span>
+          {(
+            [
+              ["all", "全部", data.items.length],
+              ["external", "是", data.items.filter((item) => item.externalImported).length],
+              ["non_external", "否", data.items.filter((item) => !item.externalImported).length],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              className={importFilter === key ? "primary" : "ghost"}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => setImportFilter(key)}
+            >
+              {label} ({count})
+            </button>
+          ))}
+        </div>
+      )}
       {/* Independent used-state filter: combines with the pills above */}
       {data?.configured && (
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -1628,7 +1658,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
             style={{ padding: "4px 10px", fontSize: 12 }}
             disabled={!selectedItems.length || batchExporting}
             onClick={() => void handleCopySelected()}
-            title="复制所选账号：账号----密码----2FA种子----RT"
+            title="复制所选账号：账号----密码----2FA种子（外部导入账号为恢复邮箱）----RT"
           >
             {batchExporting ? "导出处理中…" : `复制所选 (${selectedItems.length})`}
           </button>
@@ -1638,7 +1668,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
             style={{ padding: "4px 10px", fontSize: 12 }}
             disabled={!selectedItems.length || batchExporting}
             onClick={() => void handleExportSelected()}
-            title="导出所选账号到 TXT：账号----密码----2FA种子----RT"
+            title="导出所选账号到 TXT：账号----密码----2FA种子（外部导入账号为恢复邮箱）----RT"
           >
             导出所选 TXT
           </button>
@@ -1655,7 +1685,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
             </button>
           )}
           <span style={{ color: "var(--text-faint)" }}>
-            导出格式：账号----密码----2FA种子----RT
+            导出格式：账号----密码----2FA种子----RT（外部导入账号：账号----密码----恢复邮箱----RT）
           </span>
         </div>
       )}
@@ -1786,6 +1816,15 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                             }}
                           >
                             {item.stage}
+                          </span>
+                        )}
+                        {item.externalImported && (
+                          <span
+                            className="badge"
+                            title="外部导入账号（无 2FA，恢复邮箱验证）；导出格式：账号----密码----恢复邮箱----RT"
+                            style={{ fontSize: 11, padding: "1px 6px", borderRadius: 4, background: "var(--raised)", border: "1px solid var(--line)" }}
+                          >
+                            外部导入
                           </span>
                         )}
                         {item.gmailOk === true && (
@@ -2097,7 +2136,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                           style={{ padding: "4px 8px", fontSize: 11 }}
                           disabled={!canCopyFull || exportingEmails.has(item.email) || batchExporting}
                           onClick={() => void handleCopyFullCredentials(item)}
-                          title={canCopyFull ? "复制 账号----密码----2FA种子----RT" : "缺少密码 / 2FA种子 / RT，无法复制全套"}
+                          title={canCopyFull ? (item.externalImported ? "复制 账号----密码----恢复邮箱----RT" : "复制 账号----密码----2FA种子----RT") : "缺少密码 / 2FA种子（或恢复邮箱） / RT，无法复制全套"}
                         >
                           {exportingEmails.has(item.email) ? "复制中…" : "复制全套"}
                         </button>

@@ -1521,11 +1521,12 @@ export function SuiteLabView({
             {envCfg && (
               <div className="donut-env-grid">
                 {envCfg.keys.map((key) => {
-                  const isBoolEnv = /^CAMOUFOX_(?:HEADLESS|HUMANIZE|GEOIP|CANVAS_NOISE|ALLOW_DIRECT|AUDIT_ON_START|RECORD_TRAFFIC|RECORD_BODIES|RECORD_WIRE_LOG|SSLKEYLOG|NECKO_MOZ_LOG|RECORD_HAR)$/.test(key);
+                  const isDisplayMode = key === "CAMOUFOX_HEADLESS";
+                  const isBoolEnv = /^CAMOUFOX_(?:HUMANIZE|GEOIP|CANVAS_NOISE|ALLOW_DIRECT|AUDIT_ON_START|RECORD_TRAFFIC|RECORD_BODIES|RECORD_WIRE_LOG|SSLKEYLOG|NECKO_MOZ_LOG|RECORD_HAR)$/.test(key);
                   return (
                     <label key={key} className="donut-env-field">
                       <span className="mono small muted">{key}</span>
-                      {isBoolEnv ? (
+                      {isDisplayMode || isBoolEnv ? (
                         <select
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft((cur) => ({ ...cur, [key]: e.target.value }))}
@@ -1533,6 +1534,12 @@ export function SuiteLabView({
                           <option value="">{isZh ? "（默认）" : "(default)"}</option>
                           <option value="true">true</option>
                           <option value="false">false</option>
+                          {isDisplayMode && (
+                            <>
+                              <option value="virtual">virtual (Linux · Xvfb)</option>
+                              <option value="virtual-gpu">virtual-gpu (Linux · Xorg)</option>
+                            </>
+                          )}
                         </select>
                       ) : (
                         <input
