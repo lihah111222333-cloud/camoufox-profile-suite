@@ -254,7 +254,7 @@ async function sendTelemetryHttpRequest(
 
         const headers = {
             Host: parsed.host,
-            Connection: 'close',
+            Connection: 'keep-alive',
             ...extraHeaders
         };
         if (bodyStream && method !== 'GET' && method !== 'HEAD') {

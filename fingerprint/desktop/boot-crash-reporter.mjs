@@ -245,7 +245,8 @@ export async function reportBootCrash({
             headers: {
                 'Content-Type': 'application/json',
                 'Content-Length': String(bodyBuf.length),
-                Origin: parsedUrl.origin
+                Origin: parsedUrl.origin,
+                Connection: 'keep-alive'
             }
         };
         if (isHttps) {

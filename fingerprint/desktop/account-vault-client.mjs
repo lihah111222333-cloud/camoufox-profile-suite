@@ -875,7 +875,7 @@ function performNodeHttpRequest({
             }
         }
 
-        const reqHeaders = { ...headers };
+        const reqHeaders = { Connection: 'keep-alive', ...headers };
         let bodyBuf = null;
         if (body !== null && body !== undefined) {
             bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');

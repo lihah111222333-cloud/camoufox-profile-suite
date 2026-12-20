@@ -326,3 +326,46 @@ test('VPN and device-fingerprint effectiveness telemetry snapshots classify heal
     assert.equal(leakAudit.fingerprintEffective, false);
     assert.equal(leakAudit.vectors.webrtcNoLeak, false);
 });
+
+test('probeCloudHealth & createPinnedHttpsAgent send keep-alive and reject cleanly on pre-TLS socket close', async () => {
+    const http = await import('node:http');
+    const seenConnections = [];
+    const srv = http.createServer((req, res) => {
+        seenConnections.push(String(req.headers.connection || '').toLowerCase());
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, version: '1.1.88' }));
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const httpPort = srv.address().port;
+
+    const closer = net.createServer((sock) => {
+        sock.destroy();
+    });
+    await new Promise((resolve) => closer.listen(0, '127.0.0.1', resolve));
+    const closerPort = closer.address().port;
+
+    try {
+        const health = await probeCloudHealth(`http://127.0.0.1:${httpPort}`, { timeoutMs: 2000 });
+        assert.equal(health.ok, true);
+        assert.equal(seenConnections[0], 'keep-alive', 'probeCloudHealth must send Connection: keep-alive');
+
+        const agent = createPinnedHttpsAgent('127.0.0.1', closerPort, 'aa'.repeat(32), { timeoutMs: 5000 });
+        const t0 = Date.now();
+        await assert.rejects(
+            () => new Promise((resolve, reject) => {
+                const req = https.request(
+                    { hostname: '127.0.0.1', port: closerPort, path: '/api/health', method: 'GET', agent },
+                    (r) => { r.resume(); resolve(); }
+                );
+                req.on('error', reject);
+                req.end();
+            }),
+            (err) => err?.stage === 'tls-handshake'
+        );
+        assert.ok(Date.now() - t0 < 2000, 'pre-TLS close must reject promptly rather than waiting for handshake timeout');
+    } finally {
+        srv.closeAllConnections?.();
+        await new Promise((resolve) => srv.close(resolve));
+        await new Promise((resolve) => closer.close(resolve));
+    }
+});

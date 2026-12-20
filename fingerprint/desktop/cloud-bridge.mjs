@@ -412,8 +412,18 @@ export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256
             handshakeTimer = setTimeout(onHandshakeTimeout, effectiveTimeoutMs);
             handshakeTimer.unref?.();
         }
+        const onPreConnectClose = () => {
+            clearHandshakeTimer();
+            if (!settled) {
+                const closeErr = Object.assign(
+                    new Error('TLS socket closed before handshake completed'),
+                    { code: 'ECONNRESET', stage: 'tls-handshake' }
+                );
+                onPreConnectError(closeErr);
+            }
+        };
         sock.once('error', onPreConnectError);
-        sock.once('close', clearHandshakeTimer);
+        sock.once('close', onPreConnectClose);
         sock.once('secureConnect', () => {
             if (settled) return;
             clearHandshakeTimer();
@@ -426,6 +436,7 @@ export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256
             }
             settled = true;
             sock.off('error', onPreConnectError);
+            sock.off('close', onPreConnectClose);
             if (typeof oncreate === 'function') {
                 oncreate(null, sock);
             }
@@ -466,13 +477,20 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
             path: '/api/health',
             method: 'GET',
             timeout: effectiveTimeoutMs,
-            headers: { Accept: 'application/json' }
+            // Send Connection: keep-alive so the server does not send an immediate FIN
+            // right after the response (which macOS TUN proxies like Shadowrocket can
+            // turn into premature EOF / socket hang up before delivering the last TLS record).
+            // The local per-request agent (keepAlive: false) still closes cleanly from the
+            // client side once the full response has been read.
+            headers: { Accept: 'application/json', Connection: 'keep-alive' }
         };
         if (isHttps) {
             opts.rejectUnauthorized = false;
             opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
                 timeoutMs: effectiveTimeoutMs
             });
+        } else {
+            opts.agent = new http.Agent({ keepAlive: false });
         }
 
         const req = mod.request(opts, (res) => {
@@ -661,6 +679,7 @@ export async function requestCloudGatewayBinary(
         Accept: accept,
         Host: parsed.host,
         Origin: parsed.origin,
+        Connection: 'keep-alive',
         ...extraHeaders
     };
     if (cookie) {
@@ -905,6 +924,7 @@ export async function streamCloudGatewayRequest(
         Accept: accept,
         Host: parsed.host,
         Origin: parsed.origin,
+        Connection: 'keep-alive',
         ...extraHeaders
     };
     if (cookie) {
@@ -1283,6 +1303,9 @@ export function proxyCloudHttpRequest(
     delete outHeaders['accept-encoding']; // Keep uncompressed for safe HTML path rewriting
     outHeaders['host'] = parsedTarget.host;
     outHeaders['origin'] = parsedTarget.origin;
+    if (!outHeaders['upgrade']) {
+        outHeaders['connection'] = 'keep-alive';
+    }
     if (outHeaders['referer']) {
         outHeaders['referer'] = `${parsedTarget.origin}${upstreamPath}`;
     }

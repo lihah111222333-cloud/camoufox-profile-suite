@@ -130,6 +130,10 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
         timeout: timeoutMs,
         headers: {
             Accept: 'application/json',
+            // Avoid server-initiated immediate TCP FIN after response write, which
+            // macOS TUN proxies (e.g. Shadowrocket MacPacketTunnel) can drop before
+            // flushing the final TLS application-data record (causing socket hang up).
+            Connection: 'keep-alive',
             ...headers
         }
     };
@@ -139,6 +143,8 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
         // strict SHA-256 certificate pinning; when empty (e.g. custom self-signed gateway such as
         // vpn1 without an explicit pin) it still allows self-signed cloud gateway certs cleanly.
         opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp, { timeoutMs });
+    } else {
+        opts.agent = new http.Agent({ keepAlive: false });
     }
     return { opts, transport: isHttps ? https : http };
 }
