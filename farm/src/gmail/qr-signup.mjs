@@ -201,7 +201,13 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
     await pause();
     log('生日/性别已填，下一步');
     await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
-    await waitStage(page, 'birthday', 15000);
+    const afterBirthday = await waitStage(page, 'birthday', 15000);
+    if (!afterBirthday) {
+        const pth = await page.evaluate(() => location.pathname).catch(() => '');
+        const btxt = await page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
+        log('生日后未进入下一阶段: path=' + pth + ' | ' + btxt);
+        try { await page.screenshot({ path: '/tmp/signup-after-birthday-' + Date.now() + '.png' }); } catch { /* ignore */ }
+    }
     await pause();
 
     let st = await domStage(page);

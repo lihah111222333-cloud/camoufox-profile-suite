@@ -235,7 +235,7 @@ async function acquireVaultResources(uniqKeys, opts = {}) {
   }
 
   const safeTtlMs = Math.max(1000, Number(opts.ttlMs) || 10 * 60 * 1000);
-  const ttlSec = Math.max(1, Math.ceil(safeTtlMs / 1000));
+  const ttlSec = Math.min(3600, Math.max(1, Math.ceil(safeTtlMs / 1000)));
   const safeWaitMs = Math.max(0, Number(opts.waitMs) || 0);
   const started = Date.now();
 

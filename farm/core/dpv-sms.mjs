@@ -71,7 +71,13 @@ export async function captureSmsTarget(page, url, opts = {}) {
             if (await btn.count().catch(() => 0)) { found = true; break; }
             await page.waitForTimeout(1500);
         }
-        if (!found) { log('dpv: 30 秒内没等到 Send SMS 按钮'); return null; }
+        if (!found) {
+            const pth = await page.evaluate(() => location.pathname).catch(() => '');
+            const btxt = await page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 300)).catch(() => '');
+            log('dpv: 30 秒内没等到 Send SMS 按钮 | path=' + pth + ' | ' + btxt);
+            try { await page.screenshot({ path: '/tmp/dpv-no-target-' + Date.now() + '.png' }); } catch { /* ignore */ }
+            return null;
+        }
         await btn.click({ noWaitAfter: true }).catch(() => {});
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline && !hit) await page.waitForTimeout(500);

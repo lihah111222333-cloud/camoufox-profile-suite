@@ -251,6 +251,12 @@ export async function handleGoogleVerifyChallenge(page, { log = () => {}, timeou
             }
         }
         if (st.grid) {
+            if (/^(1|true|yes)$/i.test(String(process.env.SKIP_ON_CAPTCHA_GRID || ''))) {
+                log('[captcha-skip] 九宫格验证出现，按配置跳过本账号: ' + (st.path || ''));
+                const eSkip = new Error('CAPTCHA_GRID_SKIP: ' + String(st.path || 'captcha-grid'));
+                eSkip.code = 'CAPTCHA_GRID_SKIP';
+                throw eSkip;
+            }
             const okGrid = await waitForHumanGrid(page, log, timeoutMs);
             if (!okGrid) return false;
             continue;

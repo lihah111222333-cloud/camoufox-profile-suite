@@ -349,7 +349,7 @@ async function collectRollingExitIpAccountSets({ refreshDeviceUsage = false, now
       }
       if (added) log('服务端补充同 IP 账号 ' + added + ' 个（窗口 ' + ipWindowHours + 'h）');
       if (refreshDeviceUsage) {
-        const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));
+        const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
         const du = await curlJson(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000', 20);
         if (du && Array.isArray(du.items)) {
           serverSmsDeviceUsage = new Map();
@@ -391,7 +391,7 @@ async function collectRollingExitIpAccountSets({ refreshDeviceUsage = false, now
         }
         if (refreshDeviceUsage && typeof vaultClient.listPhoneUsage === 'function') {
           try {
-            const devWinHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 168) || 168));
+            const devWinHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 24) || 24));
             const devCutoff = nowMs - devWinHours * 3600 * 1000;
             const puRes = await vaultClient.listPhoneUsage();
             const puItems = Array.isArray(puRes) ? puRes : (Array.isArray(puRes?.items) ? puRes.items : []);
@@ -488,10 +488,9 @@ async function provisionExits(want = 3) {
     // 所以越南优先；其他国家只作为兜底候选。
     let ctry = '', org = '', city = '', region = '';
     try {
-      const info = await curlJson('https://ipinfo.io/' + ip + '/json', 10);
-      ctry = String((info && info.country) || '').toUpperCase();
-      // 运营商和城市跟着出口一起落账：以后判断「地址漂了还能不能用」靠的是它们，不是 IP 本身
-      org = String((info && info.org) || ''); city = String((info && info.city) || ''); region = String((info && info.region) || '');
+      const info = (await AP.exitMeta(ip, { timeoutSec: 10 })) || {};
+      ctry = String(info.country || '').toUpperCase();
+      org = String(info.org || ''); city = String(info.city || ''); region = String(info.region || '');
     } catch { /* 忽略 */ }
     const locks = await L.acquireResources([L.lockKeys.tunnel(t.sn), L.lockKeys.exitIp(ip)], {
       ttlMs: 2 * 60 * 60 * 1000,
@@ -632,19 +631,20 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   // 有 phone-edge 发送记录即可；delivered 只是一个任务终态，不代表没有它就不能用。
   await ensureEdge();
   const recent = await curlJson(EDGE + '/api/v1/sms/tasks?limit=300', 30);
+  const devWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 24) || 24));
+  const devVerifyLimit = Math.max(1, Number(process.env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
+  const devCutoff = Date.now() - devWindowHours * 3600 * 1000;
   const badDevs = new Set(), sentDevs = new Set();
   const usageCount = new Map();
   for (const t of (recent?.items || recent?.tasks || [])) {
     const key = t.device_number || t.sys_device_uid;
     if (!key) continue;
-    usageCount.set(String(key), (usageCount.get(String(key)) || 0) + 1);
+    const tsT = Date.parse(String(t.created_at || ''));
+    if (!Number.isFinite(tsT) || tsT >= devCutoff) usageCount.set(String(key), (usageCount.get(String(key)) || 0) + 1);
     sentDevs.add(key);
     const rm = String(t.result_message || '');
     if (/smc_unreachable|not_transmitted|bridge_timeout|device_no_sim/.test(rm)) badDevs.add(key);
   }
-  const devWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 168) || 168));
-  const devVerifyLimit = Math.max(1, Number(process.env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
-  const devCutoff = Date.now() - devWindowHours * 3600 * 1000;
   const verified7d = new Map();
   const quota7d = new Set();
   try {
@@ -653,14 +653,18 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
       try {
         const j = JSON.parse(line);
         const dKey = String(j.device || j.device_id || '').trim();
-        if (j.kind === 'send' && dKey) usageCount.set(dKey, (usageCount.get(dKey) || 0) + 1);
         const ts = Date.parse(j.ts || '');
-        if (dKey && (!Number.isFinite(ts) || ts >= devCutoff)) {
+        const inWin = !Number.isFinite(ts) || ts >= devCutoff;
+        if (dKey && inWin) {
+          if (j.kind === 'send') usageCount.set(dKey, (usageCount.get(dKey) || 0) + 1);
           if (j.result === 'device-quota' || j.kind === 'quota') quota7d.add(dKey);
-          if (/smc_unreachable|device_no_sim|not_transmitted/i.test(String(j.result || ''))) { const tsS = Date.parse(j.ts || ''); const cdH = Number(process.env.SMS_SMC_COOLDOWN_H || 72) || 72; if (!Number.isFinite(tsS) || Date.now() - tsS < cdH * 3600 * 1000) { badDevs.add(dKey); if (j.sim) badDevs.add(String(j.sim)); } }
           if (j.result === 'page-advanced' || j.result === 'delivered' || j.kind === 'page_advanced') {
             verified7d.set(dKey, (verified7d.get(dKey) || 0) + 1);
           }
+        }
+        if (dKey && /smc_unreachable|device_no_sim|not_transmitted/i.test(String(j.result || ''))) {
+          const cdH = Number(process.env.SMS_SMC_COOLDOWN_H || 72) || 72;
+          if (!Number.isFinite(ts) || Date.now() - ts < cdH * 3600 * 1000) badDevs.add(dKey);
         }
       } catch { /* ignore */ }
     }
@@ -687,8 +691,8 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   // 然后在符合条件的池子里随机打散，避免反复打同一批卡。
   let exitCountry = process.env.EXIT_COUNTRY || '';
   if (!exitCountry && exitIp) {
-    const info = await curlJson('https://ipinfo.io/' + exitIp + '/json', 12);
-    exitCountry = String((info && info.country) || '').toUpperCase();
+    const info = (await AP.exitMeta(exitIp, { timeoutSec: 12 })) || {};
+    exitCountry = String(info.country || '').toUpperCase();
     log('[' + label + '] 出口 ' + exitIp + ' 国家=' + (exitCountry || '未知'));
   }
   const devKey = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
@@ -842,6 +846,11 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         return { ok: false, reason: 'delivered-not-advanced', delivered: true, number: target.number, sn, taskStatus: st };
       }
       log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
+      // 超时后等任务终态并回查：把真实的 smc_unreachable / device_no_sim 写回 phone-usage，72h 冷却才生效
+      try {
+        const tEnd = await D.waitSmsResult(EDGE, r.data.task_id || r.data.id, { timeoutMs: 25000, stepMs: 2000 }).catch(() => null);
+        if (tEnd) { st = tEnd.status || st; failMsg = String(tEnd.result_message || failMsg || ''); }
+      } catch { /* ignore */ }
       const badKind = /smc_unreachable/i.test(failMsg) ? 'smc_unreachable' : /device_no_sim/i.test(failMsg) ? 'device_no_sim' : /not_transmitted/i.test(failMsg) ? 'not_transmitted' : '';
       if (badKind) { try { badDevs.add(devKey(dev)); if (dev.sim_phone_number) badDevs.add(String(dev.sim_phone_number)); } catch { /* ignore */ } }
       recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: st === 'failed' ? (badKind || 'failed') : 'timeout', failReason: badKind || undefined });
@@ -1704,7 +1713,7 @@ for (let i = 0; i < N; i += 1) {
     r = await runOne(i + 1, exit);
     if (r && r.ok) done += 1;
     log('进度 ' + done + '/' + N);
-  } catch (e) { errMsg = String(e && e.message || e).slice(0, 300); log('#' + (i + 1) + ' 失败: ' + String(e && e.message || e).slice(0, 140)); }
+  } catch (e) { errMsg = String(e && e.message || e).slice(0, 300); if (/CAPTCHA_GRID_SKIP/.test(errMsg)) { log('#' + (i + 1) + ' 九宫格人工验证 → 跳过本账号并记录'); } else { log('#' + (i + 1) + ' 失败: ' + String(e && e.message || e).slice(0, 140)); } }
   await finishActiveSignupTracker(Boolean(r && r.ok), (r && (r.reason || r.note)) || errMsg || 'failed');
   await L.releaseResources(exit.locks);
   exit.locks = [];

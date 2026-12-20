@@ -11,6 +11,9 @@
  *   3) 短信判定：delivered 或「桌面页面推进」任一成立即算成功（sent 也可能已送达）
  */
 import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import { resolveFarmStateFile } from './state-dir.mjs';
+function recordCaptchaSkip(email, stage, message) { try { const f = resolveFarmStateFile('captcha-skipped.jsonl'); fs.appendFileSync(f, JSON.stringify({ ts: new Date().toISOString(), email: String(email || '').toLowerCase(), stage, reason: 'captcha-grid', message: String(message || '').slice(0, 200) }) + '\n', { mode: 0o600 }); } catch { /* ignore */ } }
 import { createCloudphone } from './cloudphone.mjs';
 import { readPhoneUsage, isPhoneBlocked } from './phone-dedupe.mjs';
 
@@ -157,7 +160,7 @@ export async function finishSignup(page, { log = () => {}, maxSteps = 12, email 
                 const F2 = await import('./gmail-2fa.mjs');
                 const okIpp = await F2.handleGoogleVerifyChallenge(page, { log, password });
                 log('finishSignup ipp/consent 处理结果: ' + okIpp);
-            } catch (e) { log('finishSignup ipp/consent 处理异常: ' + String(e?.message || e).slice(0, 120)); }
+            } catch (e) { log('finishSignup ipp/consent 处理异常: ' + String(e?.message || e).slice(0, 120)); if (/CAPTCHA_GRID_SKIP/.test(String(e?.message || e))) { recordCaptchaSkip(email, 'ipp-consent', e.message); throw e; } }
             await page.waitForTimeout(3000);
             continue;
         }
@@ -167,7 +170,7 @@ export async function finishSignup(page, { log = () => {}, maxSteps = 12, email 
                 const F2 = await import('./gmail-2fa.mjs');
                 const okCaptcha = await F2.handleGoogleVerifyChallenge(page, { log, password });
                 log('finishSignup reCAPTCHA 处理结果: ' + okCaptcha);
-            } catch (e) { log('finishSignup reCAPTCHA 处理异常: ' + String(e?.message || e).slice(0, 120)); }
+            } catch (e) { log('finishSignup reCAPTCHA 处理异常: ' + String(e?.message || e).slice(0, 120)); if (/CAPTCHA_GRID_SKIP/.test(String(e?.message || e))) { recordCaptchaSkip(email, 'signup-recaptcha', e.message); throw e; } }
             await page.waitForTimeout(3000);
             continue;
         }
