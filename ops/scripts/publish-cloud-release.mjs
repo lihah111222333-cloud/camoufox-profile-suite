@@ -314,7 +314,29 @@ export function isCloudPatchPath(rel) {
     return CLOUD_PATCH_PREFIXES.some((prefix) => clean === prefix.slice(0, -1) || clean.startsWith(prefix));
 }
 
-export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = '' } = {}) {
+// An on-host patch can omit dependencies only when the deployed bytes match
+// the checked staging tree. Never turn an unexpected difference into an upload.
+function selectPatchFiles(files, stageDir, { liveRoot, include }) {
+    if (!Array.isArray(include) || !include.length) throw new Error('Empty cloud patch selection');
+    const root = fs.realpathSync(liveRoot);
+    const requested = new Set(include);
+    const selected = [];
+    for (const rel of files) {
+        if (requested.delete(rel)) {
+            selected.push(rel);
+            continue;
+        }
+        const live = path.join(root, rel);
+        if (!fs.existsSync(live) || fs.realpathSync(live) !== live || !fs.statSync(live).isFile()
+            || !fs.readFileSync(live).equals(fs.readFileSync(path.join(stageDir, rel)))) {
+            throw new Error(`Cloud patch dependency missing or different: ${rel}`);
+        }
+    }
+    if (requested.size) throw new Error(`Cloud patch file not staged: ${[...requested].join(', ')}`);
+    return selected;
+}
+
+export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = '', patch = null } = {}) {
     const entries = collectReleaseEntries(repoRoot);
     if (entries.length === 0) {
         throw new Error('No allowlisted release files found to package');
@@ -324,8 +346,6 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
             throw new Error(`Release entry outside cloud updater allowlist: ${entry.dst} (source: ${entry.src})`);
         }
     }
-    const files = entries.map((entry) => entry.dst);
-
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-publish-release-'));
     const stageDir = path.join(tmpDir, 'stage');
     const listPath = path.join(tmpDir, 'files.txt');
@@ -373,6 +393,8 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
         if (missingImports.length > 0) {
             throw new Error(`Cloud release tarball failed static import completeness preflight:\n  - ${missingImports.join('\n  - ')}`);
         }
+        const staged = entries.map((entry) => entry.dst);
+        const files = patch ? selectPatchFiles(staged, stageDir, patch) : staged;
         fs.mkdirSync(path.dirname(tarPath), { recursive: true });
         fs.writeFileSync(listPath, `${files.join('\n')}\n`, 'utf8');
         execFileSync(
@@ -503,6 +525,9 @@ async function pollHealth(serverUrl, { expectedVersion, insecure, timeoutMs = 60
 }
 
 export async function publishRelease(opts, repoRoot = DEFAULT_REPO_ROOT) {
+    if (opts.patch && !opts.dryRun && !['127.0.0.1', '[::1]'].includes(new URL(opts.server).hostname)) {
+        throw new Error('Cloud patches require the local gateway on the deployment host');
+    }
     if (opts.remoteBuild) {
         const remoteOps = path.join(repoRoot, 'ops', 'scripts', 'remote-ops.mjs');
         console.log('[publish-release] Running incremental remote UI build on TP5...');
@@ -525,7 +550,7 @@ export async function publishRelease(opts, repoRoot = DEFAULT_REPO_ROOT) {
     }
 
     console.log('[publish-release] Packaging allowlisted release files...');
-    const pkg = buildReleaseTarball(repoRoot, { outPath: opts.out });
+    const pkg = buildReleaseTarball(repoRoot, { outPath: opts.out, patch: opts.patch });
     console.log(`[publish-release] Version: ${pkg.version} | Files: ${pkg.fileCount} | Size: ${(pkg.size / 1024).toFixed(1)} KB`);
     console.log(`[publish-release] SHA-256: ${pkg.sha256}`);
     if (pkg.savedPath) {

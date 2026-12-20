@@ -7,7 +7,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { createCloudUpdater } from '../cloud-server/updater.mjs';
-import { buildReleaseTarball, collectReleaseFiles } from '../scripts/publish-cloud-release.mjs';
+import { buildReleaseTarball, collectReleaseFiles, publishRelease } from '../scripts/publish-cloud-release.mjs';
 
 function makeTarHeader(name, size, typeFlag = '0', linkName = '') {
     const header = Buffer.alloc(512, 0);
@@ -479,6 +479,38 @@ test('publish-cloud-release CLI packager excludes cloud-server/data/ and produce
         fs.rmSync(srcRoot, { recursive: true, force: true });
         fs.rmSync(targetRoot, { recursive: true, force: true });
     }
+});
+
+test('on-host patch validates all imports and omits only identical dependencies', async (t) => {
+    const src = createMockAppRoot();
+    const liveRoot = createMockAppRoot();
+    t.after(() => {
+        for (const dir of [src, liveRoot]) fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const include = ['desktop/server.mjs'];
+    const patch = { liveRoot, include };
+    const file = 'shared/settings.mjs';
+    const source = "import '../shared/settings.mjs';\n";
+    fs.writeFileSync(path.join(src, include[0]), source);
+    const build = () => buildReleaseTarball(src, { patch });
+    assert.throws(build, /static import completeness/);
+    fs.writeFileSync(path.join(src, file), 'export default true;\n');
+    assert.throws(build, /dependency missing or different/);
+    fs.writeFileSync(path.join(liveRoot, file), 'export default false;\n');
+    assert.throws(build, /dependency missing or different/);
+    fs.copyFileSync(path.join(src, file), path.join(liveRoot, file));
+    assert.throws(() => buildReleaseTarball(src, { patch: { liveRoot, include: [] } }), /Empty cloud patch/);
+    assert.throws(() => buildReleaseTarball(src, { patch: { liveRoot, include: [...include, '.env'] } }), /not staged/);
+    await assert.rejects(publishRelease({ patch, server: 'https://remote.invalid' }, src), /local gateway/);
+
+    const pkg = build();
+    assert.deepEqual(pkg.files, include);
+    const updater = createCloudUpdater({ appRoot: liveRoot, restartHook: () => {} });
+    const applied = await updater.applyTarballBuffer(pkg.buffer, { sha256: pkg.sha256 });
+    assert.equal(applied.fileCount, 1);
+    assert.deepEqual(applied.changedFiles, include);
+    assert.equal(fs.readFileSync(path.join(liveRoot, include[0]), 'utf8'), source);
+    assert.ok(buildReleaseTarball(src).files.includes(file));
 });
 
 test('regression: multi-platform universal hot-patch overwrite synchronizes SHA-256 across all platform slots', () => {

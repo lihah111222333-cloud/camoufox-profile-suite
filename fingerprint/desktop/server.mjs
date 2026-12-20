@@ -28353,6 +28353,11 @@ const server = http.createServer(async (req, res) => {
             if (!method || typeof method !== 'string') {
                 throw new RpcError(400, 'Missing RPC method name.');
             }
+            // Apply to rejected requests too. sendJson sets no-store and the
+            // standard JSON security headers on both success and error paths.
+            if (method.startsWith('accounts_')) {
+                res.setHeader('Pragma', 'no-cache');
+            }
             const desktopOrigin = `http://127.0.0.1:${getBoundServerPort()}`;
             const desktopPage = req.headers.origin === desktopOrigin && req.headers.referer === `${desktopOrigin}/`;
             if (desktopPage && (method === 'check_update' || method === 'install_update')) {
@@ -28381,9 +28386,7 @@ const server = http.createServer(async (req, res) => {
                 }
             }
             if (
-                method === 'accounts_secret_reveal'
-                || method === 'accounts_vault_config'
-                || method === 'vault_session_stop'
+                method === 'vault_session_stop'
                 || method === 'vault_proxy_probe'
                 || method === 'vault_proxy_rotate'
                 || method === 'account_grants_rotate_proxy'

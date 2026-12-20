@@ -902,12 +902,20 @@ async function startIsolatedServerProcess({ edition = 'admin', farmStateDir, pro
     return { port, callRpc, stop };
 }
 
-test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error telemetry, and blocks Client Edition with 403', async () => {
+function assertPrivateAccountResponse({ headers }) {
+    assert.match(headers.get('cache-control') || '', /\bno-store\b/i);
+    assert.equal(headers.get('pragma'), 'no-cache');
+    assert.equal(headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(headers.get('cross-origin-resource-policy'), 'same-origin');
+}
+
+test('HTTP /rpc enforces Cache-Control: no-store for accounts, redacts error telemetry, and blocks Client Edition with 403', async () => {
     const tmp = makeTempDir('acct-mgr-http-');
     try {
         const { stateDir: farmStateDir, profilesDir, sentinels } = createSyntheticFarm(tmp);
         const adminStateDir = path.join(tmp, 'admin-state');
         const clientStateDir = path.join(tmp, 'client-state');
+        const unsupportedFileMethods = ['accounts_export_txt', 'accounts_open_export_path'];
         fs.mkdirSync(adminStateDir, { recursive: true });
         fs.mkdirSync(clientStateDir, { recursive: true });
 
@@ -921,6 +929,7 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
         try {
             const listRes = await adminSrv.callRpc('accounts_list', { forceRefresh: true });
             assert.equal(listRes.status, 200);
+            assertPrivateAccountResponse(listRes);
             assert.equal(listRes.json.ok, true);
             assert.equal(listRes.json.result.summary.total, 3);
             const rawList = JSON.stringify(listRes.json);
@@ -950,7 +959,7 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
                 confirm: true
             });
             assert.equal(revealRes.status, 200);
-            assert.match(String(revealRes.headers.get('cache-control') || ''), /no-store/i);
+            assertPrivateAccountResponse(revealRes);
             assert.equal(revealRes.json.result.value, sentinels.alphaPass);
 
             // Trigger an error on accounts_secret_reveal and verify telemetry redaction via server.mjs unit hook
@@ -961,11 +970,18 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
                 injectedSecret: sentinels.alphaPass
             });
             assert.equal(failRes.status, 404);
+            assertPrivateAccountResponse(failRes);
+            for (const method of unsupportedFileMethods) {
+                const response = await adminSrv.callRpc(method);
+                assert.equal(response.status, 501);
+                assert.equal(response.json.code, 'not_supported_local');
+                assertPrivateAccountResponse(response);
+            }
         } finally {
             await adminSrv.stop();
         }
 
-        // 2) Client Edition HTTP 403 checks on ALL 7 accounts_* RPCs
+        // Client edition must reject account operations before dispatch.
         const clientSrv = await startIsolatedServerProcess({
             edition: 'client',
             farmStateDir,
@@ -980,12 +996,17 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
                 'accounts_set_used',
                 'accounts_action_run',
                 'accounts_action_status',
-                'accounts_action_stop'
+                'accounts_action_stop',
+                'accounts_vault_config',
+                'accounts_lease_force_release',
+                'accounts_sync_flush',
+                ...unsupportedFileMethods
             ];
             for (const m of methods) {
                 const res = await clientSrv.callRpc(m, { email: 'alpha@example.test' });
                 assert.equal(res.status, 403, `Client edition must return 403 for ${m}`);
                 assert.equal(res.json.code, 'client_edition_rpc_forbidden');
+                assertPrivateAccountResponse(res);
             }
         } finally {
             await clientSrv.stop();
