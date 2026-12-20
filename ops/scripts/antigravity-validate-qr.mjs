@@ -40,6 +40,7 @@ const { resolveFarmStateFile, resolveAccountProfilesDir } = await import(ROOT + 
 const { withVaultAccountSession, isVaultServerMode } = await import(ROOT + '/farm/core/vault-session.mjs');
 const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
 const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
 
 const PHONE_USAGE_FILE = String(process.env.PHONE_USAGE_FILE || '').trim()
@@ -513,7 +514,7 @@ try {
                 let B = null;
                 let target = null;
                 for (let attempt = 1; attempt <= 2 && !target; attempt += 1) {
-                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P_B, headless: false });
+                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P_B, headless: resolveDefaultHeadless() });
                     try {
                         const pb = await B.getPage();
                         target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('[B] ' + m) });

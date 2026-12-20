@@ -68,7 +68,7 @@ if (exitSn) {
 }
 if (process.env.NO_EXIT_PROXY !== '1' && !entry) { console.error('取不到绑定出口，停止（避免用本机 IP 触发风控）'); process.exit(5); }
 const proxy = process.env.NO_EXIT_PROXY === '1' ? null : entry.replace('socks5h://', 'socks5://');
-const P = { headless: false, humanize: true, os: 'windows', window: [1360, 900] }; // 窗口尺寸与 antigravity-rt.mjs 一致：本机显示器宽 1728，默认窗口 2560 起不来（2026-12-13 实测 exit 4）
+const P = { humanize: true, os: 'windows', window: [1360, 900] }; // 窗口尺寸与 antigravity-rt.mjs 一致：本机显示器宽 1728，默认窗口 2560 起不来（2026-12-13 实测 exit 4）
 let out;
 try {
     out = await AP.openAccountBrowser({

@@ -711,6 +711,18 @@ test('buildCamoufoxLaunchOptions: --locale country uses country metadata locale 
     assert.equal('timezone_id' in optsByCountry, false);
     assert.equal(optsByCountry.headless, false);
 
+    const optsVirtual = buildCamoufoxLaunchOptions({
+        os: 'windows',
+        headless: 'virtual'
+    });
+    assert.equal(optsVirtual.headless, 'virtual');
+
+    const optsVirtualGpu = buildCamoufoxLaunchOptions({
+        os: 'windows',
+        headless: 'virtual-gpu'
+    });
+    assert.equal(optsVirtualGpu.headless, 'virtual-gpu');
+
     // Also supports explicit countryLocale parameter
     const optsByCountryLocale = buildCamoufoxLaunchOptions({
         locale: 'country',
@@ -759,6 +771,13 @@ test('parseArgs parses --locale properly, supports BATCH_LOCALE, and never swall
     const missingCountry = parseArgs(['--country', '--locale', 'vi-VN'], {});
     assert.equal(missingCountry.country, '');
     assert.equal(missingCountry.locale, 'vi-VN');
+
+    // --headless supports virtual / virtual-gpu / boolean forms without swallowing next --flag
+    assert.equal(parseArgs(['--headless', 'virtual', '--count', '2'], {}).headless, 'virtual');
+    assert.equal(parseArgs(['--headless=virtual-gpu'], {}).headless, 'virtual-gpu');
+    assert.equal(parseArgs(['--headless', '--count', '4'], {}).headless, true);
+    assert.equal(parseArgs(['--headless', '--count', '4'], {}).count, 4);
+    assert.equal(parseArgs(['--headful'], {}).headless, false);
 });
 
 // ===========================================================================

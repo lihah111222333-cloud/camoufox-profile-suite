@@ -224,12 +224,8 @@ async function syncDeviceSnapshotToVault(email, deviceId) {
 const N = Number(process.env.BATCH_N || 1);
 const PROXY_PORT = Number(process.env.BATCH_PROXY_PORT || 8888);
 const PROBE_PORT = Number(process.env.BATCH_PROBE_PORT || 8899);
-const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
-const rawBHeadless = process.env.BATCH_B_HEADLESS;
-const B_HEADLESS = rawBHeadless === undefined ? resolveDefaultHeadless()
-  : /^(1|true|yes)$/i.test(String(rawBHeadless)) ? true
-  : /^(0|false|no)$/i.test(String(rawBHeadless)) ? false
-  : resolveDefaultHeadless();
+const { resolveDefaultHeadless, parseHeadlessMode } = await import(ROOT + '/farm/core/env-matrix.js');
+const B_HEADLESS = parseHeadlessMode(process.env.BATCH_B_HEADLESS) ?? resolveDefaultHeadless();
 const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 150000);
 const MAX_SMS_DEVICES = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2));
 const MAX_QR_ROUNDS = Math.max(1, Number(process.env.VERIFY_MAX_QR_ROUNDS || 5));

@@ -26,6 +26,7 @@ import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { parseHeadlessMode } from '../core/env-matrix.js';
 import {
     createEdgeClient,
     extractVerificationCode,
@@ -124,7 +125,16 @@ function parseArgs(argv, env = process.env) {
         else if (k === '--country' || k === '-c') { const v = valueOf(i); if (v !== undefined) { a.country = String(v).toUpperCase(); i++; } }
         else if (k === '--concurrency' || k === '-j') { const v = valueOf(i); if (v !== undefined) { a.concurrency = Math.max(1, Number(v) || 1); i++; } }
         else if (k === '--headful' || k === '--headed') a.headless = false;
-        else if (k === '--headless') a.headless = true;
+        else if (k === '--headless') {
+            const v = valueOf(i);
+            const parsed = parseHeadlessMode(v);
+            if (parsed !== undefined) { a.headless = parsed; i++; }
+            else { a.headless = true; }
+        }
+        else if (k.startsWith('--headless=')) {
+            const parsed = parseHeadlessMode(k.slice('--headless='.length));
+            if (parsed !== undefined) a.headless = parsed;
+        }
         else if (k === '--manual') a.manual = true;
         else if (k === '--dry-run') a.dryRun = true;
         else if (k === '--output' || k === '-o') { const v = valueOf(i); if (v !== undefined) { a.output = String(v); i++; } }
@@ -672,9 +682,10 @@ function buildCamoufoxLaunchOptions({
         firefoxUserPrefs['network.proxy.failover_direct'] = false;
         firefoxUserPrefs['network.trr.mode'] = 5;
     }
+    const normalizedHeadless = parseHeadlessMode(headless) ?? Boolean(headless);
     const opts = {
         os: targetOs || 'windows',
-        headless: Boolean(headless),
+        headless: normalizedHeadless,
         i_know_what_im_doing: true,
         geoip: false,
         locale: localeList,
@@ -720,7 +731,7 @@ async function launchBrowser({ os: targetOs = 'windows', proxy, locale = 'en-US'
             throw Object.assign(new Error('未找到 Chrome，用 --chrome <path> 指定'), { code: 'browser_no_chrome' });
         }
         const launchOpts = {
-            headless,
+            headless: headless === true,
             executablePath,
             args: [
                 '--disable-blink-features=AutomationControlled',

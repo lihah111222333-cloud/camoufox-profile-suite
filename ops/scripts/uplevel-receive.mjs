@@ -12,6 +12,7 @@ const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s='';
 const S = await import(ROOT + '/ops/scripts/sms-status.mjs');
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
 const profileId = AP.profileIdForAccount(EMAIL);
 const statePath = path.join(process.env.HOME, '.local/state/gmail-account-creator/profiles', profileId, 'storage-state.json');
 
@@ -25,7 +26,7 @@ const lease = await S.allocateNumber(COUNTRY, 900);
 if (!lease || !lease.phone) { log('取号失败: ' + JSON.stringify(lease).slice(0, 120)); process.exit(1); }
 log('   拿到号码 ' + lease.phone + '（device_id=' + lease.device_id + '，到期 ' + lease.expires_at + '）');
 
-const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1280, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, headless: resolveDefaultHeadless(), window: [1280, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
 const A = await createAndStartProfile(profileId, entry.replace('socks5h://','socks5://'), P);
 let ok = false;
 try {

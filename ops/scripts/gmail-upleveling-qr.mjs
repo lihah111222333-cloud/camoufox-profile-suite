@@ -30,6 +30,7 @@ const ST = await import(ROOT + '/farm/core/signup-tracker.mjs');
 const L = await import(ROOT + '/farm/core/resource-lock.mjs');
 const { resolveFarmStateFile } = await import(ROOT + '/farm/core/state-dir.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
 
 const LEDGER_FILE = resolveFarmStateFile('accounts-qr.jsonl');
 const PHONE_USAGE_FILE = String(process.env.PHONE_USAGE_FILE || '').trim()
@@ -337,7 +338,7 @@ try {
   log('二维码已解出，准备用 B 浏览器打开');
   let target = null;
   for (let attempt = 1; attempt <= 2 && !target; attempt += 1) {
-    B = await createAndStartProfile('gmailupqrB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P, headless: true });
+    B = await createAndStartProfile('gmailupqrB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P, headless: resolveDefaultHeadless() });
     try {
       const pb = await B.getPage();
       target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('[B] ' + m) });

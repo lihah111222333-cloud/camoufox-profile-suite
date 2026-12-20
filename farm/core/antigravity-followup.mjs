@@ -10,6 +10,7 @@ const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
 const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const PD = await import(ROOT + '/farm/core/phone-dedupe.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
 const SD = await import(ROOT + '/farm/core/state-dir.mjs');
 const VO = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const L = await import(ROOT + '/farm/core/resource-lock.mjs');
@@ -299,7 +300,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
     log('AF 二维码已解出，准备 B 打开');
     let B = null;
     try {
-      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, headless: false });
+      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, headless: resolveDefaultHeadless() });
       const pb = await B.getPage();
       const target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('AF [B] ' + m) });
       if (!target) throw new Error('AF B 没有抓到目标号码/正文');

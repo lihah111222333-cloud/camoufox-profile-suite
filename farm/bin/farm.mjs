@@ -15,6 +15,7 @@ import { listTargets, listSkus } from '../core/registry.js';
 import { runFarm, buildPlan, validateTargets } from '../core/runner.js';
 import { EmailPool } from '../core/email-pool.js';
 import { ProxyPool } from '../core/proxy-pool.js';
+import { parseHeadlessMode } from '../core/env-matrix.js';
 
 function loadProxyList(args) {
     const proxies = [];
@@ -161,8 +162,9 @@ async function cmdContract(args) {
 
 function resolveCliHeadless(args) {
     if (!args) return undefined;
-    if (args.headless === true || args.headless === 'true' || args.headless === '1') return true;
-    if (args.headful === true || args.headed === true || args.headless === 'false' || args.headless === '0') return false;
+    const parsed = parseHeadlessMode(args.headless);
+    if (parsed !== undefined) return parsed;
+    if (args.headful === true || args.headed === true) return false;
     return undefined;
 }
 

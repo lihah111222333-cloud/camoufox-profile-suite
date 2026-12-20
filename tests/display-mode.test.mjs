@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { resolveHeadlessMode } from '../fingerprint/src/camoufox/display-mode.js';
+import { parseHeadlessMode as parseFarmHeadlessMode, resolveDefaultHeadless } from '../farm/core/env-matrix.js';
 import { installPersistentHostGpuCache } from '../fingerprint/src/camoufox/host-gpu-cache.js';
 import { buildCoherentBfpGeometry } from '../fingerprint/src/camoufox/launch-profile-builder.js';
 
@@ -62,4 +63,37 @@ test('only identical display modes share an in-flight or cached GPU probe', asyn
     assert.deepEqual(await Promise.all([...modes, ...modes].map(read)), [...expected, ...expected]);
     assert.deepEqual(await Promise.all(modes.map(read)), expected);
     assert.deepEqual(probes, modes);
+});
+
+test('farm resolveDefaultHeadless shares display-mode parsing including virtual-gpu and whitespace DISPLAY', () => {
+    assert.equal(parseFarmHeadlessMode('virtual'), 'virtual');
+    assert.equal(parseFarmHeadlessMode('virtual-gpu'), 'virtual-gpu');
+    assert.equal(parseFarmHeadlessMode('bogus'), undefined);
+    assert.equal(resolveDefaultHeadless('virtual-gpu', { DISPLAY: ':0' }, 'linux'), 'virtual-gpu');
+    assert.equal(resolveDefaultHeadless(undefined, { FARM_HEADLESS_MODE: 'virtual-gpu' }, 'linux'), 'virtual-gpu');
+    assert.equal(resolveDefaultHeadless(undefined, { FARM_HEADLESS_MODE: 'virtual', CAMOUFOX_HEADLESS_MODE: 'true' }, 'linux'), 'virtual');
+    assert.equal(resolveDefaultHeadless(undefined, { FARM_HEADLESS_MODE: 'invalid', CAMOUFOX_HEADLESS_MODE: 'virtual' }, 'darwin'), 'virtual');
+    assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '   ', WAYLAND_DISPLAY: '' }, 'linux'), 'virtual');
+    assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '   ', CAMOUFOX_NO_XVFB: 'yes' }, 'linux'), true);
+});
+
+test('farm and ops browser launchers delegate headless mode to resolveDefaultHeadless without hardcoding', () => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const scripts = [
+        'farm/core/antigravity-followup.mjs',
+        'ops/scripts/antigravity-validate-qr.mjs',
+        'ops/scripts/antigravity-validate.mjs',
+        'ops/scripts/gmail-upleveling-qr.mjs',
+        'ops/scripts/gmail-upleveling.mjs',
+        'ops/scripts/uplevel-dpv.mjs',
+        'ops/scripts/uplevel-receive.mjs'
+    ];
+    for (const rel of scripts) {
+        const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+        assert.equal(/\bheadless\s*:\s*(?:true|false)\b/.test(src), false, `${rel} must not hardcode headless boolean`);
+    }
+    const batchSms = fs.readFileSync(path.join(repoRoot, 'ops/scripts/batch_sms.mjs'), 'utf8');
+    assert.match(batchSms, /parseHeadlessMode\(process\.env\.BATCH_B_HEADLESS\)\s*\?\?\s*resolveDefaultHeadless\(\)/);
+    const nightLoop = fs.readFileSync(path.join(repoRoot, 'ops/scripts/night-loop.mjs'), 'utf8');
+    assert.equal(nightLoop.includes("BATCH_B_HEADLESS || '1'"), false, 'night-loop must not force B into pure headless true');
 });

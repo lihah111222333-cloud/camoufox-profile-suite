@@ -10,6 +10,7 @@ const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
 const F = await import(ROOT + '/farm/core/gmail-2fa.mjs');
 const UP = await import(ROOT + '/farm/core/gmail-upleveling.mjs');
+const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
 const EMAIL = process.env.V_EMAIL || '';
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082';
 const CTRL = process.env.YTV_CTRL || 'http://127.0.0.1:19081';
@@ -51,7 +52,7 @@ log('profile ' + AP.profileIdForAccount(EMAIL) + ' | 出口 ' + sn);
 
 const options = {
   os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh',
-  humanize: false, headless: process.env.FARM_HEADLESS === '1', window: [1360, 900],
+  humanize: false, headless: resolveDefaultHeadless(), window: [1360, 900],
   firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
 };
 let session = null;

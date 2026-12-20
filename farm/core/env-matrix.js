@@ -1,3 +1,5 @@
+import { parseHeadlessMode } from '../../fingerprint/src/camoufox/display-mode.js';
+
 /**
  * 环境矩阵：国家 -> (时区 / 语言 / 目标 OS / 代理区域标签 / 号码国别)
  *
@@ -79,21 +81,13 @@ export function normalizeLocaleList(localeInput) {
     return cleaned;
 }
 
-function parseHeadlessValue(raw) {
-    if (raw === undefined || raw === null) return undefined;
-    const cleaned = String(raw).trim().toLowerCase();
-    if (!cleaned) return undefined;
-    if (cleaned === 'virtual') return 'virtual';
-    if (/^(1|true|yes)$/.test(cleaned)) return true;
-    if (/^(0|false|no)$/.test(cleaned)) return false;
-    return undefined;
-}
+export { parseHeadlessMode };
 
 /**
  * 解析默认 headless 策略（支持跨设备 macOS <-> tp5 Linux Xvfb 虚拟显示）：
- * 1. 调用方显式传 boolean 或 'virtual'（options.headless）优先；
- * 2. 环境变量 FARM_HEADLESS_MODE / CAMOUFOX_HEADLESS_MODE（'virtual' | 'true' | 'false'）；
- * 3. 兼容环境变量 FARM_HEADLESS / CAMOUFOX_HEADLESS（'virtual' | 1/true/yes | 0/false/no）；
+ * 1. 调用方显式传 boolean / 'virtual' / 'virtual-gpu'（options.headless）优先；
+ * 2. 环境变量 FARM_HEADLESS_MODE / CAMOUFOX_HEADLESS_MODE（'virtual' | 'virtual-gpu' | 'true' | 'false'）；
+ * 3. 兼容环境变量 FARM_HEADLESS / CAMOUFOX_HEADLESS（'virtual' | 'virtual-gpu' | 1/true/yes | 0/false/no）；
  * 4. Linux 无 DISPLAY 且无 WAYLAND_DISPLAY 时默认返回 'virtual'（Xvfb 虚拟显示，保证与 macOS 渲染/尺寸一致），
  *    仅当显式指定 FARM_HEADLESS_MODE=true / CAMOUFOX_HEADLESS_MODE=true 或 CAMOUFOX_NO_XVFB=1 时退回裸 headless: true；
  * 5. 其余默认 false。
@@ -101,10 +95,8 @@ function parseHeadlessValue(raw) {
 export function resolveDefaultHeadless(explicitHeadless = undefined, env = process.env, platform = process.platform) {
     if (explicitHeadless !== undefined && explicitHeadless !== null) {
         if (typeof explicitHeadless === 'boolean') return explicitHeadless;
-        if (typeof explicitHeadless === 'string') {
-            const parsed = parseHeadlessValue(explicitHeadless);
-            if (parsed !== undefined) return parsed;
-        }
+        const parsed = parseHeadlessMode(explicitHeadless);
+        if (parsed !== undefined) return parsed;
         return Boolean(explicitHeadless);
     }
 
@@ -112,14 +104,17 @@ export function resolveDefaultHeadless(explicitHeadless = undefined, env = proce
     if (env && typeof env === 'object') {
         for (const key of modeVars) {
             if (env[key] === undefined) continue;
-            const parsed = parseHeadlessValue(env[key]);
+            const parsed = parseHeadlessMode(env[key]);
             if (parsed !== undefined) return parsed;
         }
     }
 
-    if (platform === 'linux' && !(env && (env.DISPLAY || env.WAYLAND_DISPLAY))) {
+    const hasDisplay = Boolean(
+        env && (String(env.DISPLAY || '').trim() || String(env.WAYLAND_DISPLAY || '').trim())
+    );
+    if (platform === 'linux' && !hasDisplay) {
         const noXvfb = env && env.CAMOUFOX_NO_XVFB !== undefined
-            ? /^(1|true|yes)$/i.test(String(env.CAMOUFOX_NO_XVFB).trim())
+            ? parseHeadlessMode(env.CAMOUFOX_NO_XVFB) === true
             : false;
         return noXvfb ? true : 'virtual';
     }
@@ -155,4 +150,4 @@ export function sliceKey(env) {
     return `${env.country}|${env.timezone}|${env.locale}`;
 }
 
-export default { COUNTRY_MATRIX, SUPPORTED_COUNTRIES, normalizeLocaleList, resolveDefaultHeadless, buildEnvSlice, parseCountryList, sliceKey };
+export default { COUNTRY_MATRIX, SUPPORTED_COUNTRIES, normalizeLocaleList, parseHeadlessMode, resolveDefaultHeadless, buildEnvSlice, parseCountryList, sliceKey };
