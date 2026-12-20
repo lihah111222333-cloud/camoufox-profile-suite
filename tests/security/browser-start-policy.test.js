@@ -7,6 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
     createProfile,
+    getActiveProfileIds,
     getProfileMetadataPath,
     setCamoufoxModule,
     startProfile,
@@ -117,6 +118,31 @@ test('a running window keeps its mode and rejects incompatible explicit starts',
     await stopProfile(id, options);
     await startProfile(id, options);
     assert.equal(launches[1].options.headless, true);
+});
+
+test('cancellation during a persistent launch closes the late window and releases its profile', async (t) => {
+    const { options } = setup(t);
+    const controller = new AbortController();
+    let closes = 0;
+    setCamoufoxModule({
+        async Camoufox(launch) {
+            assert.equal(launch.persistent_context, true);
+            controller.abort();
+            return Object.assign(new EventEmitter(), {
+                browser: () => null,
+                async close() {
+                    closes++;
+                    this.emit('close');
+                }
+            });
+        }
+    });
+    const id = 'display-cancel-window';
+    await assert.rejects(startProfile(id, {
+        ...options, persistentContext: true, useSharedBrowser: false, signal: controller.signal
+    }), { name: 'AbortError' });
+    assert.equal(closes, 1);
+    assert.equal(getActiveProfileIds().includes(id), false);
 });
 
 test('pending and active reuse require the same effective routing and normalized URL guard', async (t) => {

@@ -7593,7 +7593,7 @@ async function buildCamoufoxLaunchBundle({
         webgpuMode,
         canvasNoiseActive,
         cloudMode: Boolean(cloudMode),
-        headless: Boolean(headless),
+        headless,
         upstreamBlacklistCode: cachedCore.builtPrefs?.['gfx.blacklist.webgpu'] ?? null
     });
     const preservedRequestedLocale = cachedCore.builtPrefs?.['intl.locale.requested'];

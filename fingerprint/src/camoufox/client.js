@@ -2079,8 +2079,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             const rawFallbackColorScheme = String(mergedOptions.overrides?.colorScheme || '').trim().toLowerCase();
             const fallbackUseDarkTheme = rawFallbackColorScheme === 'dark';
             const fallbackShouldBlockWebgpu =
-                Boolean(headless) ||
-                Boolean(cloudMode) ||
+                !usesHostDisplay(headless, cloudMode) ||
                 normalizeShortOs(targetOs) !== normalizeShortOs(process.platform);
             const fallbackBaselinePrefs = {
                 ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
@@ -2160,8 +2159,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 const sharedCpu = resolvedCpu;
                 const hostShortOs = normalizeShortOs(process.platform);
                 const shouldBlockSharedWebgpu =
-                    headless ||
-                    cloudMode ||
+                    !usesHostDisplay(headless, cloudMode) ||
                     Boolean(resolvedCanvasNoise) ||
                     normalizeShortOs(targetOs) !== hostShortOs ||
                     (hostShortOs === 'lin' && !mergedOptions.hostGpu);
@@ -2314,9 +2312,11 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     }
                     throw annotatedError;
                 }
+                // A stop can arrive while the SDK is launching. Give rollback
+                // ownership of the late handle before honoring cancellation.
                 ownsBrowser = true;
-                signal?.throwIfAborted();
-
+                sessionPersistentContext = isPersistentContext;
+                sessionUserDataDir = resolvedUserDataDir;
                 if (isPersistentContext) {
                     context = launchedHandle;
                     const nativePersistentBrowser =
@@ -2334,13 +2334,19 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                             }
                         }
                     };
+                } else {
+                    browser = launchedHandle;
+                }
+                spawnedBrowserHandle = extractSpawnedBrowserProcessHandle(context, browser);
+                signal?.throwIfAborted();
+
+                if (isPersistentContext) {
                     const socks5AuthScript = buildJugglerSocks5AuthInitScript(normalizedProxy);
                     if (socks5AuthScript && typeof context?.addInitScript === 'function') {
                         await context.addInitScript(socks5AuthScript);
                     }
                     await seedPersistentContextStorageState(context, storageState);
                 } else {
-                    browser = launchedHandle;
                     const contextOpts = {
                         ...(effectiveTimezoneId ? { timezoneId: effectiveTimezoneId } : {}),
                         ...(shouldPassPlaywrightGeolocation
@@ -2351,12 +2357,8 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     };
 
                     context = await browser.newContext(contextOpts);
+                    spawnedBrowserHandle ??= extractSpawnedBrowserProcessHandle(context);
                 }
-                sessionPersistentContext = isPersistentContext;
-                sessionUserDataDir = resolvedUserDataDir;
-                spawnedBrowserHandle =
-                    extractSpawnedBrowserProcessHandle(launchedHandle, context) ||
-                    extractSpawnedBrowserProcessHandle(browser, context);
             }
 
             hasClosedContext = observeContextClosure(context, browser);

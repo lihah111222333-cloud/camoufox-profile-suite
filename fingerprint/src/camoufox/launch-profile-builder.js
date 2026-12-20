@@ -1522,8 +1522,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
 
     const hostShort = normalizeShortOs(hostPlatform);
     const shouldBlockWebgpu =
-        Boolean(headless) ||
-        Boolean(cloudMode) ||
+        !usesHostDisplay(headless, cloudMode) ||
         Boolean(canvasNoise) ||
         resolvedHardware.shortOs !== hostShort ||
         (hostShort === 'lin' && !hostGpu);
