@@ -18413,16 +18413,145 @@ function buildSafeVaultProxyUrl(proxy) {
     return `${scheme}://${hostPort}`;
 }
 
+function summarizeProxyDiagnosis(diag, { startedAt = Date.now(), includeReputation = true, includeReport = false } = {}) {
+    const connectStep = Array.isArray(diag?.steps) ? diag.steps.find((s) => s.step === 'connect') : null;
+    const ok = Boolean(diag?.ok && diag?.exit?.ip);
+    const latencyMs = Number.isFinite(connectStep?.ms) ? connectStep.ms : Math.max(0, Date.now() - startedAt);
+    return {
+        ok,
+        ip: diag?.exit?.ip || null,
+        country: diag?.exit?.country ? String(diag.exit.country).trim().toUpperCase() : null,
+        city: diag?.exit?.city || null,
+        region: diag?.exit?.region || null,
+        timezone: diag?.exit?.timezone || null,
+        org: diag?.exit?.org || null,
+        latencyMs,
+        ms: Number.isFinite(connectStep?.ms) ? connectStep.ms : undefined,
+        checkedAt: new Date().toISOString(),
+        error: ok ? null : (diag?.notes?.[0]?.detail || '代理连通性探测失败'),
+        errorCode: ok ? null : (diag?.notes?.[0]?.code || 'connect_failed'),
+        ...(includeReputation ? { reputation: diag?.reputation || null } : {}),
+        ...(includeReport ? { report: diag || null } : {})
+    };
+}
+
 async function probeVaultProxy(params = {}) {
     const startedAt = Date.now();
+    const includeReputation = Boolean(params?.includeReputation);
+    const includeReport = Boolean(params?.includeReport || includeReputation);
+    const expectedTimezone = typeof params?.expectedTimezone === 'string' && params.expectedTimezone.trim()
+        ? params.expectedTimezone.trim()
+        : null;
+    const force = Boolean(params?.force);
+    const allowPrivateHosts = Boolean(params?.allowPrivateHosts);
+    const strictMode = !allowPrivateHosts && (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE);
+
+    // IP-only multi-source reputation evaluation (for Vault default bound exits without an active proxyOverride)
+    const directIpRaw = params?.proxy === null && typeof params?.ip === 'string' ? params.ip.trim() : '';
+    if (directIpRaw) {
+        if (!net.isIP(directIpRaw)) {
+            return {
+                ok: false,
+                ip: null,
+                country: null,
+                city: null,
+                region: null,
+                timezone: null,
+                org: null,
+                latencyMs: Date.now() - startedAt,
+                checkedAt: new Date().toISOString(),
+                error: '默认出口 IP 格式无效或缺失',
+                errorCode: 'vault_proxy_invalid',
+                ...(includeReputation ? { reputation: null } : {}),
+                ...(includeReport ? { report: null } : {})
+            };
+        }
+        if (strictMode && classifyPrivateOrLoopbackHost(directIpRaw)) {
+            return {
+                ok: false,
+                ip: null,
+                country: null,
+                city: null,
+                region: null,
+                timezone: null,
+                org: null,
+                latencyMs: Date.now() - startedAt,
+                checkedAt: new Date().toISOString(),
+                error: '默认出口 IP 命中内网/回环安全策略拦截',
+                errorCode: 'vault_proxy_invalid',
+                ...(includeReputation ? { reputation: null } : {}),
+                ...(includeReport ? { report: null } : {})
+            };
+        }
+        const hintCountry = typeof params?.country === 'string' && params.country.trim()
+            ? params.country.trim().toUpperCase()
+            : null;
+        const hintCity = typeof params?.city === 'string' && params.city.trim() ? params.city.trim() : null;
+        const hintRegion = typeof params?.region === 'string' && params.region.trim() ? params.region.trim() : null;
+        const hintOrg = typeof params?.org === 'string' && params.org.trim() ? params.org.trim() : null;
+        const hintTz = typeof params?.exitTimezone === 'string' && params.exitTimezone.trim()
+            ? params.exitTimezone.trim()
+            : null;
+        let localGeo = null;
+        try {
+            localGeo = await lookupIpInLocalMmdb(directIpRaw);
+        } catch {}
+        const resolvedCountry = hintCountry || (localGeo?.country ? String(localGeo.country).trim().toUpperCase() : null);
+        const resolvedCity = hintCity || localGeo?.city || null;
+        const resolvedTz = hintTz || localGeo?.timezone || null;
+        const reputation = await checkIpReputation({
+            ip: directIpRaw,
+            proxy: null,
+            exitTimezone: resolvedTz,
+            expectedTimezone: expectedTimezone || resolvedTz,
+            force,
+            timeoutSec: 7
+        });
+        const finalCountry = (reputation?.country ? String(reputation.country).trim().toUpperCase() : null) || resolvedCountry;
+        const finalTz = reputation?.timezone || resolvedTz || null;
+        const latencyMs = Date.now() - startedAt;
+        const checkedAt = new Date().toISOString();
+        const exitObj = {
+            ip: directIpRaw,
+            country: finalCountry,
+            city: resolvedCity,
+            region: hintRegion,
+            timezone: finalTz,
+            org: hintOrg
+        };
+        const notes = [];
+        if (reputation?.recommendation === 'reject') {
+            notes.push({ code: 'ip_reputation_reject', detail: reputation.verdictReasonZh || 'IP 风险过高，不建议采用' });
+        } else if (reputation?.recommendation === 'caution') {
+            notes.push({ code: 'ip_reputation_caution', detail: reputation.verdictReasonZh || 'IP 存在风险提示，请谨慎使用' });
+        }
+        return {
+            ok: true,
+            ...exitObj,
+            latencyMs,
+            checkedAt,
+            error: null,
+            reputation: reputation || null,
+            ...(includeReport
+                ? {
+                    report: {
+                        ok: true,
+                        exit: exitObj,
+                        reputation: reputation || null,
+                        steps: [{ step: 'reputation', status: reputation?.sourcesAvailable > 0 ? 'ok' : 'warn', ms: latencyMs }],
+                        notes
+                    }
+                }
+                : {})
+        };
+    }
+
     const rawProxy = isPlainObjectVault(params?.proxy) ? params.proxy : (isPlainObjectVault(params) ? params : null);
     if (!rawProxy) {
         throw new RpcError(400, '缺少代理配置 proxy', 'vault_proxy_invalid');
     }
     const rawType = String(rawProxy.type || rawProxy.kind || '').trim().toLowerCase();
     const type = rawType === 'socks5h' ? 'socks5' : rawType;
-    const allowPrivateHosts = Boolean(params?.allowPrivateHosts);
-    const strictMode = !allowPrivateHosts && (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE);
 
     if (type === 'wireguard') {
         throw new RpcError(
@@ -18478,25 +18607,42 @@ async function probeVaultProxy(params = {}) {
     });
 
     try {
+        const reputationFn = includeReputation
+            ? (repOpts) => checkIpReputation({
+                ...repOpts,
+                expectedTimezone: expectedTimezone || repOpts?.expectedTimezone || null,
+                force
+            })
+            : null;
         const diag = await diagnoseProxyTarget(
             { proxies: [] },
             { url: proxyUrl, checkerUrl },
-            { reputationFn: null, strictMode }
+            { reputationFn, strictMode }
         );
-        const connectStep = Array.isArray(diag?.steps) ? diag.steps.find((s) => s.step === 'connect') : null;
-        const ok = Boolean(diag?.ok && diag?.exit?.ip);
-        return {
-            ok,
-            ip: diag?.exit?.ip || null,
-            country: diag?.exit?.country ? String(diag.exit.country).trim().toUpperCase() : null,
-            city: diag?.exit?.city || null,
-            region: diag?.exit?.region || null,
-            timezone: diag?.exit?.timezone || null,
-            org: diag?.exit?.org || null,
-            latencyMs: Number.isFinite(connectStep?.ms) ? connectStep.ms : (Date.now() - startedAt),
-            checkedAt: new Date().toISOString(),
-            error: ok ? null : (diag?.notes?.[0]?.detail || '代理连通性探测失败')
+        const summary = summarizeProxyDiagnosis(diag, {
+            startedAt,
+            includeReputation,
+            includeReport
+        });
+        const out = {
+            ok: summary.ok,
+            ip: summary.ip,
+            country: summary.country,
+            city: summary.city,
+            region: summary.region,
+            timezone: summary.timezone,
+            org: summary.org,
+            latencyMs: summary.latencyMs,
+            checkedAt: summary.checkedAt,
+            error: summary.error
         };
+        if (includeReputation) {
+            out.reputation = summary.reputation;
+        }
+        if (includeReport) {
+            out.report = summary.report;
+        }
+        return out;
     } catch (err) {
         const isSsrf = err?.code === 'ssrf_blocked';
         return {
@@ -19319,13 +19465,19 @@ function buildVaultEphemeralProfileLaunchConfig({
     })();
     const mergedFirefoxUserPrefs = {
         ...VAULT_ANTI_DETECT_BASE_PREFS,
+        ...(isPlainObjectVault(imm?.sessionPrefs) ? imm.sessionPrefs : {}),
+        ...(isPlainObjectVault(cleanSpec.firefoxUserPrefs) ? cleanSpec.firefoxUserPrefs : {}),
+        ...(isPlainObjectVault(cleanSpec.firefox_user_prefs) ? cleanSpec.firefox_user_prefs : {}),
+        // Enforce peripheral/Intl isolation, prompt-gated geolocation (permissions.default.geo=0),
+        // and active exit-IP spoofed geo.provider.* AFTER persisted spec prefs so stale signup
+        // coordinates or empty geo.provider.network.url values never override grant_override/rebound exits.
+        ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+        ...REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
+        'permissions.default.geo': 0,
         ...buildSpoofedGeolocationProviderPrefs(effectiveVaultGeoCoords),
         ...(Number.isFinite(vaultStorageGb) && vaultStorageGb > 0
             ? { [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(vaultStorageGb) }
             : {}),
-        ...(isPlainObjectVault(imm?.sessionPrefs) ? imm.sessionPrefs : {}),
-        ...(isPlainObjectVault(cleanSpec.firefoxUserPrefs) ? cleanSpec.firefoxUserPrefs : {}),
-        ...(isPlainObjectVault(cleanSpec.firefox_user_prefs) ? cleanSpec.firefox_user_prefs : {}),
         ...(needCrossHostRendering ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {}),
         // Always enforce payment/KYC anti-fraud ETP exemptions, single-window tab diversion & session-keep prefs
         ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
@@ -19334,6 +19486,9 @@ function buildVaultEphemeralProfileLaunchConfig({
         // Enforce proxy hardening prefs whenever proxy is configured
         ...(effectiveProxy ? VAULT_PROXY_HARDENING_PREFS : {})
     };
+    if (!effectiveVaultGeoCoords && (countryChanged || hasExplicitProxyOverride || exitIpChangedFromSpec)) {
+        delete mergedFirefoxUserPrefs['geo.provider.network.url'];
+    }
 
     const mergedExtraConfig = {
         ...(isPlainObjectVault(cleanSpec.config) ? structuredClone(cleanSpec.config) : {}),
@@ -19341,6 +19496,17 @@ function buildVaultEphemeralProfileLaunchConfig({
         ...(effectiveProxy ? { 'network:ipv4Only': true } : {}),
         ...(effectiveWebrtcIpv4 ? { 'webrtc:ipv4': effectiveWebrtcIpv4 } : {})
     };
+    if (mergedFirefoxUserPrefs['permissions.default.geo'] === 0) {
+        delete mergedExtraConfig['geolocation:latitude'];
+        delete mergedExtraConfig['geolocation:longitude'];
+        delete mergedExtraConfig['geolocation:accuracy'];
+    }
+    if (countryChanged && normalizedLangList.length > 0) {
+        delete mergedExtraConfig['locale:language'];
+        delete mergedExtraConfig['locale:region'];
+        delete mergedExtraConfig['locale:script'];
+        delete mergedExtraConfig['locale:all'];
+    }
     if (!effectiveWebrtcIpv4 && shouldPurgeStaleSpecWebrtc) {
         delete mergedExtraConfig['webrtc:ipv4'];
     }
@@ -23391,18 +23557,18 @@ if res.returncode != 0:
 
         case 'check_proxy': {
             const diag = await diagnoseProxyTarget(state, { url: params.url, proxyId: params.proxyId });
-            const connectStep = diag.steps.find((s) => s.step === 'connect');
+            const summary = summarizeProxyDiagnosis(diag, { includeReputation: true });
             return {
-                ok: diag.ok,
-                error: diag.ok ? undefined : (diag.notes[0]?.detail || 'Proxy check failed'),
-                error_code: diag.ok ? null : (diag.notes[0]?.code || 'connect_failed'),
-                ip: diag.exit.ip || undefined,
-                country: diag.exit.country || undefined,
-                city: diag.exit.city || undefined,
-                timezone: diag.exit.timezone || undefined,
-                org: diag.exit.org || undefined,
-                ms: connectStep?.ms ?? undefined,
-                reputation: diag.reputation || null
+                ok: summary.ok,
+                error: summary.ok ? undefined : (summary.error || 'Proxy check failed'),
+                error_code: summary.ok ? null : summary.errorCode,
+                ip: summary.ip || undefined,
+                country: summary.country || undefined,
+                city: summary.city || undefined,
+                timezone: summary.timezone || undefined,
+                org: summary.org || undefined,
+                ms: summary.ms,
+                reputation: summary.reputation
             };
         }
 

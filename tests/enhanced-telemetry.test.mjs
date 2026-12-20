@@ -300,6 +300,26 @@ test('sanitizeTelemetryUrl strips query strings, hashes, userinfo, masks emails,
     const validAmpPath = sanitizeTelemetryUrl('https://example.com/AT&T/login?code=SECRET_123');
     assert.equal(validAmpPath.pathname, '/AT&T/login');
     assert.equal(validAmpPath.sanitized, 'https://example.com/AT&T/login');
+
+    // Malformed queryless beacon paths with serialized JS arrays / ';seer:' / '&key=val' or ';jsessionid=' must be stripped
+    const malformedGoogleBeacon = sanitizeTelemetryUrl(
+        'https://www.google.com/gen_204],0,0];seer:[[%222ahUKEwjBmKze-eGYAxV9gf0HHUrOGQoQ2b4KegQICBAF%22]]&pvt=4364&s=0&pv=85513&authuser=0&zx=1797768554648&opi=89978449'
+    );
+    assert.equal(malformedGoogleBeacon.pathname, '/gen_204');
+    assert.equal(malformedGoogleBeacon.sanitized, 'https://www.google.com/gen_204');
+
+    const querylessAmpBeacon = sanitizeTelemetryUrl('https://www.google.com/gen_204&pvt=4364&authuser=0');
+    assert.equal(querylessAmpBeacon.pathname, '/gen_204');
+    assert.equal(querylessAmpBeacon.sanitized, 'https://www.google.com/gen_204');
+
+    const matrixSessionPath = sanitizeTelemetryUrl('https://portal.example.com/app;jsessionid=SECRET_SID_999/dashboard');
+    assert.equal(matrixSessionPath.pathname, '/app');
+    assert.equal(matrixSessionPath.sanitized.includes('SECRET_SID_999'), false);
+
+    // Balanced Next.js dynamic route chunk filenames must remain intact
+    const nextDynamicChunk = sanitizeTelemetryUrl('https://claude.ai/_next/static/chunks/app/[locale]/login/page-123.js?v=secret');
+    assert.equal(nextDynamicChunk.pathname, '/_next/static/chunks/app/[locale]/login/page-123.js');
+    assert.equal(nextDynamicChunk.sanitized, 'https://claude.ai/_next/static/chunks/app/[locale]/login/page-123.js');
 });
 
 test('sanitizeTelemetryText strips credentials, Bearer/Basic, cookies, tokens, passwords, JWTs, URLs, and truncates safely', () => {

@@ -591,3 +591,98 @@ export function providerBadgeMeta(p, isZh = true) {
   if (p.status === "challenge") return { text: isZh ? "需验证" : "Challenge", cls: "caution" };
   return { text: isZh ? "失败" : "Error", cls: "reject" };
 }
+
+function escapeSharedHtml(raw) {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Shared HTML pill renderer for multi-source IP reputation verdicts across
+ * Line A profiles, Line B Vault subaccount workspaces, Proxy Pool, and Proxy Test modals.
+ */
+export function renderIpReputationPillHtml(
+  rep,
+  { action = "", idAttr = "data-id", idValue = "", isZh = true, interactive = true, extraStyle = "" } = {},
+) {
+  if (!rep || typeof rep !== "object") return "";
+  const tone = recommendationTone(rep.recommendation);
+  const cls = tone === "adopt" ? "ok" : tone === "reject" ? "danger" : "warn";
+  const mark = tone === "adopt" ? "✓" : tone === "reject" ? "✕" : "!";
+  const score = rep.overallScore != null && Number.isFinite(Number(rep.overallScore))
+    ? Math.round(Number(rep.overallScore))
+    : "?";
+  const label = (isZh ? rep.verdictLabelZh : rep.verdictLabelEn) || rep.verdictLabelZh || "";
+  const reason = deriveShortReason(rep, isZh);
+  const titleText =
+    (isZh ? rep.verdictReasonZh : rep.verdictReasonEn) ||
+    rep.verdictReasonZh ||
+    (isZh ? "点击查看 6 源详细评测" : "View multi-source IP evaluation");
+  const inner = `${mark} ${score}${label ? ` · ${escapeSharedHtml(label)}` : ""}${reason ? ` · ${escapeSharedHtml(reason)}` : ""}`;
+  if (!interactive || !action) {
+    return `<span class="pill ${cls}" style="padding:1px 8px;${escapeSharedHtml(extraStyle)}" title="${escapeSharedHtml(titleText)}">${inner}</span>`;
+  }
+  const safeAttrName = /^[a-z0-9-]+$/i.test(String(idAttr || "")) ? String(idAttr) : "data-id";
+  return `<button type="button" class="pill ${cls}" style="cursor:pointer;padding:1px 8px;margin-top:3px;${escapeSharedHtml(extraStyle)}" data-action="${escapeSharedHtml(action)}" ${safeAttrName}="${escapeSharedHtml(idValue)}" title="${escapeSharedHtml(titleText)}">${inner}</button>`;
+}
+
+/**
+ * Shared HTML report body renderer for the multi-source IP purity & exit modal across
+ * Line A profiles, Line B Vault subaccount workspaces, and Proxy Pool.
+ */
+export function renderIpNetReportBodyHtml({
+  report = null,
+  reputation = null,
+  ip = "-",
+  country = "-",
+  timezone = "-",
+  loading = false,
+  error = "",
+  isZh = true,
+} = {}) {
+  const rep = report?.reputation || reputation || null;
+  const resolvedIp = report?.exit?.ip || rep?.ip || ip || "-";
+  const resolvedCountry = report?.exit?.country || rep?.country || country || "-";
+  const resolvedTz = report?.exit?.timezone || rep?.timezone || timezone || "-";
+  const cards = PROVIDER_ORDER.map((d) => {
+    const pv = rep?.providers?.[d.id];
+    const b = providerBadgeMeta(pv, isZh);
+    const bCls = b.cls === "adopt" ? "ok" : b.cls === "reject" ? "danger" : b.cls === "caution" ? "warn" : "";
+    const rawUrl = String(pv?.url || d.fallbackUrl(resolvedIp !== "-" ? resolvedIp : "") || "");
+    const link = /^https?:\/\//i.test(rawUrl)
+      ? `<a href="${escapeSharedHtml(rawUrl)}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;text-decoration:none;margin-left:6px;">${isZh ? "原站 ↗" : "Open ↗"}</a>`
+      : "";
+    const summary =
+      (isZh ? pv?.summaryZh : pv?.summaryEn) ||
+      pv?.summaryZh ||
+      pv?.summaryEn ||
+      (loading
+        ? isZh ? "检测中…" : "Checking…"
+        : isZh ? "点击右上角原站查看或点下方检测" : "Click link or run check below");
+    return `<div class="stat-box"><div class="stat-label" style="display:flex;justify-content:space-between;align-items:center;"><strong>${escapeSharedHtml(d.name)}</strong><span><span class="pill ${bCls}">${escapeSharedHtml(b.text)}</span>${link}</span></div><div style="font-size:12px;">${escapeSharedHtml(summary)}</div></div>`;
+  }).join("");
+
+  const scoreText =
+    rep?.overallScore != null && Number.isFinite(Number(rep.overallScore))
+      ? `${Math.round(Number(rep.overallScore))} / 100 (${escapeSharedHtml((isZh ? rep.verdictLabelZh : rep.verdictLabelEn) || rep.verdictLabelZh || "")})`
+      : loading
+        ? isZh ? "检测中…" : "Checking…"
+        : isZh ? "未检" : "Unchecked";
+
+  const reasonText = (isZh ? rep?.verdictReasonZh : rep?.verdictReasonEn) || rep?.verdictReasonZh || "";
+  const reasonTone = rep ? recommendationTone(rep.recommendation) : "adopt";
+  const reasonBoxCls = reasonTone === "reject" ? "err-box" : reasonTone === "caution" ? "warn-box" : "info-box";
+
+  return `${error ? `<div class="err-box">${escapeSharedHtml(error)}</div>` : ""}
+    <div class="stat-grid">
+      <div class="stat-box"><div class="stat-label">${isZh ? "出口 IP" : "Exit IP"}</div><div class="stat-val mono">${escapeSharedHtml(resolvedIp)}</div></div>
+      <div class="stat-box"><div class="stat-label">${isZh ? "国家 / 时区" : "Country / Timezone"}</div><div class="stat-val">${escapeSharedHtml(flag(resolvedCountry))} ${escapeSharedHtml(resolvedCountry)} · ${escapeSharedHtml(resolvedTz)}</div></div>
+      <div class="stat-box"><div class="stat-label">${isZh ? "综合评分" : "Overall Score"}</div><div class="stat-val">${scoreText}</div></div>
+    </div>
+    ${reasonText ? `<div class="${reasonBoxCls}" style="margin-bottom:12px;"><div class="notice-body">${escapeSharedHtml(reasonText)}</div></div>` : ""}
+    ${cards ? `<div class="stat-grid">${cards}</div>` : loading ? `<div class="muted">${isZh ? "正在实时探测出口与 6 源纯净度…" : "Checking exit IP & multi-source purity…"}</div>` : ""}`;
+}

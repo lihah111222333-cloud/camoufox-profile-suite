@@ -561,4 +561,68 @@ test('Anti-fraud ETP skipURLs, cross-OS dark-mode/WebGPU/peripheral isolation & 
     assert.doesNotMatch(afterText, /network\.dns\.disableIPv6/);
     assert.doesNotMatch(afterText, /dom\.webgpu\.enabled/);
     assert.match(afterText, /custom\.site\.zoom\.level/);
+
+    // 4. Stale signup geo.provider.network.url / permissions.default.geo / config geolocation:* & locale:*
+    //    cannot override grant_override exit coordinates or re-trigger Camoufox proxy_without_geoip LeakWarning
+    for (const staleGeoUrl of [
+        '',
+        `data:application/json,${encodeURIComponent(JSON.stringify({ status: 'OK', location: { lat: 10.8231, lng: 106.6297 }, accuracy: 35 }))}`
+    ]) {
+        const rebound = buildVaultEphemeralProfileLaunchConfig({
+            deviceId: 'acct-b7b025fab0cb',
+            accountId: '9f8e7d6c-5b4a-4321-8765-1029384756ab',
+            email: 'rebound.gb@gmail.com',
+            profileSpec: {
+                id: 'acct-b7b025fab0cb',
+                os: 'windows',
+                presetId: winPreset.presetId,
+                country: 'VN',
+                timezoneId: 'Asia/Ho_Chi_Minh',
+                locale: ['vi-VN', 'vi'],
+                config: {
+                    timezone: 'Asia/Ho_Chi_Minh',
+                    'geolocation:latitude': 10.8231,
+                    'geolocation:longitude': 106.6297,
+                    'geolocation:accuracy': 35,
+                    'locale:language': 'vi',
+                    'locale:region': 'VN',
+                    'locale:script': 'Latn',
+                    'locale:all': 'vi-VN, vi'
+                },
+                firefox_user_prefs: {
+                    'permissions.default.geo': 1,
+                    'geo.provider.use_corelocation': true,
+                    'geo.provider.network.url': staleGeoUrl,
+                    'ui.systemUsesDarkTheme': 1,
+                    'layout.css.prefers-color-scheme.content-override': 0
+                }
+            },
+            proxy: 'socks5://82.110.42.91:7286',
+            proxyGeo: { ip: '82.110.42.91', country: 'GB', timezone: 'Europe/London' },
+            profilesDir: path.join(tmpDir, 'profiles'),
+            profileDir: path.join(tmpDir, 'profiles', 'acct-b7b025fab0cb'),
+            storageStatePath: path.join(tmpDir, 'profiles', 'acct-b7b025fab0cb', 'storage-state.json')
+        });
+
+        const prefs = rebound.launchOptions.firefox_user_prefs;
+        assert.equal(prefs['permissions.default.geo'], 0);
+        assert.equal(prefs['geo.provider.use_corelocation'], false);
+        assert.equal(prefs['ui.systemUsesDarkTheme'], 1, 'per-profile theme pref from spec should still be preserved');
+        assert.ok(
+            typeof prefs['geo.provider.network.url'] === 'string' &&
+                prefs['geo.provider.network.url'].startsWith('data:application/json,'),
+            'Expected spoofed data:application/json geo.provider.network.url'
+        );
+        const decodedGeo = JSON.parse(
+            decodeURIComponent(prefs['geo.provider.network.url'].slice('data:application/json,'.length))
+        );
+        assert.ok(
+            Math.abs(decodedGeo.location.lat - 51.5074) < 3 && Math.abs(decodedGeo.location.lng - -0.1278) < 3,
+            `Expected London GB coordinates in geo.provider.network.url, got ${JSON.stringify(decodedGeo.location)}`
+        );
+        assert.equal(Object.hasOwn(rebound.launchOptions.config || {}, 'geolocation:latitude'), false);
+        assert.equal(Object.hasOwn(rebound.launchOptions.config || {}, 'geolocation:longitude'), false);
+        assert.equal(Object.hasOwn(rebound.launchOptions.config || {}, 'locale:region'), false);
+        assert.equal(Object.hasOwn(rebound.launchOptions.config || {}, 'locale:script'), false);
+    }
 });

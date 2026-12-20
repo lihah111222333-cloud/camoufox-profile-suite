@@ -5251,6 +5251,102 @@ export function createAccountVaultStore({
         });
     }
 
+    async function recordGrantProxyProbe({
+        userId = null,
+        accountId = null,
+        grantId = null,
+        probeResult = null,
+        actor = 'system',
+        isAdmin = false
+    } = {}) {
+        const cleanUserId = userId ? String(userId).trim() : '';
+        const cleanAccountId = accountId ? String(accountId).trim() : '';
+        const cleanGrantId = grantId ? String(grantId).trim() : '';
+        if (!probeResult || typeof probeResult !== 'object' || Array.isArray(probeResult)) {
+            return null;
+        }
+        return withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+            let grantRow = null;
+            if (cleanGrantId && UUID_RE.test(cleanGrantId)) {
+                const { rows } = await client.query(
+                    `SELECT * FROM vault.account_grants WHERE id = $1::uuid AND revoked_at IS NULL FOR UPDATE`,
+                    [cleanGrantId]
+                );
+                grantRow = rows[0] || null;
+            } else if (cleanUserId && cleanAccountId) {
+                const acct = await resolveAccountRow(client, cleanAccountId);
+                if (acct) {
+                    const { rows } = await client.query(
+                        `SELECT * FROM vault.account_grants WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL FOR UPDATE`,
+                        [cleanUserId, acct.id]
+                    );
+                    grantRow = rows[0] || null;
+                }
+            }
+            if (
+                !grantRow ||
+                !grantRow.proxy_override_enc ||
+                !grantRow.proxy_override_meta_json ||
+                typeof grantRow.proxy_override_meta_json !== 'object' ||
+                Array.isArray(grantRow.proxy_override_meta_json)
+            ) {
+                return null;
+            }
+            const expiresIso = toIso(grantRow.expires_at);
+            if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                return null;
+            }
+            if (!isAdmin && cleanUserId && String(grantRow.user_id) !== cleanUserId) {
+                return null;
+            }
+            const existingMeta = stripSecretKeys(grantRow.proxy_override_meta_json);
+            const builtMeta = buildSafeProxyOverrideMeta(
+                {
+                    type: existingMeta.type,
+                    host: existingMeta.host,
+                    port: existingMeta.port,
+                    username: existingMeta.usernamePreview,
+                    password: existingMeta.hasPassword ? '__PRESERVED__' : null,
+                    wireguardConfig: existingMeta.hasWireguardConfig ? '__PRESERVED__' : null,
+                    ipRotationUrl: existingMeta.ipRotationUrl,
+                    ipCheckUrl: existingMeta.ipCheckUrl,
+                    label: existingMeta.label
+                },
+                probeResult,
+                {
+                    lastRotatedAt: existingMeta.lastRotatedAt ?? null,
+                    lastRotationStatus: existingMeta.lastRotationStatus ?? null
+                }
+            );
+            const updatedMeta = stripSecretKeys({
+                ...existingMeta,
+                enabled: existingMeta.enabled !== false,
+                lastProbe: builtMeta.lastProbe
+            });
+            const cleanActor = String(actor || (isAdmin ? 'admin' : grantRow.user_id) || 'system').trim() || 'system';
+            const { rows: updatedRows } = await client.query(
+                `UPDATE vault.account_grants
+                 SET proxy_override_meta_json = $2::jsonb
+                 WHERE id = $1::uuid
+                 RETURNING *`,
+                [grantRow.id, JSON.stringify(updatedMeta)]
+            );
+            const updatedRow = updatedRows[0] || grantRow;
+            return {
+                grantId: grantRow.id,
+                accountId: grantRow.account_id,
+                userId: grantRow.user_id,
+                proxyOverride: mapSafeProxyOverrideSummary(
+                    updatedRow.proxy_override_meta_json ?? updatedMeta,
+                    updatedRow.proxy_override_updated_at ?? nowIso,
+                    updatedRow.proxy_override_updated_by ?? cleanActor
+                )
+            };
+        });
+    }
+
     async function updateWorkspaceGrantNote({
         userId = null,
         accountId = null,
@@ -5603,6 +5699,7 @@ export function createAccountVaultStore({
         setGrantProxyOverride,
         clearGrantProxyOverride,
         recordGrantProxyRotation,
+        recordGrantProxyProbe,
         updateWorkspaceGrantNote,
         createCloudStreamSession,
         updateCloudStreamSession,

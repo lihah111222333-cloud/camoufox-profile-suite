@@ -783,7 +783,7 @@ export function createVaultStreamRunner({
         return data?.result;
     }
 
-    async function probeProxy(proxyConfig) {
+    async function probeProxy(proxyConfig, probeOpts = {}) {
         if (!isPlainObject(proxyConfig)) {
             throw makeVaultError('代理配置无效', 400, VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid');
         }
@@ -795,16 +795,64 @@ export function createVaultStreamRunner({
                 VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported'
             );
         }
+        const extraOpts = isPlainObject(probeOpts) ? probeOpts : {};
         if (typeof probeProxyImpl === 'function') {
-            return probeProxyImpl(proxyConfig, { allowPrivateHosts: Boolean(allowPrivateProxyHosts) });
+            return probeProxyImpl(proxyConfig, {
+                allowPrivateHosts: Boolean(allowPrivateProxyHosts),
+                ...extraOpts
+            });
         }
         if (!hasBackendRpcDelegate) {
             throw makeVaultError('未配置代理探测后端', 503, VAULT_ERROR_CODES.NOT_CONFIGURED);
         }
+        const rpcTimeoutMs = (extraOpts.includeReputation || extraOpts.includeReport)
+            ? Math.max(PROBE_RPC_TIMEOUT_MS, 45_000)
+            : PROBE_RPC_TIMEOUT_MS;
         return callBackendRpc(
             'vault_proxy_probe',
-            { proxy: proxyConfig, allowPrivateHosts: Boolean(allowPrivateProxyHosts) },
-            PROBE_RPC_TIMEOUT_MS
+            {
+                ...extraOpts,
+                proxy: proxyConfig,
+                allowPrivateHosts: Boolean(allowPrivateProxyHosts)
+            },
+            rpcTimeoutMs
+        );
+    }
+
+    async function diagnoseExitIp(ipParams = {}) {
+        const cleanIp = typeof ipParams?.ip === 'string' ? ipParams.ip.trim() : '';
+        if (!cleanIp) {
+            throw makeVaultError('该账号尚未记录默认出口 IP，请先配置自定义代理覆盖', 400, VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid');
+        }
+        if (!hasBackendRpcDelegate) {
+            if (typeof probeProxyImpl === 'function') {
+                return {
+                    ok: true,
+                    ip: cleanIp,
+                    country: ipParams?.country || null,
+                    city: ipParams?.city || null,
+                    region: ipParams?.region || null,
+                    timezone: ipParams?.exitTimezone || null,
+                    org: ipParams?.org || null,
+                    latencyMs: 1,
+                    checkedAt: new Date().toISOString(),
+                    error: null,
+                    reputation: null
+                };
+            }
+            throw makeVaultError('未配置代理探测后端', 503, VAULT_ERROR_CODES.NOT_CONFIGURED);
+        }
+        return callBackendRpc(
+            'vault_proxy_probe',
+            {
+                ...ipParams,
+                ip: cleanIp,
+                proxy: null,
+                includeReputation: true,
+                includeReport: true,
+                allowPrivateHosts: Boolean(allowPrivateProxyHosts)
+            },
+            Math.max(PROBE_RPC_TIMEOUT_MS, 45_000)
         );
     }
 
@@ -2231,6 +2279,7 @@ export function createVaultStreamRunner({
         startAccountSession,
         stopAccountSession,
         probeProxy,
+        diagnoseExitIp,
         rotateProxy,
         isAccountBusy,
         getSession,

@@ -1064,9 +1064,11 @@ function createV4WorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             const row = state.account_grants.find((g) => g.id === params[0]);
             if (!row) return { rows: [] };
             row.proxy_override_meta_json = typeof params[1] === 'string' ? JSON.parse(params[1]) : cloneValue(params[1]);
-            row.proxy_override_updated_at = params[2];
-            row.proxy_override_updated_by = params[3];
-            row.updated_at = params[2];
+            if (params.length >= 4) {
+                row.proxy_override_updated_at = params[2];
+                row.proxy_override_updated_by = params[3];
+                row.updated_at = params[2];
+            }
             return { rows: [cloneValue(row)] };
         }
         if (norm.startsWith('UPDATE vault.account_grants SET note = $2')) {
@@ -1533,21 +1535,21 @@ async function createCredProxyTestHarness({
             error: null
         };
     };
-    const effectiveProbeImpl = async (proxy) => {
+    const effectiveProbeImpl = async (proxy, opts = {}) => {
         probeCalls.push(cloneValue(proxy));
         if (typeof probeProxyImpl === 'function') {
-            return probeProxyImpl(proxy);
+            return probeProxyImpl(proxy, opts);
         }
         const keyFull = proxy?.host && proxy?.port ? `${proxy.type}://${proxy.host}:${proxy.port}` : String(proxy?.type || '');
         const keyHp = proxy?.host && proxy?.port ? `${proxy.host}:${proxy.port}` : '';
         const rule = probeRules.get(keyFull) ?? probeRules.get(keyHp) ?? probeRules.get(proxy?.type) ?? null;
         if (typeof rule === 'function') {
-            return rule(proxy);
+            return rule(proxy, opts);
         }
         if (rule) {
             return { checkedAt: clock.now().toISOString(), latencyMs: 42, ...cloneValue(rule) };
         }
-        return {
+        const baseProbe = {
             ok: true,
             ip: proxy?.host || '203.0.113.10',
             country: 'US',
@@ -1559,6 +1561,29 @@ async function createCredProxyTestHarness({
             checkedAt: clock.now().toISOString(),
             error: null
         };
+        if (opts?.includeReputation) {
+            baseProbe.reputation = {
+                schemaVersion: 2,
+                ip: baseProbe.ip,
+                country: 'US',
+                timezone: 'America/New_York',
+                overallScore: 96,
+                riskScore: 4,
+                grade: 'A',
+                recommendation: 'adopt',
+                verdictLabelZh: '建议采用',
+                verdictReasonZh: '原生住宅 IP · 0 欺诈风险',
+                shortReasonZh: '原生住宅',
+                sourcesAvailable: 6,
+                checkedAt: baseProbe.checkedAt,
+                flags: { isResidential: true, isDatacenter: false, isTor: false, isBlacklisted: false },
+                providers: {
+                    ippure: { status: 'ok', score: 98, summaryZh: '原生住宅 · 2% 风险', url: 'https://ippure.com/' },
+                    scamalytics: { status: 'ok', score: 100, summaryZh: '欺诈分 0 / 100', url: `https://scamalytics.com/ip/${baseProbe.ip}` }
+                }
+            };
+        }
+        return baseProbe;
     };
 
     const spawnImpl = (cmd, args = [], opts = {}) => {
@@ -3223,10 +3248,14 @@ test('5. Flat cloud release isolation, server.mjs vault_proxy_probe & vault_prox
         assert.ok(indexHtml.includes(badgeField), `index.html must read safe availability flag "${badgeField}"`);
     }
 
-    // Proxy override editor form & endpoints
+    // Proxy override editor form & endpoints + shared subaccount IP check / diagnose / QR endpoints
     assert.match(indexHtml, /\/api\/workspaces\/accounts\/\$\{encodeURIComponent\([^)]+\)\}\/proxy\/test/, 'index.html must wire /proxy/test');
     assert.match(indexHtml, /\/api\/workspaces\/accounts\/\$\{encodeURIComponent\([^)]+\)\}\/proxy\/rotate/, 'index.html must wire Client Edition /proxy/rotate');
     assert.match(indexHtml, /\/api\/workspaces\/accounts\/\$\{encodeURIComponent\([^)]+\)\}\/proxy/, 'index.html must wire /proxy PUT & DELETE');
+    assert.match(indexHtml, /\/api\/workspaces\/accounts\/\$\{encodeURIComponent\([^)]+\)\}\/check-proxy/, 'index.html must wire subaccount /check-proxy');
+    assert.match(indexHtml, /\/api\/workspaces\/accounts\/\$\{encodeURIComponent\([^)]+\)\}\/diagnose-proxy/, 'index.html must wire subaccount /diagnose-proxy');
+    assert.match(indexHtml, /\/api\/workspaces\/accounts\/\$\{encodeURIComponent\([^)]+\)\}\/proxy-qr/, 'index.html must wire subaccount /proxy-qr');
+    assert.ok(indexHtml.includes('openSharedNetReportModal'), 'index.html must share openSharedNetReportModal across profiles, proxies, and vault subaccounts');
     for (const token of ['socks5', 'http', 'https', 'wireguard', 'ipRotationUrl', 'ipCheckUrl', 'keepExistingPassword', 'lastRotatedAt']) {
         assert.ok(indexHtml.includes(token), `index.html proxy editor must include "${token}"`);
     }
@@ -3760,6 +3789,102 @@ test('6. Manual IP Rotation: success + re-probe + next launch locks new exit-ip 
         assert.equal(launchDriftFail.status, 409, `Next launch after cross-country drift must fail closed 409, got ${launchDriftFail.status}: ${launchDriftFail.text}`);
         assert.equal(launchDriftFail.json?.code, VAULT_ERROR_CODES.PROXY_GEO_MISMATCH);
         assertZeroLeaks(h, 'Test 6h post-rotation geo-drift launch fail-closed');
+
+        // -------------------------------------------------------------------
+        // 6i. Subaccount Shared IP Detection: check-proxy, diagnose-proxy, proxy/test(includeReputation), proxy-qr & lastProbe.reputation persistence
+        // -------------------------------------------------------------------
+        h.probeRules.delete('socks5://203.0.113.10:1080');
+        const testWithRep = await h.api('POST', `/api/workspaces/accounts/${acc1.accountId}/proxy/test`, {
+            cookie: memberA.cookie,
+            body: {
+                type: 'socks5',
+                host: '203.0.113.10',
+                port: 1080,
+                keepExistingPassword: true,
+                includeReputation: true
+            }
+        });
+        assert.equal(testWithRep.status, 200, `proxy/test with includeReputation failed: ${testWithRep.text}`);
+        assert.equal(testWithRep.json?.reputation?.overallScore, 96);
+        assert.equal(testWithRep.json?.reputation?.recommendation, 'adopt');
+
+        const chkRes = await h.api('POST', `/api/workspaces/accounts/${acc1.accountId}/check-proxy`, {
+            cookie: memberA.cookie,
+            body: {}
+        });
+        assert.equal(chkRes.status, 200, `Vault subaccount check-proxy failed: ${chkRes.text}`);
+        assert.equal(chkRes.json?.result?.ok, true);
+        assert.equal(chkRes.json?.result?.reputation?.overallScore, 96);
+        assert.equal(chkRes.json?.proxyOverride?.lastProbe?.reputation?.overallScore, 96);
+        assertTextContainsNoSecrets(chkRes.text, [proxyPasswordSecret], 'Vault subaccount check-proxy response');
+
+        const diagRes = await h.api('POST', `/api/workspaces/accounts/${acc1.accountId}/diagnose-proxy`, {
+            cookie: memberA.cookie,
+            body: { force: true }
+        });
+        assert.equal(diagRes.status, 200, `Vault subaccount diagnose-proxy failed: ${diagRes.text}`);
+        assert.equal(diagRes.json?.report?.ok, true);
+        assert.equal(diagRes.json?.report?.reputation?.recommendation, 'adopt');
+        assert.ok(diagRes.json?.report?.reputation?.providers?.ippure);
+        assertTextContainsNoSecrets(diagRes.text, [proxyPasswordSecret], 'Vault subaccount diagnose-proxy response');
+
+        // Re-grant acc1 to Member B (WITHOUT custom proxy override) -> NEVER sees Member A's rotation token or password, and proxy-qr returns 404
+        const reGrantB = await h.api('POST', '/api/admin/account-grants', {
+            body: { userId: memberB.id, accountIds: [acc1.accountId] }
+        });
+        assert.equal(reGrantB.status, 200);
+        const chkMemberB = await h.api('POST', `/api/workspaces/accounts/${acc1.accountId}/check-proxy`, {
+            cookie: memberB.cookie,
+            body: {}
+        });
+        assertTextContainsNoSecrets(chkMemberB.text, allRotSecrets, 'Cross-member check-proxy isolation');
+
+        // Persisted reputation is returned on subsequent GET /api/workspaces/accounts
+        const listWithRep = await h.api('GET', '/api/workspaces/accounts', { cookie: memberA.cookie });
+        const itemWithRep = listWithRep.json.items.find((i) => i.accountId === acc1.accountId);
+        assert.equal(itemWithRep?.proxyOverride?.lastProbe?.reputation?.overallScore, 96);
+
+        // Unauthorized memberExp (not granted acc1) MUST receive 403 on check-proxy / diagnose-proxy / proxy-qr
+        for (const [mth, ep] of [
+            ['POST', 'check-proxy'],
+            ['POST', 'diagnose-proxy'],
+            ['GET', 'proxy-qr']
+        ]) {
+            const unauth = await h.api(mth, `/api/workspaces/accounts/${acc1.accountId}/${ep}`, {
+                cookie: memberExp.cookie,
+                ...(mth === 'POST' ? { body: {} } : {})
+            });
+            assert.equal(unauth.status, 403, `Unauthorized memberExp ${ep} must return 403, got ${unauth.status}`);
+        }
+
+        // Member B (granted acc1 WITHOUT custom proxy override) gets 404 on proxy-qr (default exit is server-managed)
+        const qrNoOverride = await h.api('GET', `/api/workspaces/accounts/${acc1.accountId}/proxy-qr`, {
+            cookie: memberB.cookie
+        });
+        assert.equal(qrNoOverride.status, 404);
+
+        const qrRes = await h.api('GET', `/api/workspaces/accounts/${acc1.accountId}/proxy-qr`, {
+            cookie: memberA.cookie
+        });
+        assert.equal(qrRes.status, 200, `Authorized memberA proxy-qr failed: ${qrRes.text}`);
+        assert.equal(qrRes.json?.proxy?.host, '203.0.113.10');
+        assert.equal(qrRes.json?.proxy?.port, 1080);
+
+        // Shared proxy-qr.mjs reputation HTML helpers render cleanly and escape untrusted strings
+        const sharedQrMod = await import('../fingerprint/shared/proxy-qr.mjs');
+        const pillHtml = sharedQrMod.renderIpReputationPillHtml(chkRes.json.result.reputation, {
+            action: 'open-vault-net-report',
+            idAttr: 'data-account-id',
+            idValue: acc1.accountId
+        });
+        assert.match(pillHtml, /data-action="open-vault-net-report"/);
+        assert.match(pillHtml, /✓ 96/);
+        const reportHtml = sharedQrMod.renderIpNetReportBodyHtml({
+            report: diagRes.json.report,
+            isZh: true
+        });
+        assert.match(reportHtml, /IPPure/);
+        assert.match(reportHtml, /96 \/ 100/);
     } finally {
         await h.close();
     }

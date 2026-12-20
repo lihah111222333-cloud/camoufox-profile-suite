@@ -956,6 +956,63 @@ function normalizeSafeRotationStatus(rawStatus) {
     };
 }
 
+export function sanitizeSafeIpReputation(rawRep) {
+    if (!isPlainRecord(rawRep)) return null;
+    const toFiniteOrNull = (v) => {
+        if (v === null || v === undefined || v === '') return null;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+    };
+    const toSafeStr = (v, max = 300) => (typeof v === 'string' && v.trim() ? sanitizeSafeProbeError(v.trim().slice(0, max)) : null);
+    const providers = {};
+    if (isPlainRecord(rawRep.providers)) {
+        for (const [k, pv] of Object.entries(rawRep.providers)) {
+            if (!/^[a-z0-9_-]{1,32}$/i.test(k) || !isPlainRecord(pv)) continue;
+            providers[k] = {
+                status: toSafeStr(pv.status, 32) || 'error',
+                score: toFiniteOrNull(pv.score),
+                riskScore: toFiniteOrNull(pv.riskScore),
+                summaryZh: toSafeStr(pv.summaryZh, 240),
+                summaryEn: toSafeStr(pv.summaryEn, 240),
+                url: typeof pv.url === 'string' && /^https?:\/\//i.test(pv.url.trim()) ? pv.url.trim().slice(0, 400) : null
+            };
+        }
+    }
+    const flags = isPlainRecord(rawRep.flags)
+        ? {
+            isResidential: typeof rawRep.flags.isResidential === 'boolean' ? rawRep.flags.isResidential : null,
+            isDatacenter: typeof rawRep.flags.isDatacenter === 'boolean' ? rawRep.flags.isDatacenter : null,
+            isNative: typeof rawRep.flags.isNative === 'boolean' ? rawRep.flags.isNative : null,
+            isBroadcast: typeof rawRep.flags.isBroadcast === 'boolean' ? rawRep.flags.isBroadcast : null,
+            isProxyOrVpn: typeof rawRep.flags.isProxyOrVpn === 'boolean' ? rawRep.flags.isProxyOrVpn : null,
+            isTor: typeof rawRep.flags.isTor === 'boolean' ? rawRep.flags.isTor : null,
+            isBlacklisted: typeof rawRep.flags.isBlacklisted === 'boolean' ? rawRep.flags.isBlacklisted : null
+        }
+        : null;
+    return {
+        schemaVersion: toFiniteOrNull(rawRep.schemaVersion) ?? 2,
+        ip: toSafeStr(rawRep.ip, 64),
+        country: rawRep.country ? String(rawRep.country).trim().toUpperCase().slice(0, 8) : null,
+        timezone: toSafeStr(rawRep.timezone, 64),
+        overallScore: toFiniteOrNull(rawRep.overallScore),
+        riskScore: toFiniteOrNull(rawRep.riskScore),
+        grade: toSafeStr(rawRep.grade, 8),
+        recommendation: ['adopt', 'caution', 'reject'].includes(rawRep.recommendation) ? rawRep.recommendation : 'caution',
+        verdictLabelZh: toSafeStr(rawRep.verdictLabelZh, 64),
+        verdictLabelEn: toSafeStr(rawRep.verdictLabelEn, 64),
+        verdictReasonZh: toSafeStr(rawRep.verdictReasonZh, 320),
+        verdictReasonEn: toSafeStr(rawRep.verdictReasonEn, 320),
+        shortReasonZh: toSafeStr(rawRep.shortReasonZh, 120),
+        shortReasonEn: toSafeStr(rawRep.shortReasonEn, 120),
+        reasonsZh: Array.isArray(rawRep.reasonsZh) ? rawRep.reasonsZh.slice(0, 8).map((x) => toSafeStr(x, 120)).filter(Boolean) : [],
+        reasonsEn: Array.isArray(rawRep.reasonsEn) ? rawRep.reasonsEn.slice(0, 8).map((x) => toSafeStr(x, 120)).filter(Boolean) : [],
+        sourcesAvailable: toFiniteOrNull(rawRep.sourcesAvailable) ?? 0,
+        checkedAt: toSafeStr(rawRep.checkedAt, 64) || new Date().toISOString(),
+        ...(flags ? { flags } : {}),
+        providers
+    };
+}
+
 export function buildSafeProxyOverrideMeta(
     normalizedProxy,
     probeResult = null,
@@ -970,6 +1027,7 @@ export function buildSafeProxyOverrideMeta(
     let lastProbe = null;
     if (isPlainRecord(probeResult)) {
         const lat = Number(probeResult.latencyMs);
+        const safeRep = sanitizeSafeIpReputation(probeResult.reputation);
         lastProbe = {
             ok: Boolean(probeResult.ok),
             ip: probeResult.ip ? String(probeResult.ip).trim() : null,
@@ -980,7 +1038,8 @@ export function buildSafeProxyOverrideMeta(
             org: probeResult.org ? String(probeResult.org).trim() : null,
             latencyMs: Number.isFinite(lat) ? lat : null,
             checkedAt: probeResult.checkedAt ? String(probeResult.checkedAt) : new Date().toISOString(),
-            error: sanitizeSafeProbeError(probeResult.error)
+            error: sanitizeSafeProbeError(probeResult.error),
+            ...(safeRep ? { reputation: safeRep } : {})
         };
     }
 

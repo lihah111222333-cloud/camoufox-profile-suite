@@ -1261,7 +1261,7 @@
       function ensureSharedQr() {
         if (sharedQr) return Promise.resolve(sharedQr);
         if (!sharedQrPromise) {
-          sharedQrPromise = import(`${resolveCloudBasePath()}/shared/proxy-qr.mjs`)
+          sharedQrPromise = import(`${resolveCloudBasePath()}/shared/proxy-qr.mjs?v=2`)
             .then((m) => { sharedQr = m; return m; })
             .catch((err) => { sharedQrPromise = null; throw err; });
         }
@@ -3174,7 +3174,17 @@
         </div>`;
       }
 
-      function renderVaultExitCell(w) {
+      function vaultProxyCheckKey(w) {
+        if (!w || !w.accountId) return '';
+        const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        const targetSig = po
+          ? `${String(po.type || 'socks5').toLowerCase()}://${po.host || ''}:${po.port || ''}`
+          : `default:${w.exitIp || ''}`;
+        return `vault:${w.accountId}:${targetSig}`;
+      }
+
+      function renderVaultExitCell(w, { isBusy = false, canLaunch = false } = {}) {
+        const accountId = String(w.accountId || '');
         const deviceLine = [w.os, w.deviceModel].filter(Boolean).join(' · ') || '-';
         const exitParts = [];
         if (w.exitRegion) {
@@ -3189,26 +3199,51 @@
         const localeTz = [w.resolvedLocale, w.resolvedTimezone].filter(Boolean).join(' / ');
 
         const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        const vKey = vaultProxyCheckKey(w);
+        const chk = vKey ? proxyChecks.get(vKey) : null;
+        const pending = chk?.status === 'pending';
+        const rep = chk?.reputation || po?.lastProbe?.reputation || null;
+        const canCheck = Boolean(po || w.exitIp);
+        const btnCls = pending ? 'pending' : (chk?.status === 'error' ? 'err' : (chk?.status === 'ok' ? 'ok' : ''));
+        const probeTitle = pending
+          ? '检测中…'
+          : (chk?.error ? `${chk.error}（点击重检）` : '检测代理出口 IP 与 6 源纯净度');
+
         let exitBlockHtml = '';
         if (po) {
           const endpoint = formatProxyOverrideEndpoint(po);
-          const probeLine = formatProxyProbeSummary(po.lastProbe);
+          const country = chk?.country || po.lastProbe?.country || '';
+          const ip = chk?.ip || po.lastProbe?.ip || '';
+          const fl = sharedQr ? sharedQr.flag(country) : '';
+          const probeLine = (country || ip)
+            ? `${fl ? `${fl} ` : ''}${[country, po.lastProbe?.city, ip].filter(Boolean).join(' · ')}`
+            : formatProxyProbeSummary(po.lastProbe);
           const rotatedLine = po.lastRotatedAt ? formatShortIsoTime(po.lastRotatedAt) : '';
+          const canQr = canLaunch && (sharedQr
+            ? sharedQr.isQrSupportedProxyKind(po.type)
+            : /^(socks5h?|socks|https?)$/i.test(po.type || 'socks5'));
           exitBlockHtml = `
-            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;">
+            <div class="px-row" style="margin-top:3px;">
+              <button type="button" class="px-icon-btn ${btnCls}" data-action="check-vault-proxy" data-account-id="${esc(accountId)}" title="${esc(probeTitle)}" ${pending || isBusy ? 'disabled' : ''}>${ICON_PROBE}</button>
               <span class="pill accent"${po.label ? ` title="备注: ${esc(po.label)}"` : ''}>自定义代理</span>
-              <span class="mono" style="font-size:11px;word-break:break-all;">${esc(endpoint)}</span>
+              <span class="mono" style="font-size:11px;word-break:break-all;cursor:pointer;" data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="点击查看出口网络与 6 源评测">${esc(endpoint)}</span>
+              ${canQr ? `<button type="button" class="px-icon-btn" data-action="open-vault-proxy-qr" data-account-id="${esc(accountId)}" title="手机扫码连接代理">${ICON_QR}</button>` : ''}
             </div>
-            ${probeLine ? `<div class="muted mono" style="font-size:11px;margin-top:2px;">出口: ${esc(probeLine)}</div>` : ''}
+            ${probeLine ? `<div class="muted mono" style="font-size:11px;margin-top:2px;">出口: ${esc(probeLine)}</div>` : (pending ? '<div class="muted" style="font-size:11px;margin-top:2px;">⏳ 检测出口中…</div>' : '')}
+            ${rep ? renderRepPill(rep, accountId, { action: 'open-vault-net-report', idAttr: 'data-account-id' }) : ''}
+            ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;margin-top:2px;">⚠ ${esc(chk.error)}</div>` : ''}
             ${rotatedLine ? `<div class="muted" style="font-size:11px;margin-top:1px;">上次轮换: ${esc(rotatedLine)}</div>` : ''}
             <div class="muted" style="font-size:11px;margin-top:1px;">原出口: ${esc(defaultExitLine)}</div>
           `;
         } else {
           exitBlockHtml = `
-            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;">
+            <div class="px-row" style="margin-top:3px;">
+              ${canCheck ? `<button type="button" class="px-icon-btn ${btnCls}" data-action="check-vault-proxy" data-account-id="${esc(accountId)}" title="${esc(probeTitle)}" ${pending || isBusy ? 'disabled' : ''}>${ICON_PROBE}</button>` : ''}
               <span class="pill">默认出口</span>
-              <span class="muted" style="font-size:11px;">${esc(defaultExitLine)}</span>
+              <span class="muted" style="font-size:11px;${canCheck ? 'cursor:pointer;' : ''}" ${canCheck ? `data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="点击查看出口网络与 6 源评测"` : ''}>${esc(defaultExitLine)}</span>
             </div>
+            ${rep ? renderRepPill(rep, accountId, { action: 'open-vault-net-report', idAttr: 'data-account-id' }) : ''}
+            ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;margin-top:2px;">⚠ ${esc(chk.error)}</div>` : ''}
           `;
         }
 
@@ -3385,6 +3420,9 @@
               actionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '启动云端浏览器'}</button>`;
             }
           }
+          if (po || w.exitIp) {
+            actionsHtml += `<button type="button" class="sm" data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="查看代理出口网络与 6 源纯净度检测">IP 检测</button>`;
+          }
           if (canLaunch) {
             actionsHtml += `<button type="button" class="sm" data-action="open-vault-proxy-modal" data-account-id="${esc(accountId)}" ${isRunningOrStarting ? 'disabled title="运行中不可修改代理，请先停止会话；修改将在下次启动生效"' : (isRotating ? 'disabled title="轮换并探测中…"' : 'title="为当前分配配置自定义代理覆盖"')}>编辑代理</button>`;
             if (po) {
@@ -3418,7 +3456,7 @@
               ${subMeta.length ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(subMeta.join(' · '))}</div>` : ''}
             </td>
             <td>${renderVaultCredentialControls(w)}</td>
-            <td>${renderVaultExitCell(w)}</td>
+            <td>${renderVaultExitCell(w, { isBusy, canLaunch })}</td>
             <td>
               <div>${esc(expiryText)}</div>
               <div class="muted" style="font-size:11px;margin-top:2px;">单次上限 ${esc(maxMin)} 分钟</div>
@@ -3583,9 +3621,12 @@
                   <div>${esc(addr)}</div>
                   ${hasCreds ? `<div class="muted" style="font-size:11px;margin-top:2px;">认证：${esc(credText)}</div>` : ''}
                 </td>
-                <td class="muted">${esc(px.country || '-')} / ${esc(px.last_ip || '-')} / ${esc(px.last_timezone || '-')}</td>
+                <td class="muted">
+                  <div>${esc(px.country || '-')} / ${esc(px.last_ip || '-')} / ${esc(px.last_timezone || '-')}</div>
+                  ${(proxyChecks.get(px.id)?.reputation || px.last_reputation) ? renderRepPill(proxyChecks.get(px.id)?.reputation || px.last_reputation, px.id, { action: 'check-proxy', idAttr: 'data-id' }) : ''}
+                </td>
                 <td class="actions">
-                  <button type="button" class="sm" data-action="check-proxy" data-id="${esc(px.id)}">检测出口</button>
+                  <button type="button" class="sm" data-action="check-proxy" data-id="${esc(px.id)}">IP 检测</button>
                   <button type="button" class="sm" data-action="open-proxy-qr" data-id="${esc(px.id)}">二维码</button>
                   <button type="button" class="danger sm" data-action="delete-proxy" data-id="${esc(px.id)}">删除</button>
                 </td>
@@ -4418,7 +4459,12 @@
               <div style="margin-top:4px;">${esc(probe.error || '无法通过该代理连通公网检测目标')}</div>
             </div>`;
           }
-          const boxClass = geoCompatible ? 'ok-box' : (allowCross ? 'warn-box' : 'err-box');
+          const rep = probe.reputation || null;
+          const repTone = rep && sharedQr ? sharedQr.recommendationTone(rep.recommendation) : (rep?.recommendation || null);
+          const geoBoxClass = geoCompatible ? 'ok-box' : (allowCross ? 'warn-box' : 'err-box');
+          const boxClass = geoBoxClass === 'err-box' || repTone === 'reject'
+            ? 'err-box'
+            : (geoBoxClass === 'warn-box' || repTone === 'caution' ? 'warn-box' : 'ok-box');
           const geoLine = !expCty
             ? '账号未限定出口国家'
             : (geoCompatible
@@ -4426,12 +4472,22 @@
               : (allowCross
                 ? `⚠ 跨国家出口（账号要求 ${expCty}，代理实际为 ${actCty || '未知'}；管理员已允许跨国家覆盖，ProfileSpecV2 指纹仍锁定）`
                 : `✕ 国家冲突（账号要求 ${expCty}，代理实际为 ${actCty || '未知'}；当前授权禁止跨国家覆盖，保存将被拦截）`));
+          const repPillHtml = rep ? renderRepPill(rep, '', { interactive: false }) : '';
+          const repReasonHtml = rep?.verdictReasonZh
+            ? `<div style="margin-top:4px;font-size:12px;">${esc(rep.verdictReasonZh)}</div>`
+            : '';
+          const headTitle = !geoCompatible
+            ? (allowCross ? '⚠ 代理连通但跨国家' : '✕ 代理连通但国家不匹配')
+            : (repTone === 'reject'
+              ? '⛔ 代理连通，但出口 IP 风控风险过高（不建议采用）'
+              : (repTone === 'caution' ? '⚠ 代理连通，但出口 IP 存在风控提示' : '✓ 代理连通性正常'));
           return `<div class="${boxClass}" style="margin-bottom:0;">
-            <div><strong>${geoCompatible ? '✓ 代理连通性正常' : (allowCross ? '⚠ 代理连通但跨国家' : '✕ 代理连通但国家不匹配')}</strong></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><strong>${headTitle}</strong>${repPillHtml}</div>
             <div class="mono" style="margin-top:4px;font-size:12px;">
               出口 IP: ${esc(ip)} · 地区: ${esc(geo)} · 时区: ${esc(tz)} · 运营商: ${esc(org)} · 延迟: ${esc(lat)}
             </div>
             <div style="margin-top:4px;font-size:12px;">${esc(geoLine)}</div>
+            ${repReasonHtml}
           </div>`;
         };
 
@@ -4670,12 +4726,13 @@
             }
             setBusy(true, 'test');
             if (probeBox) {
-              probeBox.innerHTML = '<div class="muted" style="font-size:12px;">正在从云端宿主实时探测代理出口 IP 与地理位置…</div>';
+              probeBox.innerHTML = '<div class="muted" style="font-size:12px;">正在从云端宿主实时探测代理出口 IP 与 6 源风控纯净度…</div>';
             }
             try {
+              await ensureSharedQr().catch(() => {});
               const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy/test`, {
                 method: 'POST',
-                body: payload
+                body: { ...payload, includeReputation: true }
               });
               const probe = res?.probe && typeof res.probe === 'object' ? { ...res, ...res.probe } : res;
               if (probeBox) {
@@ -5313,14 +5370,26 @@
       const ICON_PROBE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h12M12 3l4 4-4 4M20 17H8M12 13l-4 4 4 4"/></svg>';
       const ICON_QR = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h2v2h-2ZM19 14h1M14 20h2M19 19h1v1"/></svg>';
 
-      function renderRepPill(rep, profileId) {
+      function renderRepPill(rep, targetId, { action = 'open-profile-net-report', idAttr = 'data-id', interactive = true } = {}) {
         if (!rep) return '';
-        const tone = sharedQr ? sharedQr.recommendationTone(rep.recommendation) : 'caution';
+        if (sharedQr && typeof sharedQr.renderIpReputationPillHtml === 'function') {
+          return sharedQr.renderIpReputationPillHtml(rep, {
+            action,
+            idAttr,
+            idValue: targetId,
+            isZh: true,
+            interactive
+          });
+        }
+        const tone = rep.recommendation === 'adopt' ? 'adopt' : (rep.recommendation === 'reject' ? 'reject' : 'caution');
         const cls = tone === 'adopt' ? 'ok' : tone === 'reject' ? 'danger' : 'warn';
         const mark = tone === 'adopt' ? '✓' : tone === 'reject' ? '✕' : '!';
         const score = rep.overallScore != null ? Math.round(rep.overallScore) : '?';
-        const reason = sharedQr ? sharedQr.deriveShortReason(rep, true) : (rep.verdictLabelZh || '');
-        return `<button type="button" class="pill ${cls}" style="cursor:pointer;padding:1px 8px;margin-top:3px;" data-action="open-profile-net-report" data-id="${esc(profileId)}" title="${esc(rep.verdictReasonZh || '点击查看 6 源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</button>`;
+        const reason = rep.shortReasonZh || rep.verdictLabelZh || '';
+        if (!interactive || !action) {
+          return `<span class="pill ${cls}" style="padding:1px 8px;" title="${esc(rep.verdictReasonZh || '点击查看 6 源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</span>`;
+        }
+        return `<button type="button" class="pill ${cls}" style="cursor:pointer;padding:1px 8px;margin-top:3px;" data-action="${esc(action)}" ${idAttr}="${esc(targetId)}" title="${esc(rep.verdictReasonZh || '点击查看 6 源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</button>`;
       }
 
       function renderProfileProxyCell(p, perms, isProfileBusy) {
@@ -5375,6 +5444,50 @@
         renderProfiles();
       }
 
+      async function checkVaultWorkspaceProxy(accountId, silent = false) {
+        const w = (state.vaultWorkspaces || []).find((x) => String(x?.accountId) === String(accountId));
+        if (!w) return;
+        const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        if (!po && !w.exitIp) return;
+        const vKey = vaultProxyCheckKey(w);
+        if (!vKey || proxyChecks.get(vKey)?.status === 'pending') return;
+        proxyChecks.set(vKey, { ...(proxyChecks.get(vKey) || {}), status: 'pending', error: null });
+        renderVaultWorkspaces();
+        try {
+          const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/check-proxy`, { method: 'POST', body: {} });
+          const r = res?.result || {};
+          if (r.ok === false) throw new Error(r.error || '出口不可达或认证失败');
+          proxyChecks.set(vKey, {
+            status: 'ok',
+            ip: r.ip,
+            country: r.country,
+            timezone: r.timezone,
+            ms: r.ms ?? r.latencyMs,
+            reputation: r.reputation || null
+          });
+          if (res?.proxyOverride && w.proxyOverride) {
+            w.proxyOverride = res.proxyOverride;
+          } else if (po) {
+            po.lastProbe = {
+              ...(po.lastProbe || {}),
+              ok: true,
+              ip: r.ip || po.lastProbe?.ip || null,
+              country: r.country || po.lastProbe?.country || null,
+              timezone: r.timezone || po.lastProbe?.timezone || null,
+              latencyMs: r.ms ?? r.latencyMs ?? po.lastProbe?.latencyMs ?? null,
+              ...(r.reputation ? { reputation: r.reputation } : {})
+            };
+          }
+          autoCheckedAt.set(vKey, Date.now() + 15 * 60 * 1000);
+          if (!silent) showNotice(`✅ 代理出口：${r.country || ''} ${r.ip || ''}${r.ms != null ? ` (${r.ms}ms)` : ''}`);
+        } catch (e) {
+          proxyChecks.set(vKey, { ...(proxyChecks.get(vKey) || {}), status: 'error', error: e.message || '检测失败' });
+          autoCheckedAt.set(vKey, Date.now() + 60 * 1000);
+          if (!silent) showAlert(e.message || '代理检测失败');
+        }
+        renderVaultWorkspaces();
+      }
+
       function scheduleAutoProxyChecks() {
         if (!state.me) return;
         const now = Date.now();
@@ -5392,69 +5505,153 @@
             scheduleAutoProxyChecks();
           });
         }
+        for (const w of (state.vaultWorkspaces || [])) {
+          if (autoCheckInFlight >= 3) break;
+          const po = hasActiveProxyOverride(w?.proxyOverride) ? w.proxyOverride : null;
+          if (po && String(po.type || '').toLowerCase() === 'wireguard') continue;
+          if (!po && !w?.exitIp) continue;
+          const vKey = vaultProxyCheckKey(w);
+          if (!vKey || proxyChecks.get(vKey)?.status === 'pending' || (autoCheckedAt.get(vKey) || 0) > now) continue;
+          const rep = proxyChecks.get(vKey)?.reputation || po?.lastProbe?.reputation;
+          const knownIp = po ? po.lastProbe?.ip : w.exitIp;
+          if (knownIp && rep?.checkedAt && (now - Date.parse(rep.checkedAt)) < 15 * 60 * 1000) continue;
+          autoCheckInFlight += 1;
+          autoCheckedAt.set(vKey, now + 60 * 1000);
+          checkVaultWorkspaceProxy(w.accountId, true).finally(() => {
+            autoCheckInFlight = Math.max(0, autoCheckInFlight - 1);
+            scheduleAutoProxyChecks();
+          });
+        }
       }
 
-      async function openProfileNetReport(profileId) {
-        const prof = state.profiles.find((x) => x?.id === profileId);
-        if (!prof?.proxy) return;
+      async function openSharedNetReportModal({ titleLabel, getCachedState, runDiagnose }) {
         const m = await ensureSharedQr();
-        const pxId = prof.proxy.id || prof.proxy_id;
         let report = null, err = '', loading = false, closed = false;
         const paint = () => {
           const el = document.getElementById('mNetBody');
           const btn = document.getElementById('mNetRun');
           if (!el) return;
           if (btn) { btn.disabled = loading; btn.textContent = loading ? '检测中…' : '重新实时检测'; }
-          const chk = proxyChecks.get(pxId);
-          const rep = report?.reputation || chk?.reputation || prof.proxy.last_reputation;
-          const ip = report?.exit?.ip || rep?.ip || chk?.ip || prof.proxy.last_ip || '-';
-          const country = report?.exit?.country || chk?.country || prof.proxy.country || '-';
-          const cards = m.PROVIDER_ORDER.map((d) => {
-            const pv = rep?.providers?.[d.id];
-            const b = m.providerBadgeMeta(pv, true);
-            const bCls = b.cls === 'adopt' ? 'ok' : b.cls === 'reject' ? 'danger' : b.cls === 'caution' ? 'warn' : '';
-            const rawUrl = String(pv?.url || d.fallbackUrl(ip !== '-' ? ip : '') || '');
-            const link = /^https?:\/\//i.test(rawUrl) ? `<a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;text-decoration:none;margin-left:6px;">原站 ↗</a>` : '';
-            return `<div class="stat-box"><div class="stat-label" style="display:flex;justify-content:space-between;align-items:center;"><strong>${esc(d.name)}</strong><span><span class="pill ${bCls}">${esc(b.text)}</span>${link}</span></div><div style="font-size:12px;">${esc(pv?.summaryZh || pv?.summaryEn || (loading ? '检测中…' : '点击右上角原站查看或点下方检测'))}</div></div>`;
-          }).join('');
-          el.innerHTML = `${err ? `<div class="err-box">${esc(err)}</div>` : ''}
-            <div class="stat-grid">
-              <div class="stat-box"><div class="stat-label">出口 IP</div><div class="stat-val mono">${esc(ip)}</div></div>
-              <div class="stat-box"><div class="stat-label">国家 / 时区</div><div class="stat-val">${esc(m.flag(country))} ${esc(country)} · ${esc(report?.exit?.timezone || prof.proxy.last_timezone || '-')}</div></div>
-              <div class="stat-box"><div class="stat-label">综合评分</div><div class="stat-val">${rep?.overallScore != null ? `${Math.round(rep.overallScore)} / 100 (${esc(rep.verdictLabelZh || '')})` : (loading ? '检测中…' : '未检')}</div></div>
-            </div>
-            ${rep?.verdictReasonZh ? `<div class="info-box" style="margin-bottom:12px;"><div class="notice-body">${esc(rep.verdictReasonZh)}</div></div>` : ''}
-            ${cards ? `<div class="stat-grid">${cards}</div>` : (loading ? '<div class="muted">正在实时探测出口与 6 源纯净度…</div>' : '')}`;
+          const snap = getCachedState() || {};
+          const rep = report?.reputation || snap.reputation || null;
+          const ip = report?.exit?.ip || rep?.ip || snap.ip || '-';
+          const country = report?.exit?.country || rep?.country || snap.country || '-';
+          const timezone = report?.exit?.timezone || rep?.timezone || snap.timezone || '-';
+          el.innerHTML = m.renderIpNetReportBodyHtml({
+            report,
+            reputation: rep,
+            ip,
+            country,
+            timezone,
+            loading,
+            error: err,
+            isZh: true
+          });
         };
         const run = async () => {
           loading = true; err = ''; paint();
           try {
-            const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/diagnose-proxy`, { method: 'POST' });
-            if (closed) return;
-            report = res?.report || null;
-            if (report && pxId) {
-              proxyChecks.set(pxId, { status: report.ok ? 'ok' : 'error', ip: report.exit?.ip, country: report.exit?.country, timezone: report.exit?.timezone, reputation: report.reputation, error: report.ok ? null : '出口探测未通过' });
-              renderProfiles();
-            }
-          } catch (e) { err = e.message || '诊断失败'; }
-          loading = false; if (!closed) paint();
+            report = await runDiagnose();
+          } catch (e) {
+            err = e.message || '诊断失败';
+          }
+          loading = false;
+          if (!closed) paint();
         };
-        openModal(`<h3>代理出口与 6 源 IP 检测 · <span class="mono">${esc(prof.proxy.name || prof.proxy.display)}</span></h3><div id="mNetBody"></div><div class="modal-foot"><button type="button" id="mNetRun">重新实时检测</button><button type="button" data-action="close-modal">关闭</button></div>`, { wide: true, onClose: () => { closed = true; } });
+        openModal(`<h3>代理出口与 6 源 IP 检测 · <span class="mono">${esc(titleLabel)}</span></h3><div id="mNetBody"></div><div class="modal-foot"><button type="button" id="mNetRun">重新实时检测</button><button type="button" data-action="close-modal">关闭</button></div>`, { wide: true, onClose: () => { closed = true; } });
         document.getElementById('mNetRun').onclick = run;
         paint();
-        if (!(proxyChecks.get(pxId)?.reputation || prof.proxy.last_reputation)) void run();
+        const initialSnap = getCachedState() || {};
+        if (!initialSnap.reputation) void run();
       }
 
-      async function openProfileProxyQr(profileId, directProxyId = '') {
+      async function openProfileNetReport(profileId) {
+        const prof = state.profiles.find((x) => x?.id === profileId);
+        if (!prof?.proxy) return;
+        const pxId = prof.proxy.id || prof.proxy_id;
+        return openSharedNetReportModal({
+          titleLabel: prof.proxy.name || prof.proxy.display,
+          getCachedState: () => {
+            const chk = proxyChecks.get(pxId);
+            return {
+              ip: chk?.ip || prof.proxy.last_ip || '-',
+              country: chk?.country || prof.proxy.country || '-',
+              timezone: chk?.timezone || prof.proxy.last_timezone || '-',
+              reputation: chk?.reputation || prof.proxy.last_reputation || null
+            };
+          },
+          runDiagnose: async () => {
+            const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/diagnose-proxy`, { method: 'POST' });
+            const repReport = res?.report || null;
+            if (repReport && pxId) {
+              proxyChecks.set(pxId, {
+                status: repReport.ok ? 'ok' : 'error',
+                ip: repReport.exit?.ip,
+                country: repReport.exit?.country,
+                timezone: repReport.exit?.timezone,
+                reputation: repReport.reputation,
+                error: repReport.ok ? null : '出口探测未通过'
+              });
+              renderProfiles();
+            }
+            return repReport;
+          }
+        });
+      }
+
+      async function openVaultNetReport(accountId) {
+        const w = (state.vaultWorkspaces || []).find((x) => String(x?.accountId) === String(accountId));
+        if (!w) return;
+        const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        const vKey = vaultProxyCheckKey(w);
+        const titleLabel = po
+          ? `${w.email || accountId} (${formatProxyOverrideEndpoint(po)})`
+          : `${w.email || accountId} (${w.exitIp || '默认出口'})`;
+        return openSharedNetReportModal({
+          titleLabel,
+          getCachedState: () => {
+            const cur = (state.vaultWorkspaces || []).find((x) => String(x?.accountId) === String(accountId)) || w;
+            const curPo = hasActiveProxyOverride(cur.proxyOverride) ? cur.proxyOverride : null;
+            const chk = vKey ? proxyChecks.get(vKey) : null;
+            return {
+              ip: chk?.ip || (curPo ? curPo.lastProbe?.ip : cur.exitIp) || '-',
+              country: chk?.country || (curPo ? curPo.lastProbe?.country : cur.exitCountry) || '-',
+              timezone: chk?.timezone || (curPo ? curPo.lastProbe?.timezone : cur.resolvedTimezone) || '-',
+              reputation: chk?.reputation || curPo?.lastProbe?.reputation || null
+            };
+          },
+          runDiagnose: async () => {
+            const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/diagnose-proxy`, {
+              method: 'POST',
+              body: { force: true }
+            });
+            const repReport = res?.report || null;
+            const cur = (state.vaultWorkspaces || []).find((x) => String(x?.accountId) === String(accountId)) || w;
+            if (res?.proxyOverride && cur.proxyOverride) {
+              cur.proxyOverride = res.proxyOverride;
+            }
+            if (repReport && vKey) {
+              proxyChecks.set(vKey, {
+                status: repReport.ok ? 'ok' : 'error',
+                ip: repReport.exit?.ip,
+                country: repReport.exit?.country,
+                timezone: repReport.exit?.timezone,
+                reputation: repReport.reputation,
+                error: repReport.ok ? null : '出口探测未通过'
+              });
+              autoCheckedAt.set(vKey, Date.now() + 15 * 60 * 1000);
+              renderVaultWorkspaces();
+            }
+            return repReport;
+          }
+        });
+      }
+
+      async function openSharedProxyQrModal(fetchProxyPromise) {
         let format = 'standard', showPass = false, closed = false, px = null, err = '';
         openModal(`<h3>手机扫码连接代理</h3><div id="mQrBody" class="muted" style="text-align:center;padding:20px;">正在读取代理信息…</div><div class="modal-foot" id="mQrFoot"><button type="button" data-action="close-modal">关闭</button></div>`, { onClose: () => { closed = true; } });
         try {
-          const [m, data] = await Promise.all([
-            ensureSharedQr(),
-            directProxyId
-              ? Promise.resolve({ proxy: state.proxies.find((x) => x?.id === directProxyId) })
-              : api(`/api/profiles/${encodeURIComponent(profileId)}/proxy-qr`)
-          ]);
+          const [m, data] = await Promise.all([ensureSharedQr(), fetchProxyPromise]);
           if (closed) return;
           px = data?.proxy;
           if (!px || px.sealed) throw new Error(px?.sealed ? '该代理凭证由服务端加密托管，不支持导出二维码' : '未找到代理信息');
@@ -5495,17 +5692,54 @@
         }
       }
 
+      async function openProfileProxyQr(profileId, directProxyId = '') {
+        return openSharedProxyQrModal(
+          directProxyId
+            ? Promise.resolve({ proxy: state.proxies.find((x) => x?.id === directProxyId) })
+            : api(`/api/profiles/${encodeURIComponent(profileId)}/proxy-qr`)
+        );
+      }
+
+      async function openVaultProxyQr(accountId) {
+        return openSharedProxyQrModal(
+          api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy-qr`)
+        );
+      }
+
       async function checkProxy(id) {
         if (!id) return;
-        try {
-          showNotice('正在检测代理出口...');
-          const r = await api(`/api/proxies/${encodeURIComponent(id)}/check`, { method: 'POST' });
-          showNotice(`代理检测完成：${JSON.stringify(r.result)}`);
-          await loadAll();
-        } catch (e) {
-          showNotice('');
-          showAlert(e.message);
-        }
+        const px = state.proxies.find((x) => x?.id === id);
+        return openSharedNetReportModal({
+          titleLabel: px ? (px.name || `${px.kind || 'socks5'}://${px.host}:${px.port}`) : id,
+          getCachedState: () => {
+            const cur = state.proxies.find((x) => x?.id === id) || px || {};
+            const chk = proxyChecks.get(id);
+            return {
+              ip: chk?.ip || cur.last_ip || '-',
+              country: chk?.country || cur.country || '-',
+              timezone: chk?.timezone || cur.last_timezone || '-',
+              reputation: chk?.reputation || cur.last_reputation || null
+            };
+          },
+          runDiagnose: async () => {
+            const r = await api(`/api/proxies/${encodeURIComponent(id)}/check`, { method: 'POST' });
+            const resObj = r?.result || {};
+            proxyChecks.set(id, {
+              status: resObj.ok !== false ? 'ok' : 'error',
+              ip: resObj.ip,
+              country: resObj.country,
+              timezone: resObj.timezone,
+              reputation: resObj.reputation || null,
+              error: resObj.ok !== false ? null : (resObj.error || '出口探测未通过')
+            });
+            await loadAll();
+            return {
+              ok: resObj.ok !== false,
+              exit: { ip: resObj.ip, country: resObj.country, timezone: resObj.timezone },
+              reputation: resObj.reputation || null
+            };
+          }
+        });
       }
 
       async function deleteProxy(id) {
@@ -6825,6 +7059,15 @@
             break;
           case 'open-vault-proxy-modal':
             openVaultProxyOverrideModal(btn.dataset.accountId);
+            break;
+          case 'check-vault-proxy':
+            checkVaultWorkspaceProxy(btn.dataset.accountId);
+            break;
+          case 'open-vault-net-report':
+            openVaultNetReport(btn.dataset.accountId);
+            break;
+          case 'open-vault-proxy-qr':
+            openVaultProxyQr(btn.dataset.accountId);
             break;
           case 'edit-vault-note':
             openVaultNoteModal(btn.dataset.accountId);

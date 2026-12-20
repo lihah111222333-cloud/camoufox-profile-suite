@@ -615,10 +615,56 @@ function classifyAccountRiskHttpCategory(urlInfo, status) {
     return null;
 }
 
+function looksLikeMalformedMatrixTailAt(str, semiIdx, endIdx) {
+    const cap = Math.min(endIdx, semiIdx + 65);
+    for (let k = semiIdx + 1; k < cap; k += 1) {
+        const c = str[k];
+        if (c === '=' || c === ':' || c === '[') return k > semiIdx + 1;
+        if (c === '/' || c === '?' || c === '#' || URL_TOKEN_END_CHAR_RE.test(c)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+function stripMalformedPathTrackingTail(pathname) {
+    const len = pathname.length;
+    let bracketDepth = 0;
+    for (let i = 0; i < len; i += 1) {
+        const ch = pathname[i];
+        if (ch === '[') {
+            if (pathname[i + 1] === '[') {
+                const prefix = pathname.slice(0, i);
+                return prefix || (pathname.startsWith('/') ? '/' : '');
+            }
+            bracketDepth += 1;
+            continue;
+        }
+        if (ch === ']') {
+            const next = pathname[i + 1];
+            if (bracketDepth === 0 || next === ',' || next === ';') {
+                const prefix = pathname.slice(0, i);
+                return prefix || (pathname.startsWith('/') ? '/' : '');
+            }
+            bracketDepth -= 1;
+            continue;
+        }
+        if (
+            (ch === '&' && looksLikeMalformedAmpQueryAt(pathname, i, len))
+            || (ch === ';' && looksLikeMalformedMatrixTailAt(pathname, i, len))
+        ) {
+            const prefix = pathname.slice(0, i);
+            return prefix || (pathname.startsWith('/') ? '/' : '');
+        }
+    }
+    return pathname;
+}
+
 function maskEmailSegmentsInPath(pathname) {
     const raw = safeToString(pathname);
     if (!raw) return '';
     let out = raw.length > 2048 ? raw.slice(0, 2048) : raw;
+    out = stripMalformedPathTrackingTail(out);
     if (out.includes('@')) out = out.replace(EMAIL_RAW_RE, '[email]');
     if (out.includes('%')) {
         out = out.replace(EMAIL_DOUBLE_ENCODED_RE, '[email]').replace(EMAIL_ENCODED_RE, '[email]');

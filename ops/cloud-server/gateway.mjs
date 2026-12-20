@@ -22,7 +22,8 @@ import { createVaultStreamRunner } from './vault-stream-runner.mjs';
 import {
     VAULT_ERROR_CODES,
     normalizeAndValidateProxyOverride,
-    redactUrlForAudit
+    redactUrlForAudit,
+    sanitizeSafeIpReputation
 } from './account-vault-contract.mjs';
 import {
     DEFAULT_MAX_ARCHIVE_BYTES,
@@ -855,7 +856,7 @@ function serveStaticFile(req, res, baseDir, relPath) {
     const headers = {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Content-Length': String(stat.size),
-        'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+        'Cache-Control': (ext === '.html' || ext === '.mjs') ? 'no-cache' : 'public, max-age=3600',
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'SAMEORIGIN',
         'Referrer-Policy': 'no-referrer'
@@ -1941,6 +1942,7 @@ export function createCloudGateway({
         if (!probe || typeof probe !== 'object' || Array.isArray(probe)) return null;
         const latencyMs = Number(probe.latencyMs);
         const rawErr = probe.error ? String(probe.error).replace(/((?:socks5h?|https?):\/\/[^:@\s/]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3').slice(0, 300) : null;
+        const safeReputation = sanitizeSafeIpReputation(probe.reputation);
         return {
             ok: Boolean(probe.ok),
             ip: probe.ip ? String(probe.ip).trim() : null,
@@ -1951,8 +1953,76 @@ export function createCloudGateway({
             org: probe.org ? String(probe.org).trim() : null,
             latencyMs: Number.isFinite(latencyMs) ? latencyMs : null,
             checkedAt: probe.checkedAt ? String(probe.checkedAt) : new Date().toISOString(),
-            error: probe.ok ? null : rawErr
+            error: probe.ok ? null : rawErr,
+            ...(safeReputation ? { reputation: safeReputation } : {})
         };
+    }
+
+    function lastProbeTzOrNull(lastProbe) {
+        return typeof lastProbe?.timezone === 'string' && lastProbe.timezone.trim()
+            ? lastProbe.timezone.trim()
+            : null;
+    }
+
+    function buildGatewayProxyCheckAndReportPayload(probe, rawReport = null) {
+        const safeProbe = sanitizeGatewayProbeResult(probe) || {
+            ok: false,
+            ip: null,
+            country: null,
+            city: null,
+            region: null,
+            timezone: null,
+            org: null,
+            latencyMs: null,
+            checkedAt: new Date().toISOString(),
+            error: '代理连通性探测失败'
+        };
+        const safeRep = safeProbe.reputation || sanitizeSafeIpReputation(rawReport?.reputation) || null;
+        const exitObj = {
+            ip: safeProbe.ip,
+            country: safeProbe.country,
+            city: safeProbe.city,
+            region: safeProbe.region,
+            timezone: safeProbe.timezone,
+            org: safeProbe.org
+        };
+        const result = {
+            ok: safeProbe.ok,
+            ip: safeProbe.ip || undefined,
+            country: safeProbe.country || undefined,
+            city: safeProbe.city || undefined,
+            region: safeProbe.region || undefined,
+            timezone: safeProbe.timezone || undefined,
+            org: safeProbe.org || undefined,
+            ms: safeProbe.latencyMs ?? undefined,
+            latencyMs: safeProbe.latencyMs,
+            checkedAt: safeProbe.checkedAt,
+            error: safeProbe.ok ? undefined : (safeProbe.error || '代理连通性探测失败'),
+            reputation: safeRep
+        };
+        const safeSteps = Array.isArray(rawReport?.steps)
+            ? rawReport.steps.slice(0, 8).map((s) => ({
+                step: String(s?.step || '').slice(0, 32),
+                status: String(s?.status || '').slice(0, 16),
+                ...(Number.isFinite(Number(s?.ms)) ? { ms: Number(s.ms) } : {})
+            }))
+            : [];
+        const safeNotes = Array.isArray(rawReport?.notes)
+            ? rawReport.notes.slice(0, 8).map((n) => ({
+                code: n?.code ? String(n.code).slice(0, 64) : null,
+                detail: n?.detail
+                    ? String(n.detail).replace(/((?:socks5h?|https?):\/\/[^:@\s/]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3').slice(0, 300)
+                    : null
+            }))
+            : [];
+        const report = {
+            ok: safeProbe.ok,
+            exit: exitObj,
+            reputation: safeRep,
+            steps: safeSteps,
+            notes: safeNotes
+        };
+        return { safeProbe, result, report };
     }
 
     async function resolveExpectedCountryForAccount(vaultStore, canonicalAccountId, accountSummary) {
@@ -4105,7 +4175,13 @@ export function createCloudGateway({
 
                 let rawProbe = null;
                 try {
-                    rawProbe = await vaultRunner.probeProxy(resolvedProxy);
+                    rawProbe = body?.includeReputation === true
+                        ? await vaultRunner.probeProxy(resolvedProxy, {
+                            includeReputation: true,
+                            expectedTimezone: null,
+                            force: Boolean(body?.force)
+                        })
+                        : await vaultRunner.probeProxy(resolvedProxy);
                 } catch (probeErr) {
                     if (
                         probeErr?.status === 503
@@ -4171,8 +4247,208 @@ export function createCloudGateway({
                         geoCompatible,
                         expectedCountry,
                         allowProxyGeoMismatch,
+                        ...(probe.reputation ? { reputation: probe.reputation } : {}),
                         error: probe.ok ? null : (probe.error || '代理连通性探测失败')
                     },
+                    { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+                );
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountProxyDiagMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/(check-proxy|diagnose-proxy|proxy-qr)$/);
+        if (wsAccountProxyDiagMatch) {
+            const op = wsAccountProxyDiagMatch[2];
+            if (req.method !== (op === 'proxy-qr' ? 'GET' : 'POST')) {
+                sendJson(res, 405, { error: 'Method Not Allowed' });
+                return;
+            }
+            const accountId = decodeRouteParam(wsAccountProxyDiagMatch[1], '账号 ID');
+            const body = op === 'proxy-qr' ? {} : await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const requiredPerm = op === 'proxy-qr' ? 'launch_cloud' : 'view';
+                const grantCheck = typeof vaultStore.checkUserAccountGrant === 'function'
+                    ? await vaultStore.checkUserAccountGrant({
+                        userId: user.id,
+                        accountId,
+                        requiredPerm
+                    })
+                    : null;
+                let accountSummary = grantCheck?.account || null;
+                let grant = grantCheck?.grant || null;
+                if (!grantCheck?.allowed) {
+                    if (isAdminUser && typeof vaultStore.getAccount === 'function') {
+                        accountSummary = await vaultStore.getAccount(accountId);
+                        if (!accountSummary) {
+                            sendJson(res, 404, { error: '账号不存在', code: VAULT_ERROR_CODES.NOT_FOUND });
+                            return;
+                        }
+                    } else {
+                        const isExpired = grantCheck?.code === VAULT_ERROR_CODES.GRANT_EXPIRED || grantCheck?.reason === 'expired';
+                        sendJson(res, isExpired ? 410 : 403, {
+                            error: isExpired ? '该账号的授权已过期' : '无权检测该账号的代理出口',
+                            code: grantCheck?.code || (isExpired ? VAULT_ERROR_CODES.GRANT_EXPIRED : VAULT_ERROR_CODES.GRANT_FORBIDDEN)
+                        });
+                        return;
+                    }
+                }
+                if (typeof vaultStore.getAccount === 'function' && (!accountSummary?.exitIp || !accountSummary?.resolvedTimezone)) {
+                    const fullAcct = await vaultStore.getAccount(accountSummary?.id || accountId).catch(() => null);
+                    if (fullAcct) {
+                        accountSummary = { ...fullAcct, ...accountSummary, exitIp: accountSummary?.exitIp || fullAcct.exitIp, resolvedTimezone: accountSummary?.resolvedTimezone || fullAcct.resolvedTimezone };
+                    }
+                }
+                const canonicalAccountId = accountSummary?.id || accountId;
+                const existingRec = typeof vaultStore.getGrantProxyOverrideDecrypted === 'function'
+                    ? await vaultStore.getGrantProxyOverrideDecrypted({
+                        userId: user.id,
+                        accountId: canonicalAccountId,
+                        grantId: grant?.id || null
+                    })
+                    : null;
+                const existingProxy = extractOverrideProxyFromRecord(existingRec);
+
+                if (op === 'proxy-qr') {
+                    if (!existingProxy || !existingProxy.host || !existingProxy.port) {
+                        sendJson(res, 404, {
+                            error: '当前账号使用系统托管默认出口，仅自定义代理覆盖支持导出扫码二维码',
+                            code: VAULT_ERROR_CODES.NOT_FOUND
+                        });
+                        return;
+                    }
+                    const lastProbe = existingRec?.meta?.lastProbe || grant?.proxyOverride?.lastProbe || null;
+                    cloudDb.appendAudit({
+                        userId: user.id,
+                        username: user.username,
+                        ip,
+                        action: 'workspace.proxy_override.qr',
+                        target: canonicalAccountId
+                    });
+                    sendJson(
+                        res,
+                        200,
+                        {
+                            ok: true,
+                            proxy: {
+                                id: `vault-${canonicalAccountId}`,
+                                name: existingRec?.meta?.label || `${existingProxy.host}:${existingProxy.port}`,
+                                kind: existingProxy.type || existingProxy.kind || 'socks5',
+                                host: existingProxy.host,
+                                port: Number(existingProxy.port) || 0,
+                                username: existingProxy.username || '',
+                                password: existingProxy.password || '',
+                                sealed: false,
+                                country: normalizeIsoCountry2(lastProbe?.country) || null,
+                                last_ip: lastProbe?.ip || null,
+                                last_timezone: lastProbe?.timezone || null
+                            }
+                        },
+                        { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+                    );
+                    return;
+                }
+
+                const vaultRunner = getVaultStreamRunner();
+                let rawProbe = null;
+                let proxySource = 'account_default';
+                if (existingProxy && existingProxy.host && existingProxy.port) {
+                    proxySource = 'grant_override';
+                    if (String(existingProxy.type || existingProxy.kind || '').trim().toLowerCase() === 'wireguard') {
+                        sendJson(res, 422, {
+                            error: 'wireguard_unsupported',
+                            code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported',
+                            message: VAULT_WIREGUARD_UNSUPPORTED_MESSAGE
+                        });
+                        return;
+                    }
+                    try {
+                        rawProbe = await vaultRunner.probeProxy(existingProxy, {
+                            includeReputation: true,
+                            includeReport: op === 'diagnose-proxy',
+                            expectedTimezone: lastProbeTzOrNull(existingRec?.meta?.lastProbe),
+                            force: Boolean(body?.force ?? (op === 'diagnose-proxy'))
+                        });
+                    } catch (probeErr) {
+                        if (
+                            probeErr?.status === 503
+                            || probeErr?.code === VAULT_ERROR_CODES.NOT_CONFIGURED
+                            || probeErr?.code === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')
+                        ) {
+                            sendVaultApiError(res, probeErr);
+                            return;
+                        }
+                        rawProbe = {
+                            ok: false,
+                            ip: null,
+                            country: null,
+                            city: null,
+                            region: null,
+                            timezone: null,
+                            org: null,
+                            latencyMs: null,
+                            checkedAt: new Date().toISOString(),
+                            error: probeErr?.message || '代理连通性探测失败'
+                        };
+                    }
+                } else {
+                    const boundIp = accountSummary?.exitIp ? String(accountSummary.exitIp).trim() : '';
+                    if (!boundIp || typeof vaultRunner?.diagnoseExitIp !== 'function') {
+                        sendJson(res, 400, {
+                            error: '该账号尚未记录默认出口 IP，请先配置自定义代理覆盖后再检测',
+                            code: VAULT_ERROR_CODES.PROXY_INVALID
+                        });
+                        return;
+                    }
+                    rawProbe = await vaultRunner.diagnoseExitIp({
+                        ip: boundIp,
+                        country: accountSummary?.exitCountry || null,
+                        city: accountSummary?.exitCity || null,
+                        region: accountSummary?.exitRegion || null,
+                        org: accountSummary?.exitOrg || null,
+                        exitTimezone: accountSummary?.resolvedTimezone || null,
+                        expectedTimezone: accountSummary?.resolvedTimezone || null,
+                        force: Boolean(body?.force ?? (op === 'diagnose-proxy'))
+                    });
+                }
+
+                const { safeProbe, result, report } = buildGatewayProxyCheckAndReportPayload(rawProbe, rawProbe?.report || null);
+                let updatedOverrideMeta = null;
+                if (proxySource === 'grant_override' && safeProbe.ok && typeof vaultStore.recordGrantProxyProbe === 'function') {
+                    const savedMeta = await vaultStore.recordGrantProxyProbe({
+                        userId: user.id,
+                        accountId: canonicalAccountId,
+                        grantId: grant?.id || null,
+                        probeResult: safeProbe,
+                        actor: user.username || user.id,
+                        isAdmin: isAdminUser
+                    }).catch(() => null);
+                    updatedOverrideMeta = savedMeta?.proxyOverride || null;
+                }
+
+                sendJson(
+                    res,
+                    200,
+                    op === 'diagnose-proxy'
+                        ? {
+                            ok: true,
+                            accountId: canonicalAccountId,
+                            proxySource,
+                            report,
+                            probe: safeProbe,
+                            ...(updatedOverrideMeta ? { proxyOverride: updatedOverrideMeta } : {})
+                        }
+                        : {
+                            ok: true,
+                            accountId: canonicalAccountId,
+                            proxySource,
+                            result,
+                            probe: safeProbe,
+                            ...(updatedOverrideMeta ? { proxyOverride: updatedOverrideMeta } : {})
+                        },
                     { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
                 );
             } catch (err) {
