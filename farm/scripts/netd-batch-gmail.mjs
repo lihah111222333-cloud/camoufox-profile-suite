@@ -675,7 +675,8 @@ function buildCamoufoxLaunchOptions({
     const proxyOpt = normalizeProxyOption(proxy);
     const firefoxUserPrefs = {
         'intl.accept_languages': acceptLanguages,
-        'intl.locale.requested': primaryLocale
+        'intl.locale.requested': primaryLocale,
+        'intl.regional_prefs.use_os_locales': true
     };
     if (proxyOpt) {
         firefoxUserPrefs['network.proxy.socks_remote_dns'] = true;

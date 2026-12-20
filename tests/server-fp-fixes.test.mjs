@@ -579,6 +579,75 @@ test('P2 #25 & #26: writeFirefoxUserJs omits global warn-external.sms=false, sta
     assert.ok(serverSource.includes('font\\.system\\.whitelist'));
     assert.ok(serverSource.includes('geo\\.(?:enabled|provider\\.)'));
     assert.ok(serverSource.includes('network\\.(?:sslkeylog_warning|protocol-handler\\.|'));
-    assert.ok(serverSource.includes('String(executablePath || \'\')'));
+    assert.ok(serverSource.includes("String(executablePath || '')"));
     assert.ok(serverSource.includes('overridesCacheDigest'));
+});
+
+test('Telemetry audit fix (server.mjs): bundle & Vault launch configs enforce intl.regional_prefs.use_os_locales=true and spoofed geo.provider.* while keeping permissions.default.geo=0', async () => {
+    const macPreset = hooks.findPreset('mac-mbp14-m4max-16c-64g') || hooks.findPreset('mac-mba13-m3-8c-16g');
+    const profile = {
+        id: 'telemetry-laos-check',
+        name: '万象Max',
+        persona_id: macPreset.presetId,
+        fp_seed: 20261220
+    };
+    const geoLocale = hooks.resolveProfileGeoAndLocale(profile, macPreset, {
+        kind: 'socks5',
+        host: '202.137.137.172',
+        port: 1080,
+        last_country: 'LA',
+        last_timezone: 'Asia/Vientiane',
+        last_ip: '202.137.137.172'
+    });
+    const candidates = hooks.discoverInstalledCamoufoxCandidates?.() || [];
+    const camouExecutable = candidates.find((c) => c?.executable && fs.existsSync(c.executable))?.executable || null;
+    const bundle = await hooks.buildCamoufoxLaunchBundle({
+        profile,
+        preset: macPreset,
+        proxy: null,
+        relay: null,
+        executablePath: camouExecutable,
+        browserMajor: '159',
+        browserKind: camouExecutable ? 'camoufox' : 'firefox',
+        geoLocale,
+        headless: true
+    });
+    assert.equal(bundle.firefoxUserPrefs['intl.regional_prefs.use_os_locales'], true);
+    assert.equal(bundle.firefoxUserPrefs['permissions.default.geo'], 0);
+    assert.equal(bundle.firefoxUserPrefs['geo.provider.use_corelocation'], false);
+    assert.ok(String(bundle.firefoxUserPrefs['geo.provider.network.url'] || '').startsWith('data:application/json,'));
+    if (camouExecutable) {
+        const prefEnvJson = Object.keys(bundle.env)
+            .filter((k) => k.startsWith('CAMOU_PREFS_'))
+            .sort((a, b) => Number(a.split('_').pop()) - Number(b.split('_').pop()))
+            .map((k) => bundle.env[k])
+            .join('');
+        const parsedEnvPrefs = JSON.parse(prefEnvJson);
+        assert.equal(parsedEnvPrefs['intl.regional_prefs.use_os_locales'], true);
+        assert.equal(parsedEnvPrefs['permissions.default.geo'], 0);
+    }
+
+    const vaultCfg = hooks.buildVaultEphemeralProfileLaunchConfig({
+        deviceId: 'vault-laos-test',
+        accountId: 'acc-1',
+        email: 'laos@example.com',
+        profileSpec: { os: 'macos', presetId: macPreset.presetId, country: 'LA', timezoneId: 'Asia/Vientiane' },
+        proxy: 'socks5://127.0.0.1:1080',
+        proxyGeo: { country: 'LA', timezone: 'Asia/Vientiane', ip: '202.137.137.172' },
+        profilesDir: '/tmp/vault-profiles',
+        profileDir: '/tmp/vault-profiles/vault-laos-test',
+        storageStatePath: '/tmp/vault-profiles/vault-laos-test/storage-state.json'
+    });
+    const vPrefs = vaultCfg.launchOptions.firefox_user_prefs;
+    assert.equal(vPrefs['intl.regional_prefs.use_os_locales'], true);
+    assert.equal(vPrefs['permissions.default.geo'], 0);
+    assert.equal(vPrefs['geo.provider.use_corelocation'], false);
+    assert.equal(vPrefs['geo.provider.ms-windows-location'], false);
+    assert.equal(vPrefs['geo.provider.use_gpsd'], false);
+    assert.equal(vPrefs['geo.provider.use_geoclue'], false);
+    assert.ok(
+        typeof vPrefs['geo.provider.network.url'] === 'string' &&
+            vPrefs['geo.provider.network.url'].startsWith('data:application/json,'),
+        'Vault profile prefs must include spoofed data:application/json geo.provider.network.url'
+    );
 });

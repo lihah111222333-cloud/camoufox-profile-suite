@@ -87,6 +87,50 @@ export const CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS = Object.freeze({
 });
 
 /**
+ * Enable Camoufox's spoofed `OSPreferences` (`CAMOU_CONFIG['locale:language/region']`) for
+ * Gecko regional & SpiderMonkey default `Intl.*` negotiation so locales absent from Firefox's
+ * packaged UI `res/multilocale.txt` (e.g. `lo-LA`, `fil-PH`, `ml-IN`, `am`, `sw`) resolve to
+ * the profile's primary locale instead of falling back to `en-US`, without reading host `LANG`.
+ */
+export const REGIONAL_INTL_LOCALE_COHERENCE_PREFS = Object.freeze({
+    'intl.regional_prefs.use_os_locales': true
+});
+
+/**
+ * Disable native OS location providers (`CoreLocation`, Windows Location, `gpsd`, `GeoClue`)
+ * and optionally pin Firefox's network geolocation provider to a spoofed `data:application/json`
+ * payload so even interactive user-approved prompts while `permissions.default.geo === 0`
+ * never query Google/MLS or host hardware location services.
+ *
+ * @param {{ latitude?: number, longitude?: number, accuracy?: number } | null | undefined} [coords]
+ * @returns {Record<string, boolean | string>}
+ */
+export function buildSpoofedGeolocationProviderPrefs(coords = null) {
+    const lat = Number(coords?.latitude);
+    const lng = Number(coords?.longitude);
+    const hasCoords = Number.isFinite(lat) && Number.isFinite(lng);
+    const acc = Number.isFinite(Number(coords?.accuracy)) ? Number(coords.accuracy) : 35;
+    return {
+        'geo.enabled': true,
+        'geo.provider.use_corelocation': false,
+        'geo.provider.ms-windows-location': false,
+        'geo.provider.use_gpsd': false,
+        'geo.provider.use_geoclue': false,
+        ...(hasCoords
+            ? {
+                  'geo.provider.network.url': `data:application/json,${encodeURIComponent(
+                      JSON.stringify({
+                          status: 'OK',
+                          location: { lat, lng },
+                          accuracy: acc
+                      })
+                  )}`
+              }
+            : {})
+    };
+}
+
+/**
  * Deterministically compute Gecko's `dom.quotaManager.temporaryStorage.fixedLimit` (in KiB)
  * from the spoofed hardware SKU's `storageGb` instead of `fs.statfsSync(os.homedir())`,
  * preventing the host partition's block capacity from leaking into `CAMOU_PREFS_*` / `user.js`
@@ -1455,6 +1499,7 @@ export function buildCoherentLaunchSpec(opts = {}) {
         timezone = null,
         timezoneId = null,
         geolocation = null,
+        spoofedGeolocation = null,
         explicitCanvasMode,
         canvas_noise: explicitCanvasNoise,
         config: extraConfig = {},
@@ -1562,6 +1607,8 @@ export function buildCoherentLaunchSpec(opts = {}) {
         {
             ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
             ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+            ...REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
+            ...buildSpoofedGeolocationProviderPrefs(spoofedGeolocation || geolocation),
             ...geometry.firefox_user_prefs,
             [QUOTA_FIXED_LIMIT_PREF]: resolvedHardware.quotaFixedLimitKb,
             // Pin OS/content color-scheme deterministically per profile (default light) so host Dark Mode never leaks

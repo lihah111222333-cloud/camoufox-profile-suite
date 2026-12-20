@@ -22,3 +22,11 @@ export function isCamoufoxModuleResolvable() {
 export async function loadCamoufoxModule() {
     return import(CAMOUFOX_PACKAGE);
 }
+
+export async function loadCamoufoxWarningsModule() {
+    try {
+        return await import('camoufox/dist/warnings.js');
+    } catch {
+        return null;
+    }
+}

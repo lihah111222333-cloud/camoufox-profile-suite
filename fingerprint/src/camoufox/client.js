@@ -22,7 +22,7 @@ import {
 } from './network-policy.js';
 import { installPersistentHostGpuCache } from './host-gpu-cache.js';
 import { resolveHeadlessMode, usesHostDisplay } from './display-mode.js';
-import { loadCamoufoxModule } from './sdk-resolution.js';
+import { loadCamoufoxModule, loadCamoufoxWarningsModule } from './sdk-resolution.js';
 import {
     acquireProfileDeletionStaging,
     acquireProfileLease,
@@ -88,6 +88,8 @@ import {
 import {
     ANTIFRAUD_ETP_EXEMPTION_PREFS,
     CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+    REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
+    buildSpoofedGeolocationProviderPrefs,
     buildCoherentLaunchSpec,
     resolveDefaultCanvasNoise,
     applyDeterministicCanvasNoisePrefs,
@@ -127,6 +129,39 @@ const FORBIDDEN_UA_PATTERNS =
     /\b(Chrome|CriOS|Chromium|Safari|AppleWebKit|WebKit|Edg|Edge|EdgA|EdgiOS|OPR|Opera|Vivaldi|Brave|FxiOS|Android|iPhone|iPad|iPod|Mobile|Tablet|Touch|IEMobile|BlackBerry|SamsungBrowser|UCBrowser|Trident|MSIE)\b/i;
 
 let cachedCamoufoxModule = null;
+let cachedCamoufoxWarningsMod = undefined;
+
+async function invokeCamoufoxWithExpectedGeoWarningFilter(fn, suppressProxyWithoutGeoip = false) {
+    if (!suppressProxyWithoutGeoip) {
+        return fn();
+    }
+    if (cachedCamoufoxWarningsMod === undefined) {
+        cachedCamoufoxWarningsMod = await loadCamoufoxWarningsModule();
+    }
+    const recordWarningsFn = cachedCamoufoxWarningsMod?.recordWarnings;
+    const emitWarnFn = cachedCamoufoxWarningsMod?.warn;
+    if (typeof recordWarningsFn !== 'function') {
+        return fn();
+    }
+    const outcome = await recordWarningsFn(fn);
+    if (Array.isArray(outcome?.warnings)) {
+        for (const w of outcome.warnings) {
+            const msg = String(w?.message || '');
+            if (w?.category === 'LeakWarning' && msg.includes('pass `geoip=True`')) {
+                continue;
+            }
+            if (typeof emitWarnFn === 'function') {
+                emitWarnFn(msg, w?.category || 'RuntimeWarning');
+            } else {
+                process.emitWarning(msg, { type: w?.category || 'RuntimeWarning' });
+            }
+        }
+    }
+    if (outcome && Object.hasOwn(outcome, 'error') && outcome.error !== undefined) {
+        throw outcome.error;
+    }
+    return outcome?.result;
+}
 const sharedBrowsers = new Map();
 const activeProfiles = new Map();
 const createdProfileOwners = new WeakMap();
@@ -2070,6 +2105,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     locale: effectiveLocale,
                     timezoneId: effectiveTimezoneId,
                     geolocation: shouldInjectConfigGeolocation ? playwrightGeolocation : null,
+                    spoofedGeolocation: playwrightGeolocation,
                     canvas_noise: explicitCanvasNoiseOption,
                     config: mergedOptions.config || {},
                     firefox_user_prefs: effectiveFirefoxUserPrefs
@@ -2084,6 +2120,8 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             const fallbackBaselinePrefs = {
                 ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
                 ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+                ...REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
+                ...buildSpoofedGeolocationProviderPrefs(playwrightGeolocation),
                 'ui.systemUsesDarkTheme': fallbackUseDarkTheme ? 1 : 0,
                 'layout.css.prefers-color-scheme.content-override': fallbackUseDarkTheme ? 0 : 1,
                 ...(fallbackShouldBlockWebgpu ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {})
@@ -2166,6 +2204,10 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 const sharedPrefs = {
                     ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
                     ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+                    ...REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
+                    // Shared browser serves multiple profile contexts: disable host OS location providers
+                    // uniformly without embedding per-profile coordinates into the shared browser configKey.
+                    ...buildSpoofedGeolocationProviderPrefs(null),
                     [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(
                         hardwareProfilePreset?.storageGb,
                         512
@@ -2204,8 +2246,17 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     storageState
                 };
 
+                const suppressExpectedGeoWarning = Boolean(
+                    !geoip &&
+                        normalizedProxy &&
+                        !shouldInjectConfigGeolocation &&
+                        sharedPrefs['geo.provider.use_corelocation'] === false
+                );
                 context = typeof newContextFn === 'function'
-                    ? await newContextFn(browser, contextOpts)
+                    ? await invokeCamoufoxWithExpectedGeoWarningFilter(
+                          () => newContextFn(browser, contextOpts),
+                          suppressExpectedGeoWarning
+                      )
                     : await browser.newContext(contextOpts);
             } else {
                 const {
@@ -2296,9 +2347,20 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 nativeExitGuarded = true;
                 retainProfileLeaseForNativeExit(lease);
                 nativeLaunchAttempted = true;
+                const suppressExpectedGeoWarning = Boolean(
+                    !geoip &&
+                        normalizedProxy &&
+                        !shouldInjectConfigGeolocation &&
+                        launchOpts.firefox_user_prefs?.['geo.provider.use_corelocation'] === false &&
+                        typeof launchOpts.firefox_user_prefs?.['geo.provider.network.url'] === 'string' &&
+                        launchOpts.firefox_user_prefs['geo.provider.network.url'].startsWith('data:application/json,')
+                );
                 let launchedHandle = null;
                 try {
-                    launchedHandle = await launchFn(launchOpts);
+                    launchedHandle = await invokeCamoufoxWithExpectedGeoWarningFilter(
+                        () => launchFn(launchOpts),
+                        suppressExpectedGeoWarning
+                    );
                 } catch (launchError) {
                     const annotatedError = annotateMonitorConstraintError(launchError, {
                         profileId,

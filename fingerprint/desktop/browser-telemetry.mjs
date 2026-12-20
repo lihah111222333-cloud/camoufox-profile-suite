@@ -345,6 +345,18 @@ function findValidIpv6BracketClose(str, openIdx) {
     return -1;
 }
 
+function looksLikeMalformedAmpQueryAt(str, ampIdx, endIdx) {
+    const cap = Math.min(endIdx, ampIdx + 65);
+    for (let k = ampIdx + 1; k < cap; k += 1) {
+        const c = str[k];
+        if (c === '=') return k > ampIdx + 1;
+        if (c === '/' || c === '?' || c === '#' || c === '&' || c === ',' || c === ';' || URL_TOKEN_END_CHAR_RE.test(c)) {
+            return false;
+        }
+    }
+    return false;
+}
+
 /**
  * Linear-time O(N) scanner that redacts URL inline userinfo credentials (including
  * unencoded '@' in passwords, empty usernames ':pass@host', underscore-prefixed
@@ -477,7 +489,10 @@ function sanitizeEmbeddedUrlsLinear(input, {
             if (qhStart === -1 && (ch === ',' || ch === ';')) {
                 break;
             }
-            if (qhStart === -1 && (ch === '?' || ch === '#')) {
+            if (
+                qhStart === -1
+                && (ch === '?' || ch === '#' || (ch === '&' && looksLikeMalformedAmpQueryAt(input, tokenEnd, tokenBoundary)))
+            ) {
                 qhStart = tokenEnd;
             }
             tokenEnd += 1;
@@ -488,7 +503,22 @@ function sanitizeEmbeddedUrlsLinear(input, {
         } else {
             out += input.slice(authEnd, tokenEnd);
         }
-        cursor = tokenEnd;
+        // Strip malformed trailing query-like tails immediately following a closing ')' or ']'
+        // (e.g. legacy beacons like `https://ssl.google-analytics.com/__utm.gif)&utmcs=UTF-8&utmsr=...`)
+        if (
+            (tokenEnd < len && (input[tokenEnd] === ')' || input[tokenEnd] === ']'))
+            && tokenEnd + 1 < len
+            && (input[tokenEnd + 1] === '&' || input[tokenEnd + 1] === '?' || input[tokenEnd + 1] === '#')
+        ) {
+            out += input[tokenEnd];
+            let tailEnd = tokenEnd + 1;
+            while (tailEnd < len && !URL_TOKEN_END_CHAR_RE.test(input[tailEnd]) && input[tailEnd] !== ',' && input[tailEnd] !== ';') {
+                tailEnd += 1;
+            }
+            cursor = tailEnd;
+        } else {
+            cursor = tokenEnd;
+        }
     }
 
     return out;

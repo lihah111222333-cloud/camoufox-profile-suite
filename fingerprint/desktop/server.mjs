@@ -580,6 +580,8 @@ import {
     BROWSER_CHROME_HEIGHT,
     ANTIFRAUD_ETP_EXEMPTION_PREFS,
     CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+    REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
+    buildSpoofedGeolocationProviderPrefs,
     QUOTA_FIXED_LIMIT_PREF,
     computeSpoofedQuotaFixedLimitKb,
     getInstalledCamoufoxMajorVersion,
@@ -7039,6 +7041,7 @@ async function buildCamoufoxLaunchBundle({
         'media.webspeech.synth.enabled': true,
         'intl.accept_languages': geoLocale.acceptLanguages,
         'intl.locale.requested': geoLocale.primaryLang,
+        ...REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
         'geo.enabled': true,
         'geo.provider.use_corelocation': false,
         'geo.provider.ms-windows-location': false,
@@ -7231,7 +7234,7 @@ async function buildCamoufoxLaunchBundle({
         ? JSON.stringify(profile.overrides, Object.keys(profile.overrides).sort())
         : '';
     const bundleCoreCacheKey = JSON.stringify([
-        'v18',
+        'v19',
         process.platform,
         String(profile?.id || ''),
         String(executablePath || ''),
@@ -12515,69 +12518,72 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     session.postLaunchCameraTimer = postLaunchCameraTimer;
                 }
 
-                // Non-blocking background capture of the 18-vector `start.html` live fingerprint + VPN self-audit -> cloud telemetry
-                if (!effectiveCloudMode) {
-                    void (async () => {
-                        const auditStartedAt = Date.now();
-                        const deadline = auditStartedAt + 20_000;
-                        let auditPayload = null;
-                        let auditOutcome = 'timeout';
-                        let auditEvalError = null;
-                        while (Date.now() < deadline) {
-                            if (session.closing || activeLocalProcesses.get(profile.id) !== session) {
-                                auditOutcome = 'session_closed';
-                                return;
-                            }
-                            try {
-                                const cur = String(startTab.url() || '').trim();
-                                if (!cur || (!cur.startsWith(startPageUrl))) {
-                                    auditOutcome = 'navigated_away';
-                                    break;
-                                }
-                                const rawJson = await startTab.evaluate(() => {
-                                    const g = document.getElementById('audit-checks-grid');
-                                    return g && g.dataset && g.dataset.auditDone === '1' ? (g.dataset.auditJson || '') : '';
-                                });
-                                if (rawJson) {
-                                    auditPayload = JSON.parse(rawJson);
-                                    auditOutcome = 'completed';
-                                    break;
-                                }
-                            } catch (evalErr) {
-                                auditOutcome = 'eval_error';
-                                auditEvalError = evalErr?.message || String(evalErr);
+                // Non-blocking background capture of the 18-vector `start.html` live fingerprint + VPN self-audit
+                // (persists `last-self-audit.json` + `studio-audit-*.log` in both local and cloud modes; uploads to cloud telemetry only on local desktop)
+                void (async () => {
+                    const auditStartedAt = Date.now();
+                    const deadline = auditStartedAt + 20_000;
+                    let auditPayload = null;
+                    let auditOutcome = 'timeout';
+                    let auditEvalError = null;
+                    while (Date.now() < deadline) {
+                        if (session.closing || activeLocalProcesses.get(profile.id) !== session) {
+                            auditOutcome = 'session_closed';
+                            return;
+                        }
+                        try {
+                            const cur = String(startTab.url() || '').trim();
+                            if (!cur || (!cur.startsWith(startPageUrl))) {
+                                auditOutcome = 'navigated_away';
                                 break;
                             }
-                            await new Promise((r) => setTimeout(r, 350));
+                            const rawJson = await startTab.evaluate(() => {
+                                const g = document.getElementById('audit-checks-grid');
+                                return g && g.dataset && g.dataset.auditDone === '1' ? (g.dataset.auditJson || '') : '';
+                            });
+                            if (rawJson) {
+                                auditPayload = JSON.parse(rawJson);
+                                auditOutcome = 'completed';
+                                break;
+                            }
+                        } catch (evalErr) {
+                            auditOutcome = 'eval_error';
+                            auditEvalError = evalErr?.message || String(evalErr);
+                            break;
                         }
-                        if (session.closing || activeLocalProcesses.get(profile.id) !== session) return;
+                        await new Promise((r) => setTimeout(r, 350));
+                    }
+                    if (session.closing || activeLocalProcesses.get(profile.id) !== session) return;
 
-                        const vpnCtx = vpnTelemetrySnapshot.context;
-                        if (auditOutcome !== 'completed' || !auditPayload || typeof auditPayload !== 'object') {
-                            session.lastSelfAudit = {
-                                status: auditOutcome,
-                                durationMs: Date.now() - auditStartedAt,
-                                fingerprintEffective: null,
-                                vpnEffective: vpnCtx.vpnEffective,
-                                evalError: auditEvalError ? sanitizeTelemetryText(auditEvalError, 200) : null
-                            };
-                            const incompleteMsg = `Self-audit incomplete (${auditOutcome}) after ${Date.now() - auditStartedAt}ms (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`;
-                            appendStudioRuntimeLog('warn', 'self-audit', `[${profile.id}] ${incompleteMsg}`, {
-                                profileId: profile.id,
-                                presetId: preset.presetId,
-                                os: preset.os,
-                                status: auditOutcome,
-                                durationMs: session.lastSelfAudit.durationMs,
-                                evalError: session.lastSelfAudit.evalError,
-                                vpnEffective: vpnCtx.vpnEffective
-                            });
-                            persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
-                                profileId: profile.id,
-                                presetId: preset.presetId,
-                                deviceModel: preset.deviceModel,
-                                os: preset.os,
-                                ...session.lastSelfAudit
-                            });
+                    const vpnCtx = vpnTelemetrySnapshot.context;
+                    if (auditOutcome !== 'completed' || !auditPayload || typeof auditPayload !== 'object') {
+                        session.lastSelfAudit = {
+                            status: auditOutcome,
+                            durationMs: Date.now() - auditStartedAt,
+                            fingerprintEffective: null,
+                            vpnEffective: vpnCtx.vpnEffective,
+                            evalError: auditEvalError ? sanitizeTelemetryText(auditEvalError, 200) : null
+                        };
+                        const incompleteMsg = `Self-audit incomplete (${auditOutcome}) after ${Date.now() - auditStartedAt}ms (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`;
+                        appendStudioRuntimeLog('warn', 'self-audit', `[${profile.id}] ${incompleteMsg}`, {
+                            profileId: profile.id,
+                            presetId: preset.presetId,
+                            os: preset.os,
+                            cloudMode: Boolean(effectiveCloudMode),
+                            status: auditOutcome,
+                            durationMs: session.lastSelfAudit.durationMs,
+                            evalError: session.lastSelfAudit.evalError,
+                            vpnEffective: vpnCtx.vpnEffective
+                        });
+                        persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
+                            profileId: profile.id,
+                            presetId: preset.presetId,
+                            deviceModel: preset.deviceModel,
+                            os: preset.os,
+                            cloudMode: Boolean(effectiveCloudMode),
+                            ...session.lastSelfAudit
+                        });
+                        if (!effectiveCloudMode) {
                             try {
                                 const tel = getAdminTelemetry();
                                 tel.capture({
@@ -12615,69 +12621,73 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     }
                                 });
                             } catch {}
-                            return;
                         }
+                        return;
+                    }
 
-                        const summary = summarizeFingerprintAndVpnAudit(auditPayload, {
-                            proxyBound: vpnCtx.proxyBound,
-                            proxyKind: vpnCtx.proxyKind,
-                            activeEngine: vpnCtx.activeEngine,
-                            fallbackFromNetd: vpnCtx.fallbackFromNetd,
-                            dnsMode: vpnCtx.dnsMode,
-                            udpMode: vpnCtx.udpMode,
-                            udpSupported: vpnCtx.udpSupported,
-                            expectedExitIp: vpnCtx.expectedExitIp,
-                            observedExitIp: vpnCtx.observedExitIp,
-                            exitIpVerified: vpnCtx.exitIpVerified
-                        });
-                        const passed = summary.passedCount;
-                        const total = summary.totalCount;
-                        const failedChecks = summary.failedChecks;
-                        session.lastSelfAudit = {
-                            status: summary.status,
-                            durationMs: Date.now() - auditStartedAt,
-                            fingerprintEffective: summary.fingerprintEffective,
-                            webrtcLeakDetected: summary.webrtcLeakDetected,
-                            vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
-                            passedCount: passed,
-                            totalCount: total,
-                            allPassed: summary.allPassed,
-                            failedChecks: Array.isArray(failedChecks) ? failedChecks.slice(0, 10) : []
-                        };
-                        const summaryMsg = failedChecks.length === 0
-                            ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang}, vpn=${vpnCtx.activeEngine}:${vpnCtx.observedExitIp || vpnCtx.expectedExitIp || 'direct'})`
-                            : `Self-audit ${passed}/${total} ${summary.webrtcLeakDetected ? 'WEBRTC_LEAK' : 'FAIL'} (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
-                        if (failedChecks.length > 0) {
-                            console.warn(`[self-audit] [${profile.id}] ${summaryMsg}`);
-                        } else {
-                            console.log(`[self-audit] [${profile.id}] ${summaryMsg}`);
-                        }
-                        const auditLevel = summary.webrtcLeakDetected ? 'error' : (failedChecks.length > 0 ? 'warn' : 'info');
-                        appendStudioRuntimeLog(auditLevel, 'self-audit', `[${profile.id}] ${summaryMsg}`, {
-                            profileId: profile.id,
-                            presetId: preset.presetId,
-                            deviceModel: preset.deviceModel,
-                            os: preset.os,
-                            status: summary.status,
-                            passedCount: passed,
-                            totalCount: total,
-                            allPassed: summary.allPassed,
-                            fingerprintEffective: summary.fingerprintEffective,
-                            webrtcLeakDetected: summary.webrtcLeakDetected,
-                            vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
-                            quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
-                            webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
-                            failedChecks: session.lastSelfAudit.failedChecks
-                        });
-                        persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
-                            profileId: profile.id,
-                            presetId: preset.presetId,
-                            deviceModel: preset.deviceModel,
-                            os: preset.os,
-                            quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
-                            webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
-                            ...session.lastSelfAudit
-                        });
+                    const summary = summarizeFingerprintAndVpnAudit(auditPayload, {
+                        proxyBound: vpnCtx.proxyBound,
+                        proxyKind: vpnCtx.proxyKind,
+                        activeEngine: vpnCtx.activeEngine,
+                        fallbackFromNetd: vpnCtx.fallbackFromNetd,
+                        dnsMode: vpnCtx.dnsMode,
+                        udpMode: vpnCtx.udpMode,
+                        udpSupported: vpnCtx.udpSupported,
+                        expectedExitIp: vpnCtx.expectedExitIp,
+                        observedExitIp: vpnCtx.observedExitIp,
+                        exitIpVerified: vpnCtx.exitIpVerified
+                    });
+                    const passed = summary.passedCount;
+                    const total = summary.totalCount;
+                    const failedChecks = summary.failedChecks;
+                    session.lastSelfAudit = {
+                        status: summary.status,
+                        durationMs: Date.now() - auditStartedAt,
+                        fingerprintEffective: summary.fingerprintEffective,
+                        webrtcLeakDetected: summary.webrtcLeakDetected,
+                        vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                        passedCount: passed,
+                        totalCount: total,
+                        allPassed: summary.allPassed,
+                        failedChecks: Array.isArray(failedChecks) ? failedChecks.slice(0, 10) : []
+                    };
+                    const summaryMsg = failedChecks.length === 0
+                        ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang}, vpn=${vpnCtx.activeEngine}:${vpnCtx.observedExitIp || vpnCtx.expectedExitIp || 'direct'})`
+                        : `Self-audit ${passed}/${total} ${summary.webrtcLeakDetected ? 'WEBRTC_LEAK' : 'FAIL'} (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
+                    if (failedChecks.length > 0) {
+                        console.warn(`[self-audit] [${profile.id}] ${summaryMsg}`);
+                    } else {
+                        console.log(`[self-audit] [${profile.id}] ${summaryMsg}`);
+                    }
+                    const auditLevel = summary.webrtcLeakDetected ? 'error' : (failedChecks.length > 0 ? 'warn' : 'info');
+                    appendStudioRuntimeLog(auditLevel, 'self-audit', `[${profile.id}] ${summaryMsg}`, {
+                        profileId: profile.id,
+                        presetId: preset.presetId,
+                        deviceModel: preset.deviceModel,
+                        os: preset.os,
+                        cloudMode: Boolean(effectiveCloudMode),
+                        status: summary.status,
+                        passedCount: passed,
+                        totalCount: total,
+                        allPassed: summary.allPassed,
+                        fingerprintEffective: summary.fingerprintEffective,
+                        webrtcLeakDetected: summary.webrtcLeakDetected,
+                        vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                        quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
+                        webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                        failedChecks: session.lastSelfAudit.failedChecks
+                    });
+                    persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
+                        profileId: profile.id,
+                        presetId: preset.presetId,
+                        deviceModel: preset.deviceModel,
+                        os: preset.os,
+                        cloudMode: Boolean(effectiveCloudMode),
+                        quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
+                        webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                        ...session.lastSelfAudit
+                    });
+                    if (!effectiveCloudMode) {
                         try {
                             const tel = getAdminTelemetry();
                             tel.capture({
@@ -12713,8 +12723,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 void tel.flush?.().catch(() => {});
                             }
                         } catch {}
-                    })();
-                }
+                    }
+                })();
 
                 // Restore extra tabs asynchronously in the background INSIDE Window 0
                 // (browser.link.open_newwindow=3 + browser.tabs.loadDivertedInBackground=true).
@@ -18165,7 +18175,7 @@ const INTERNAL_VAULT_RPC_METHODS = new Set([
     'vault_proxy_rotate'
 ]);
 const VAULT_WIREGUARD_UNSUPPORTED_MESSAGE = '当前云端节点暂不支持 WireGuard 代理（缺少 Linux WireGuard 桥接与 CAP_NET_ADMIN），请将 WireGuard 转为 SOCKS5/HTTP/HTTPS 入口后再填写';
-const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|urlclassifier\.features\.fingerprinting\.|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.(?:locale\.requested|accept_languages|regional_prefs\.use_os_locales)|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|urlclassifier\.features\.fingerprinting\.|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
 
 function scrubStaleManagedFirefoxPrefsInDir(browserDataDir, { requireOwner = false } = {}) {
     if (!browserDataDir || typeof browserDataDir !== 'string') return false;
@@ -18187,9 +18197,15 @@ function scrubStaleManagedFirefoxPrefsInDir(browserDataDir, { requireOwner = fal
 const VAULT_ANTI_DETECT_BASE_PREFS = Object.freeze({
     ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
     ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+    ...REGIONAL_INTL_LOCALE_COHERENCE_PREFS,
     'ui.systemUsesDarkTheme': 0,
     'layout.css.prefers-color-scheme.content-override': 1,
     'permissions.default.geo': 0,
+    'geo.enabled': true,
+    'geo.provider.use_corelocation': false,
+    'geo.provider.ms-windows-location': false,
+    'geo.provider.use_gpsd': false,
+    'geo.provider.use_geoclue': false,
     'network.cookie.cookieBehavior': 5,
     'privacy.partition.network_state': true,
     'network.predictor.enabled': false,
@@ -19289,8 +19305,21 @@ function buildVaultEphemeralProfileLaunchConfig({
     );
 
     const vaultStorageGb = Number(hardwareProfile?.storageGb ?? cleanSpec.storageGb);
+    const effectiveVaultGeoCoords = (() => {
+        const cand = resolvedGeolocation || geolocation || (
+            country ? resolveGeoCoordinatesWithDeterministicJitter(deviceId || 'vault-device', country) : null
+        );
+        return cand && Number.isFinite(Number(cand.latitude)) && Number.isFinite(Number(cand.longitude))
+            ? {
+                  latitude: Number(cand.latitude),
+                  longitude: Number(cand.longitude),
+                  accuracy: Number(cand.accuracy) || 35
+              }
+            : null;
+    })();
     const mergedFirefoxUserPrefs = {
         ...VAULT_ANTI_DETECT_BASE_PREFS,
+        ...buildSpoofedGeolocationProviderPrefs(effectiveVaultGeoCoords),
         ...(Number.isFinite(vaultStorageGb) && vaultStorageGb > 0
             ? { [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(vaultStorageGb) }
             : {}),
@@ -19342,7 +19371,9 @@ function buildVaultEphemeralProfileLaunchConfig({
         ...(ffVersion !== undefined ? { ff_version: ffVersion } : {}),
         ...(country ? { country } : {}),
         ...(geolocation ? { geolocation } : {}),
-        ...(resolvedGeolocation ? { resolvedGeolocation } : {}),
+        ...(resolvedGeolocation
+            ? { resolvedGeolocation }
+            : (effectiveVaultGeoCoords ? { resolvedGeolocation: effectiveVaultGeoCoords } : {})),
         webrtc_ip: effectiveWebrtcIpv4 || null,
         ...(Object.keys(mergedExtraConfig).length > 0 ? { config: mergedExtraConfig } : {}),
         ...(effectiveProxy ? { proxy: effectiveProxy } : {}),

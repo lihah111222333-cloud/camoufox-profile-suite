@@ -452,3 +452,47 @@ test('P2 #27 (device-presets.js): Windows Integrated Camera labels use authentic
     }
     assert.ok(sawIntegratedCamera > 0, 'Expected at least one Integrated Camera sample across 40 seeds');
 });
+
+test('Telemetry audit fix (client.js & launch-profile-builder.js): sets intl.regional_prefs.use_os_locales=true and spoofed geo.provider.* without auto-granting permissions.default.geo', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-fp-intl-geo-'));
+    const { launches, contexts } = createMockCamoufoxHarness();
+    t.after(async () => {
+        await client.stopAllActiveProfiles('test-cleanup');
+        await client.closeSharedBrowser();
+        client.setCamoufoxModule(null);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const pLaos = await client.createProfile('laos-intl-geo', 'socks5://127.0.0.1:1080', {
+        os: 'macos',
+        profilesDir: tmpDir,
+        useSharedBrowser: false,
+        geoip: false,
+        country: 'LA',
+        locale: ['lo-LA', 'lo', 'en-US', 'en'],
+        timezoneId: 'Asia/Vientiane',
+        firefox_user_prefs: { 'permissions.default.geo': 0 }
+    });
+    await client.startProfile(pLaos.id, {
+        profilesDir: tmpDir,
+        useSharedBrowser: false,
+        geoip: false,
+        firefox_user_prefs: { 'permissions.default.geo': 0 }
+    });
+
+    const launchedPrefs = launches[0].firefox_user_prefs;
+    assert.equal(launchedPrefs['intl.regional_prefs.use_os_locales'], true);
+    assert.equal(launchedPrefs['permissions.default.geo'], 0);
+    assert.equal(launchedPrefs['geo.provider.use_corelocation'], false);
+    assert.equal(launchedPrefs['geo.provider.ms-windows-location'], false);
+    assert.equal(launchedPrefs['geo.provider.use_gpsd'], false);
+    assert.equal(launchedPrefs['geo.provider.use_geoclue'], false);
+    assert.ok(
+        typeof launchedPrefs['geo.provider.network.url'] === 'string' &&
+            launchedPrefs['geo.provider.network.url'].startsWith('data:application/json,'),
+        'Expected spoofed data:application/json geo.provider.network.url'
+    );
+    assert.equal(Object.hasOwn(launches[0].config || {}, 'geolocation:latitude'), false);
+    assert.equal(Object.hasOwn(contexts[0], 'geolocation'), false);
+    await client.stopProfile(pLaos.id, { profilesDir: tmpDir });
+});

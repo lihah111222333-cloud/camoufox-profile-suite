@@ -289,6 +289,17 @@ test('sanitizeTelemetryUrl strips query strings, hashes, userinfo, masks emails,
     assert.equal(isInternalTelemetryUrl('data:text/plain,hi'), true);
     assert.equal(isInternalTelemetryUrl('chrome://settings'), true);
     assert.equal(isInternalTelemetryUrl('https://claude.ai/login'), false);
+
+    const malformedParenUrl = sanitizeTelemetryUrl(
+        'https://ssl.google-analytics.com/__utm.gif)&utmcs=UTF-8&utmsr=1440x900&utmul=km-kh&utmac=UA-SECRET-1'
+    );
+    assert.equal(malformedParenUrl.sanitized.includes('utmcs='), false);
+    assert.equal(malformedParenUrl.sanitized.includes('UA-SECRET-1'), false);
+
+    // Valid RFC 3986 pathnames containing '&' (not key=value query pairs) must be preserved
+    const validAmpPath = sanitizeTelemetryUrl('https://example.com/AT&T/login?code=SECRET_123');
+    assert.equal(validAmpPath.pathname, '/AT&T/login');
+    assert.equal(validAmpPath.sanitized, 'https://example.com/AT&T/login');
 });
 
 test('sanitizeTelemetryText strips credentials, Bearer/Basic, cookies, tokens, passwords, JWTs, URLs, and truncates safely', () => {
@@ -320,6 +331,16 @@ test('sanitizeTelemetryText strips credentials, Bearer/Basic, cookies, tokens, p
     }
     assert.ok(cleaned.includes('133.169.2.154:7108'));
     assert.ok(cleaned.includes('https://claude.ai/login'));
+
+    const parenBeaconText = sanitizeTelemetryText(
+        '[browser-net-error] GET https://ssl.google-analytics.com/__utm.gif)&utmcs=UTF-8&utmsr=1440x900&utmvp=1400x688&utmsc=30-bit&utmul=km-kh&utmac=UA-SECRET-1 (NS_BINDING_ABORTED)',
+        400
+    );
+    assert.equal(parenBeaconText.includes('utmsr='), false);
+    assert.equal(parenBeaconText.includes('utmul='), false);
+    assert.equal(parenBeaconText.includes('UA-SECRET-1'), false);
+    assert.ok(parenBeaconText.includes('https://ssl.google-analytics.com/__utm.gif)'));
+    assert.ok(parenBeaconText.includes('(NS_BINDING_ABORTED)'));
 
     const truncated = sanitizeTelemetryText('a'.repeat(500), 60);
     assert.equal(truncated.length, 60);
