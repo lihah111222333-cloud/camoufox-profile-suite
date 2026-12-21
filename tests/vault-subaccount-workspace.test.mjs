@@ -488,6 +488,14 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             }
             return { rows: [] };
         }
+        if (norm.startsWith('UPDATE vault.accounts SET primary_device_id = $2,')) {
+            const row = state.accounts.find((a) => a.id === params[0]);
+            if (row) {
+                row.primary_device_id = params[1];
+                row.updated_at = params[2];
+            }
+            return { rows: [] };
+        }
 
         // Credentials
         if (norm.includes('FROM vault.account_credentials WHERE account_id = $1::uuid AND cred_type = $2 AND is_current = TRUE')) {
@@ -782,11 +790,25 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             const row = state.devices.find((d) => d.device_id === params[0]);
             return { rows: row ? [cloneValue(row)] : [] };
         }
+        if (norm.startsWith('SELECT device_id FROM vault.devices WHERE account_id = $1::uuid ORDER BY updated_at DESC LIMIT 1')) {
+            const rows = state.devices
+                .filter((d) => d.account_id === params[0])
+                .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+            return { rows: rows[0] ? [{ device_id: rows[0].device_id }] : [] };
+        }
         if (norm.startsWith('SELECT * FROM vault.devices WHERE account_id = $1::uuid ORDER BY updated_at DESC LIMIT 1')) {
             const rows = state.devices
                 .filter((d) => d.account_id === params[0])
                 .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
             return { rows: rows[0] ? [cloneValue(rows[0])] : [] };
+        }
+        if (norm.startsWith('UPDATE vault.devices SET account_id = $2::uuid, updated_at = $3::timestamptz WHERE device_id = $1')) {
+            const row = state.devices.find((d) => d.device_id === params[0]);
+            if (row) {
+                row.account_id = params[1];
+                row.updated_at = params[2];
+            }
+            return { rows: [] };
         }
         if (norm.startsWith('UPDATE vault.devices SET account_id = COALESCE')) {
             const row = state.devices.find((d) => d.device_id === params[0]);
@@ -813,6 +835,9 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             return { rows: [] };
         }
         if (norm.startsWith('INSERT INTO vault.devices (')) {
+            if (!['snapshot', 'persistent_bundle'].includes(params[2])) {
+                throw makePgError('violates check constraint "devices_storage_mode_check"', '23514');
+            }
             state.devices.push({
                 device_id: params[0],
                 account_id: params[1],
@@ -919,6 +944,12 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             if (params[1]) row.updated_at = params[1];
             return { rows: [cloneValue(row)] };
         }
+        if (norm.startsWith('SELECT proxy_override_meta_json FROM vault.account_grants WHERE account_id = $1::uuid')) {
+            const rows = state.account_grants
+                .filter((g) => g.account_id === params[0] && g.revoked_at === null && g.proxy_override_meta_json !== null)
+                .sort((a, b) => String(b.proxy_override_updated_at || b.updated_at || '').localeCompare(String(a.proxy_override_updated_at || a.updated_at || '')));
+            return { rows: rows[0] ? [{ proxy_override_meta_json: cloneValue(rows[0].proxy_override_meta_json) }] : [] };
+        }
         if (norm.startsWith('UPDATE vault.account_grants SET proxy_override_enc = $2')) {
             const row = state.account_grants.find((g) => g.id === params[0]);
             if (!row) return { rows: [] };
@@ -991,11 +1022,17 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
                     .map((g) => {
                         const a = state.accounts.find((x) => x.id === g.account_id);
                         if (!a) return null;
-                        const d = a.primary_device_id
-                            ? state.devices.find(
-                                (dev) => dev.device_id === a.primary_device_id && (!dev.account_id || dev.account_id === a.id)
-                            ) || null
-                            : null;
+                        const d = (() => {
+                            const effId = a.primary_device_id
+                                || state.devices
+                                    .filter((dev) => dev.account_id === a.id)
+                                    .sort((x, y) => String(y.updated_at).localeCompare(String(x.updated_at)))[0]?.device_id
+                                || null;
+                            if (!effId) return null;
+                            return state.devices.find(
+                                (dev) => dev.device_id === effId && (!dev.account_id || dev.account_id === a.id)
+                            ) || null;
+                        })();
                         const l = state.account_leases.find((lease) => lease.account_id === a.id) || null;
                         const activeStreams = state.cloud_stream_sessions
                             .filter((s) => s.account_id === a.id && ['starting', 'running', 'stopping'].includes(s.status))
@@ -2861,4 +2898,96 @@ test('8. Subaccount local Vault single-window tab prefs, persistentContext launc
     const clientSrc = fs.readFileSync(new URL('../fingerprint/src/camoufox/client.js', import.meta.url), 'utf8');
     assert.match(clientSrc, /options\.recoverUnconfirmedExit\s*===\s*true/);
     assert.match(clientSrc, /captureNonIntrusiveStorageState/);
+});
+
+test('9. Device-less third-party ingested accounts auto-provision deterministic Windows ProfileSpec and enable local launch', async (t) => {
+    const tmpDir = makeTempDir('vault-deviceless-heal-');
+    const kekRing = generateKekRing(1);
+    const blobStore = createAccountVaultBlobStore({ blobDir: path.join(tmpDir, 'blobs') });
+    const fakeDb = createWorkspacePgSimulator();
+    const vaultStore = createAccountVaultStore({ db: fakeDb, kekRing, blobStore });
+    await vaultStore.runMigrations();
+
+    // Simulate legacy device-less ingested account (like haynammelo839@gmail.com) already granted with VN proxyOverride
+    const ingested = await vaultStore.ingestAccount({
+        email: 'haynammelo839@gmail.com',
+        acctId: 'acct-119fa35610e0',
+        accountPatch: { stage: 'created', exitSn: 'socks-14.191.166.166' },
+        actor: 'thirdparty-import',
+        ip: '127.0.0.1'
+    });
+    assert.ok(ingested.accountId);
+
+    const acctBefore = fakeDb.getState().accounts.find((a) => a.id === ingested.accountId);
+    assert.equal(acctBefore.primary_device_id, null);
+    assert.equal(fakeDb.getState().devices.length, 0);
+
+    const grantRes = await vaultStore.grantAccounts({
+        userId: 'member-vn-01',
+        usernameSnapshot: 'member_vn',
+        accountIds: [ingested.accountId],
+        perms: ['view', 'launch_cloud', 'reveal_credentials'],
+        actor: 'thirdparty-import',
+        ip: '127.0.0.1'
+    });
+    assert.equal(grantRes.grants.length, 1);
+    assert.equal(grantRes.grants[0].primaryDeviceId, 'acct-119fa35610e0');
+    assert.equal(fakeDb.getState().devices.length, 1);
+
+    // Clear primary_device_id + devices to also test pre-fix existing DB rows self-healing on listWorkspaceAccountsForUser
+    fakeDb.getState().accounts.find((a) => a.id === ingested.accountId).primary_device_id = null;
+    fakeDb.getState().devices.length = 0;
+    await vaultStore.setGrantProxyOverride({
+        userId: 'member-vn-01',
+        accountId: ingested.accountId,
+        grantId: grantRes.grants[0].id,
+        proxyConfig: {
+            type: 'socks5',
+            host: 'gw.dataimpulse.com',
+            port: 12474,
+            username: 'f6c3498707b2a373b6ba__cr.VN;sessttl.30',
+            password: 'secret'
+        },
+        allowPrivateHosts: true,
+        actor: 'thirdparty-import',
+        ip: '127.0.0.1',
+        isAdmin: false
+    });
+
+    const wsList = await vaultStore.listWorkspaceAccountsForUser({ userId: 'member-vn-01' });
+    assert.equal(wsList.items.length, 1);
+    const ws = wsList.items[0];
+    assert.equal(ws.status, 'idle', 'Device-less granted account must self-heal to idle instead of device_missing');
+    assert.equal(ws.deviceId, 'acct-119fa35610e0');
+    assert.equal(ws.os, 'windows');
+    assert.ok(ws.deviceModel && ws.deviceModel.length > 3);
+    assert.equal(ws.resolvedTimezone, 'Asia/Ho_Chi_Minh', 'Must infer VN timezone from __cr.VN proxy username');
+
+    // Verify pulled bundle passes strict cross-host ProfileSpecV2 parity validation
+    const { validateSpecBeforeLaunch } = await import('../farm/core/profile-spec-v2.mjs');
+    const bundle = await vaultStore.pullDeviceBundle({
+        accountIdOrEmail: ingested.accountId,
+        deviceId: ws.deviceId,
+        includeGoodState: true,
+        machineId: 'local-mac',
+        actor: 'member_vn',
+        ip: '127.0.0.1'
+    });
+    const parity = validateSpecBeforeLaunch({
+        profileSpec: bundle.profileSpec,
+        expectedIdentitySha256: bundle.identitySha256,
+        enforceCrossHostParity: true,
+        throwOnError: false
+    });
+    assert.equal(parity.ok, true, `Auto-provisioned ProfileSpec must pass cross-host parity: ${JSON.stringify(parity.errors)}`);
+
+    // Verify cloud UI HTML CSS & layout guards against vertical pill wrapping and dead device_missing button
+    const cloudHtml = fs.readFileSync(new URL('../ops/cloud-server/public/index.html', import.meta.url), 'utf8');
+    assert.match(cloudHtml, /\.pill\s*\{[^}]*white-space:\s*nowrap/);
+    assert.match(cloudHtml, /\.vault-ws-table\s*\{[^}]*min-width:\s*1120px/);
+    assert.equal(cloudHtml.includes('<button type="button" class="sm" disabled>未绑定设备</button>'), false);
+
+    t.after(() => {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    });
 });

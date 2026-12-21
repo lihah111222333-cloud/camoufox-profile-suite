@@ -6,7 +6,8 @@ import {
     MACHINE_TOKEN_PREFIX,
     VAULT_API_PREFIX,
     VAULT_ERROR_CODES,
-    VAULT_SCOPES
+    VAULT_SCOPES,
+    normalizeAndValidateProxyOverride
 } from './account-vault-contract.mjs';
 import { redactText } from './account-vault-crypto.mjs';
 
@@ -299,7 +300,72 @@ export function createAccountVaultRouteHandler({
                     actor: actor.actor,
                     ip
                 });
-                sendJson(res, 200, { ok: true, ...result });
+                // 机器令牌（ownerUserId）导入的账号：自动授权给令牌所有者，并确保分配确定性浏览器指纹设备
+                let autoGrant = null;
+                if (actor.actorType === 'machine' && actor.ownerUserId) {
+                    try {
+                        const uid = String(actor.ownerUserId);
+                        const chk = typeof vaultStore.checkUserAccountGrant === 'function'
+                            ? await vaultStore.checkUserAccountGrant({ userId: uid, accountId: result.accountId, requiredPerm: 'launch_cloud' })
+                            : null;
+                        if ((!chk || !chk.allowed) && typeof vaultStore.grantAccounts === 'function') {
+                            let uname = '';
+                            try { uname = cloudDb?.getUserById?.(uid)?.username || ''; } catch { /* ignore */ }
+                            autoGrant = await vaultStore.grantAccounts({
+                                userId: uid,
+                                usernameSnapshot: uname,
+                                accountIds: [result.accountId],
+                                perms: ['view', 'launch_cloud', 'reveal_credentials'],
+                                executionMode: 'cloud_stream',
+                                actor: actor.actor,
+                                ip
+                            });
+                        }
+                    } catch (grantErr) {
+                        try { console.log('[vault-ingest] auto-grant failed: ' + String((grantErr && grantErr.message) || grantErr).slice(0, 200)); } catch { /* ignore */ }
+                    }
+                }
+                // 可选：脚本随 ingest 带上本次实际使用的代理 → 写入该 grant 的自定义代理覆盖
+                let proxyOverrideSaved = null;
+                if (body?.proxyOverride && actor.actorType === 'machine' && actor.ownerUserId) {
+                    try {
+                        const uid = String(actor.ownerUserId);
+                        const chk2 = typeof vaultStore.checkUserAccountGrant === 'function'
+                            ? await vaultStore.checkUserAccountGrant({ userId: uid, accountId: result.accountId, requiredPerm: 'launch_cloud' })
+                            : null;
+                        const grantId = autoGrant?.grants?.[0]?.id || chk2?.grant?.id || null;
+                        if (grantId && typeof vaultStore.setGrantProxyOverride === 'function') {
+                            const normalizedProxy = normalizeAndValidateProxyOverride(body.proxyOverride, { allowPrivateHosts: true });
+                            proxyOverrideSaved = await vaultStore.setGrantProxyOverride({
+                                userId: uid,
+                                accountId: result.accountId,
+                                grantId,
+                                proxyConfig: normalizedProxy,
+                                allowPrivateHosts: true,
+                                actor: actor.actor,
+                                ip,
+                                isAdmin: false
+                            });
+                        } else {
+                            console.log('[vault-ingest] proxyOverride skipped: no grant id or setter');
+                        }
+                    } catch (pxErr) {
+                        try { console.log('[vault-ingest] proxyOverride failed: ' + String((pxErr && pxErr.message) || pxErr).slice(0, 200)); } catch { /* ignore */ }
+                    }
+                }
+                if (actor.actorType === 'machine' && actor.ownerUserId && typeof vaultStore.ensureAccountDevice === 'function') {
+                    try {
+                        await vaultStore.ensureAccountDevice({
+                            accountIdOrEmail: result.accountId,
+                            proxyGeoHint: body?.proxyOverride && typeof body.proxyOverride === 'object'
+                                ? { username: body.proxyOverride.username || null, country: body.proxyOverride.country || null }
+                                : null,
+                            actor: actor.actor,
+                            ip
+                        });
+                    } catch { /* best-effort device provisioning */ }
+                }
+                sendJson(res, 200, { ok: true, ...result, autoGrant, proxyOverrideSaved });
                 return true;
             }
 

@@ -4928,12 +4928,27 @@ export function createCloudGateway({
                     err.code = VAULT_ERROR_CODES.NOT_FOUND;
                     throw err;
                 }
-                const deviceId = String(
+                let deviceId = String(
                     accountSummary.primaryDeviceId
                     || accountSummary.primary_device_id
                     || accountSummary.device?.primaryNativeProfileId
                     || ''
                 ).trim();
+                if (!deviceId && typeof vaultStore.ensureAccountDevice === 'function') {
+                    try {
+                        const ensured = await vaultStore.ensureAccountDevice({
+                            accountIdOrEmail: String(accountSummary.id),
+                            actor: String(user.username || user.id),
+                            ip
+                        });
+                        if (ensured?.deviceId) {
+                            deviceId = String(ensured.deviceId).trim();
+                            accountSummary.primaryDeviceId = deviceId;
+                        }
+                    } catch {
+                        // Fall through to caller validation if device cannot be auto-provisioned
+                    }
+                }
                 return {
                     grant,
                     accountSummary,

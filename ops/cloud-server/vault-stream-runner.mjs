@@ -1386,8 +1386,23 @@ export function createVaultStreamRunner({
             );
         }
 
-        // 3) Validate account.primaryDeviceId exists
-        const deviceId = account.primaryDeviceId ? String(account.primaryDeviceId).trim() : '';
+        // 3) Validate account.primaryDeviceId exists (auto-provision deterministic device for device-less imported accounts)
+        let deviceId = account.primaryDeviceId ? String(account.primaryDeviceId).trim() : '';
+        if ((!deviceId || !isSafeDeviceId(deviceId)) && typeof store.ensureAccountDevice === 'function') {
+            try {
+                const ensured = await store.ensureAccountDevice({
+                    accountIdOrEmail: canonicalAccountId,
+                    actor: String(user.username || user.id),
+                    ip
+                });
+                if (ensured?.deviceId && isSafeDeviceId(String(ensured.deviceId).trim())) {
+                    deviceId = String(ensured.deviceId).trim();
+                    account.primaryDeviceId = deviceId;
+                }
+            } catch {
+                // Fall through to device_missing error below
+            }
+        }
         if (!deviceId || !isSafeDeviceId(deviceId)) {
             throw makeVaultError('该账号尚未绑定有效的浏览器设备，无法启动云端环境', 409, 'device_missing');
         }

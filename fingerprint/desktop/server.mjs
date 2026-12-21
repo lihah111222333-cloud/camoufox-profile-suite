@@ -23714,6 +23714,33 @@ if res.returncode != 0:
             });
         }
 
+        case 'accounts_profile_proxy': {
+            const email = String(params?.email || '').trim().toLowerCase();
+            if (!email) throw new RpcError(400, 'email required');
+            const store = getAccountManagerStore();
+            const listed = await store.listAccounts({ query: '', filter: 'all', forceRefresh: false });
+            const items = Array.isArray(listed?.items) ? listed.items : [];
+            const hit = items.find((it) => String(it.email || '').toLowerCase() === email);
+            const pid = hit?.device?.primaryNativeProfileId || '';
+            if (!pid) return { ok: false, error: '未找到该账号的本地档案（profile）' };
+            let prof = null;
+            try { prof = JSON.parse(fs.readFileSync(path.join(profilesDir, pid, 'profile.json'), 'utf8')); } catch { /* ignore */ }
+            const px = prof?.proxy;
+            if (!px || !px.server) return { ok: false, error: '该账号档案里没有代理配置' };
+            const m = /^([a-z0-9+.-]+):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^:/]+)(?::(\d+))?/i.exec(String(px.server));
+            if (!m) return { ok: false, error: '代理地址格式无法解析' };
+            return {
+                ok: true,
+                proxy: {
+                    kind: String(m[1] || 'socks5').toLowerCase(),
+                    host: String(m[2] || '').replace(/^\[|\]$/g, ''),
+                    port: Number(m[3] || 1080),
+                    username: String(px.username || ''),
+                    password: String(px.password || '')
+                }
+            };
+        }
+
         case 'accounts_refresh': {
             const store = getAccountManagerStore();
             store.invalidateCache();
@@ -27096,8 +27123,9 @@ function readJsonBody(req, maxBytes = 4 * 1024 * 1024, { allowLargeRpcMethods = 
 }
 
 function sendJson(res, status, payload) {
+    const safeStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 502;
     const body = JSON.stringify(payload);
-    res.writeHead(status, {
+    res.writeHead(safeStatus, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',

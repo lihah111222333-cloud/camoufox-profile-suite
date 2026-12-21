@@ -1257,12 +1257,17 @@ export function parseIpqsResponse(body, targetIp = null, ms = null) {
     if (!scoreMatch) return null;
     const fraudScore = clampScore(Number.parseInt(scoreMatch[1], 10), null);
     if (fraudScore === null) return null;
-    const flagYes = (label) => new RegExp(`${label}[\\s\\S]{0,140}?\\b(Yes|True|Detected)\\b`, 'i').test(html);
-    const vpn = flagYes('VPN');
-    const proxy = flagYes('Proxy');
-    const tor = flagYes('Tor');
+    const flagYes = (label) => {
+        const re = new RegExp(`(?:^|>)\\s*${label}\\s*(?::|<\\/[^>]+>)\\s*(?:<[^>]+>\\s*)*\\b(Yes|No|True|False|Detected|Clean|None)\\b`, 'i');
+        const m = html.match(re);
+        if (!m) return false;
+        return /^(?:yes|true|detected)$/i.test(m[1]);
+    };
+    const vpn = flagYes('(?:Active\\s+)?VPN');
+    const proxy = flagYes('Proxy(?:\\s+Status)?');
+    const tor = flagYes('(?:Active\\s+)?Tor(?:\\s+Node)?');
     const recentAbuse = flagYes('Recent\\s*Abuse');
-    const bot = flagYes('Bot');
+    const bot = flagYes('Bot(?:\\s+Status)?');
     return {
         id: 'ipqs',
         name: 'IPQS',
@@ -1391,11 +1396,19 @@ export function parseBrowserLeaksHtml(body, targetIp = null, ms = null) {
     const asn = netRaw.match(/\b(AS\d+)\b/i)?.[1]?.toUpperCase() || null;
     const tagSection = netRaw.match(/class=["']row-tag["'][^>]*>([\s\S]*?)<\/span>\s*$/i)?.[1] || '';
     const tags = [...tagSection.matchAll(/title=["'][^"']+["'][^>]*>([A-Z0-9_-]+)<\/span>/gi)].map((m) => m[1].toUpperCase());
-    const isTor = tags.includes('TOR') || /\btor\b/i.test(usageType || '');
-    const isProxy = tags.includes('PROXY');
-    const isVpn = tags.includes('VPN');
-    const isHosting = tags.includes('VPSH') || /hosting|data\s*center|cdn/i.test(usageType || '');
-    const isResidential = !isHosting && /fixed\s*line\s*isp|residential|mobile\s*isp/i.test(usageType || '');
+    // Note: BrowserLeaks `Network` row-tags (e.g. VPSH, TOR, BIZNET, EYEBALL, DSL) come from BGP.Tools
+    // ASN-wide classification (e.g. national telecom ASNs like VNPT/NTT/Cogent carry TOR/VPSH because
+    // *some* customer on the entire ASN hosts a VPS or Tor relay), NOT per-IP threat membership.
+    // Only treat Usage Type (per-IP classification) as IP-level Tor/Proxy/VPN/Hosting, and only treat
+    // ASN-only VPSH as hosting when the ASN has no consumer/eyeball/broadband tags.
+    const hasEyeballAsnTag = tags.some((t) => t === 'EYEBALL' || t === 'DSL' || t === 'RES' || t === 'MOB' || t === 'CABLE');
+    const hasCarrierOrBusinessAsnTag = hasEyeballAsnTag || tags.some((t) => t === 'BIZNET' || t === 'ICRIT' || t === 'TIER1' || t === 'EDU' || t === 'GOV');
+    const isDatacenterUsage = /hosting|data\s*center|cdn/i.test(usageType || '');
+    const isTor = /\btor\b/i.test(usageType || '') || (tags.includes('TOR') && isDatacenterUsage && !hasCarrierOrBusinessAsnTag);
+    const isProxy = /\b(?:public\s+|open\s+|web\s+|anonymous\s+)?proxy\b/i.test(usageType || '') || (tags.includes('PROXY') && isDatacenterUsage && !hasCarrierOrBusinessAsnTag);
+    const isVpn = /\bvpn\b/i.test(usageType || '') || (tags.includes('VPN') && isDatacenterUsage && !hasCarrierOrBusinessAsnTag);
+    const isHosting = isDatacenterUsage || (tags.includes('VPSH') && !hasEyeballAsnTag && !/fixed\s*line\s*isp|residential|mobile\s*isp/i.test(usageType || ''));
+    const isResidential = !isHosting && (/fixed\s*line\s*isp|residential|mobile\s*isp/i.test(usageType || '') || (hasEyeballAsnTag && /isp|broadband|mobile/i.test(usageType || '')));
     const risk = clampScore((isTor ? 85 : 0) + (isProxy ? 50 : 0) + (isVpn ? 35 : 0) + (isHosting ? 25 : 0), 0);
     const url = ipAttr ? `https://browserleaks.com/ip/${encodeURIComponent(ipAttr)}` : 'https://browserleaks.com/ip';
     const summaryParts = [usageType, asn, isp, tags.length ? `[${tags.slice(0, 3).join('/')}]` : null].filter(Boolean);

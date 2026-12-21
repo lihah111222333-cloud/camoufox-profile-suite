@@ -38,7 +38,13 @@
       border-radius: 7px;
       padding: 6px 12px;
       cursor: pointer;
-      transition: background .15s, border-color .15s;
+      white-space: nowrap;
+      line-height: 1.35;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background .15s, border-color .15s, color .15s;
     }
     button:hover:not(:disabled) { background: #222c40; border-color: #3a4a68; }
     button:disabled { opacity: .5; cursor: not-allowed; }
@@ -161,10 +167,14 @@
     .pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       padding: 3px 9px;
       border-radius: 999px;
       font-size: 11px;
+      font-weight: 500;
+      line-height: 1.35;
+      white-space: nowrap;
+      flex-shrink: 0;
       border: 1px solid var(--border);
       background: var(--surface2);
       color: var(--muted);
@@ -429,14 +439,14 @@
     .vault-cred-cell {
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      min-width: 220px;
+      gap: 6px;
+      min-width: 175px;
     }
     .vault-cred-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
     }
     .vault-secret-box {
       display: inline-flex;
@@ -508,13 +518,100 @@
       background: #0d121b;
       border: 1px solid var(--border);
     }
-    .px-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-    .px-icon-btn { width: 23px; height: 23px; padding: 0; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); flex-shrink: 0; }
-    .px-icon-btn:hover:not(:disabled) { color: #fff; border-color: var(--accent); }
+    .px-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .px-icon-btn { width: 24px; height: 24px; padding: 0; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); flex-shrink: 0; }
+    .px-icon-btn:hover:not(:disabled) { color: #fff; border-color: var(--accent); background: rgba(59,130,246,.14); }
     .px-icon-btn.ok { color: #86efac; border-color: rgba(34,197,94,.4); }
     .px-icon-btn.err { color: #fca5a5; border-color: rgba(239,68,68,.45); }
     .px-icon-btn.pending { color: #93c5fd; border-color: rgba(59,130,246,.5); opacity: .75; }
     .qr-card { background: #fff; padding: 10px; border-radius: 12px; display: inline-flex; margin: 10px auto; }
+    /* Vault Workspaces table & proxy card polish */
+    .vault-table-wrap { overflow-x: auto; margin: 0 -4px; padding: 0 4px 2px; }
+    .vault-ws-table { width: 100%; min-width: 1120px; border-collapse: collapse; }
+    .vault-ws-table th,
+    .vault-ws-table td { vertical-align: top; padding: 13px 11px; }
+    .vault-ws-table th { white-space: nowrap; font-size: 12px; letter-spacing: 0.01em; }
+    .vault-ws-table tbody tr:hover td { background: rgba(30, 41, 59, 0.32); }
+    .vault-col-account { min-width: 190px; max-width: 245px; }
+    .vault-col-stage { min-width: 120px; max-width: 175px; }
+    .vault-col-creds { min-width: 175px; }
+    .vault-col-exit { min-width: 250px; max-width: 315px; }
+    .vault-col-grant { min-width: 110px; white-space: nowrap; }
+    .vault-col-status { min-width: 116px; }
+    .vault-col-actions { min-width: 220px; }
+    .vault-device-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #dbe4f0;
+      margin-bottom: 5px;
+      line-height: 1.35;
+    }
+    .vault-exit-box {
+      background: rgba(13, 18, 27, 0.68);
+      border: 1px solid rgba(38, 49, 70, 0.88);
+      border-radius: 8px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .vault-exit-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .vault-exit-icons {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .vault-px-endpoint {
+      font-size: 11.5px;
+      color: #e2e8f0;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+      cursor: pointer;
+    }
+    .vault-px-endpoint:hover { color: #93c5fd; text-decoration: underline; }
+    .vault-px-meta {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .vault-status-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+    }
+    .vault-actions-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 6px;
+    }
+    .vault-actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .vault-actions-tools button.sm {
+      padding: 3px 8px;
+      font-size: 11.5px;
+      color: #cbd5e1;
+      background: rgba(24, 31, 46, 0.72);
+    }
+    .vault-actions-tools button.sm:hover:not(:disabled) {
+      color: #fff;
+      background: #222c40;
+    }
   </style>
 </head>
 <body>
@@ -599,17 +696,17 @@
             <span class="muted" style="font-size:12px;">支持「⚡ 本地打开」（关闭后自动 Zstd-9 压缩同步回云端）及云端安全隔离运行 · 支持按需查看完整凭据与自助配置代理</span>
           </div>
           <div id="vaultRotateBanner" class="hidden" style="margin:0 14px 10px;"></div>
-          <div style="overflow-x:auto;">
-            <table>
+          <div class="vault-table-wrap">
+            <table class="vault-ws-table">
               <thead>
                 <tr>
-                  <th>账号邮箱 / ID</th>
-                  <th>状态与资格</th>
-                  <th>凭据（按需查看）</th>
-                  <th>设备与出口</th>
-                  <th>授权期限</th>
-                  <th>运行状态</th>
-                  <th>操作</th>
+                  <th class="vault-col-account">账号邮箱 / ID</th>
+                  <th class="vault-col-stage">状态与资格</th>
+                  <th class="vault-col-creds">凭据（按需查看）</th>
+                  <th class="vault-col-exit">设备与出口</th>
+                  <th class="vault-col-grant">授权期限</th>
+                  <th class="vault-col-status">运行状态</th>
+                  <th class="vault-col-actions">操作</th>
                 </tr>
               </thead>
               <tbody id="vaultWorkspacesBody"></tbody>
@@ -1261,7 +1358,7 @@
       function ensureSharedQr() {
         if (sharedQr) return Promise.resolve(sharedQr);
         if (!sharedQrPromise) {
-          sharedQrPromise = import(`${resolveCloudBasePath()}/shared/proxy-qr.mjs?v=2`)
+          sharedQrPromise = import(`${resolveCloudBasePath()}/shared/proxy-qr.mjs?v=3`)
             .then((m) => { sharedQr = m; return m; })
             .catch((err) => { sharedQrPromise = null; throw err; });
         }
@@ -3183,9 +3280,20 @@
         return `vault:${w.accountId}:${targetSig}`;
       }
 
+      function formatDeviceOsLabel(rawOs) {
+        const s = String(rawOs || '').trim().toLowerCase();
+        if (!s) return '';
+        if (s === 'windows' || s === 'win32' || s === 'win') return 'Windows';
+        if (s === 'macos' || s === 'darwin' || s === 'mac') return 'macOS';
+        if (s === 'linux') return 'Linux';
+        return String(rawOs).trim();
+      }
+
       function renderVaultExitCell(w, { isBusy = false, canLaunch = false } = {}) {
         const accountId = String(w.accountId || '');
-        const deviceLine = [w.os, w.deviceModel].filter(Boolean).join(' · ') || '-';
+        const osLabel = formatDeviceOsLabel(w.os);
+        const deviceParts = [osLabel, w.deviceModel].filter(Boolean);
+        const deviceLine = deviceParts.join(' · ');
         const exitParts = [];
         if (w.exitRegion) {
           exitParts.push(w.exitRegion);
@@ -3195,8 +3303,9 @@
         }
         if (w.exitIp) exitParts.push(w.exitIp);
         if (w.exitOrg) exitParts.push(w.exitOrg);
-        const defaultExitLine = exitParts.join(' · ') || (w.exitSn ? `出口 ${w.exitSn}` : '未绑定出口');
-        const localeTz = [w.resolvedLocale, w.resolvedTimezone].filter(Boolean).join(' / ');
+        const defaultExitRaw = exitParts.join(' · ') || (w.exitSn ? String(w.exitSn) : '');
+        const defaultExitLine = defaultExitRaw || '未绑定默认出口';
+        const localeTz = [w.resolvedLocale, w.resolvedTimezone].filter(Boolean).join(' · ');
 
         const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
         const vKey = vaultProxyCheckKey(w);
@@ -3207,7 +3316,7 @@
         const btnCls = pending ? 'pending' : (chk?.status === 'error' ? 'err' : (chk?.status === 'ok' ? 'ok' : ''));
         const probeTitle = pending
           ? '检测中…'
-          : (chk?.error ? `${chk.error}（点击重检）` : '检测代理出口 IP 与 6 源纯净度');
+          : (chk?.error ? `${chk.error}（点击重检）` : '检测代理出口 IP 与多源纯净度');
 
         let exitBlockHtml = '';
         if (po) {
@@ -3223,34 +3332,40 @@
             ? sharedQr.isQrSupportedProxyKind(po.type)
             : /^(socks5h?|socks|https?)$/i.test(po.type || 'socks5'));
           exitBlockHtml = `
-            <div class="px-row" style="margin-top:3px;">
-              <button type="button" class="px-icon-btn ${btnCls}" data-action="check-vault-proxy" data-account-id="${esc(accountId)}" title="${esc(probeTitle)}" ${pending || isBusy ? 'disabled' : ''}>${ICON_PROBE}</button>
-              <span class="pill accent"${po.label ? ` title="备注: ${esc(po.label)}"` : ''}>自定义代理</span>
-              <span class="mono" style="font-size:11px;word-break:break-all;cursor:pointer;" data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="点击查看出口网络与 6 源评测">${esc(endpoint)}</span>
-              ${canQr ? `<button type="button" class="px-icon-btn" data-action="open-vault-proxy-qr" data-account-id="${esc(accountId)}" title="手机扫码连接代理">${ICON_QR}</button>` : ''}
+            <div class="vault-exit-box">
+              <div class="vault-exit-toolbar">
+                <span class="pill accent"${po.label ? ` title="备注: ${esc(po.label)}"` : ''}>自定义代理</span>
+                <div class="vault-exit-icons">
+                  <button type="button" class="px-icon-btn ${btnCls}" data-action="check-vault-proxy" data-account-id="${esc(accountId)}" title="${esc(probeTitle)}" ${pending || isBusy ? 'disabled' : ''}>${ICON_PROBE}</button>
+                  ${canQr ? `<button type="button" class="px-icon-btn" data-action="open-vault-proxy-qr" data-account-id="${esc(accountId)}" title="手机扫码连接代理">${ICON_QR}</button>` : ''}
+                </div>
+              </div>
+              <div class="vault-px-endpoint mono" data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="点击查看出口网络与多源纯净度报告">${esc(endpoint)}</div>
+              ${probeLine ? `<div class="vault-px-meta mono">出口: ${esc(probeLine)}</div>` : (pending ? '<div class="vault-px-meta">⏳ 检测出口中…</div>' : '')}
+              ${rep ? `<div>${renderRepPill(rep, accountId, { action: 'open-vault-net-report', idAttr: 'data-account-id' })}</div>` : ''}
+              ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;">⚠ ${esc(chk.error)}</div>` : ''}
+              ${rotatedLine ? `<div class="vault-px-meta">上次轮换: ${esc(rotatedLine)}</div>` : ''}
+              ${defaultExitRaw ? `<div class="vault-px-meta">原出口: ${esc(defaultExitRaw)}</div>` : ''}
             </div>
-            ${probeLine ? `<div class="muted mono" style="font-size:11px;margin-top:2px;">出口: ${esc(probeLine)}</div>` : (pending ? '<div class="muted" style="font-size:11px;margin-top:2px;">⏳ 检测出口中…</div>' : '')}
-            ${rep ? renderRepPill(rep, accountId, { action: 'open-vault-net-report', idAttr: 'data-account-id' }) : ''}
-            ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;margin-top:2px;">⚠ ${esc(chk.error)}</div>` : ''}
-            ${rotatedLine ? `<div class="muted" style="font-size:11px;margin-top:1px;">上次轮换: ${esc(rotatedLine)}</div>` : ''}
-            <div class="muted" style="font-size:11px;margin-top:1px;">原出口: ${esc(defaultExitLine)}</div>
           `;
         } else {
           exitBlockHtml = `
-            <div class="px-row" style="margin-top:3px;">
-              ${canCheck ? `<button type="button" class="px-icon-btn ${btnCls}" data-action="check-vault-proxy" data-account-id="${esc(accountId)}" title="${esc(probeTitle)}" ${pending || isBusy ? 'disabled' : ''}>${ICON_PROBE}</button>` : ''}
-              <span class="pill">默认出口</span>
-              <span class="muted" style="font-size:11px;${canCheck ? 'cursor:pointer;' : ''}" ${canCheck ? `data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="点击查看出口网络与 6 源评测"` : ''}>${esc(defaultExitLine)}</span>
+            <div class="vault-exit-box">
+              <div class="vault-exit-toolbar">
+                <span class="pill">默认出口</span>
+                ${canCheck ? `<div class="vault-exit-icons"><button type="button" class="px-icon-btn ${btnCls}" data-action="check-vault-proxy" data-account-id="${esc(accountId)}" title="${esc(probeTitle)}" ${pending || isBusy ? 'disabled' : ''}>${ICON_PROBE}</button></div>` : ''}
+              </div>
+              <div class="${canCheck ? 'vault-px-endpoint' : 'vault-px-meta'} mono" ${canCheck ? `data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="点击查看出口网络与多源纯净度报告"` : ''}>${esc(defaultExitLine)}</div>
+              ${rep ? `<div>${renderRepPill(rep, accountId, { action: 'open-vault-net-report', idAttr: 'data-account-id' })}</div>` : ''}
+              ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;">⚠ ${esc(chk.error)}</div>` : ''}
             </div>
-            ${rep ? renderRepPill(rep, accountId, { action: 'open-vault-net-report', idAttr: 'data-account-id' }) : ''}
-            ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;margin-top:2px;">⚠ ${esc(chk.error)}</div>` : ''}
           `;
         }
 
         return `
-          <div>${esc(deviceLine)}</div>
+          ${deviceLine ? `<div class="vault-device-head" title="${esc(deviceLine)}">${esc(deviceLine)}</div>` : ''}
           ${exitBlockHtml}
-          ${localeTz ? `<div class="muted" style="font-size:11px;margin-top:2px;">${esc(localeTz)}</div>` : ''}
+          ${localeTz ? `<div class="vault-px-meta" style="margin-top:4px;">${esc(localeTz)}</div>` : ''}
         `;
       }
 
@@ -3356,75 +3471,75 @@
           // Status pill
           let statusHtml = '<span class="pill">空闲</span>';
           if (isLocalPulling) {
-            statusHtml = '<span class="pill warn">⬇ Zstd-9 压缩拉取中…</span>';
+            statusHtml = '<span class="pill warn">⬇ Zstd-9 拉取中…</span>';
           } else if (isLocalPushing) {
-            statusHtml = '<span class="pill warn">⬆ 后台压缩回传中…</span>';
+            statusHtml = '<span class="pill warn">⬆ 压缩回传中…</span>';
           } else if (isRunningLocallyHere) {
             const leaseWarn = activeLocalVault?.leaseLost
-              ? `<div class="muted" style="font-size:11px;margin-top:2px;color:#fca5a5;">⚠ 云端租约已失效（${esc(activeLocalVault.leaseLostReason || '请核对授权或重新同步')}）</div>`
-              : `<div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后自动 Zstd-9 压缩同步到云端' : '已关闭自动同步（关闭后可手动同步）'}</div>`;
+              ? `<div class="muted" style="font-size:11px;color:#fca5a5;">⚠ 云端租约已失效（${esc(activeLocalVault.leaseLostReason || '请核对授权或重新同步')}）</div>`
+              : `<div class="muted" style="font-size:11px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后自动压缩同步' : '已关闭自动同步'}</div>`;
             statusHtml = `<span class="pill ok">⚡ 本地运行中</span>${leaseWarn}`;
           } else if (vaultPendingItem) {
-            statusHtml = `<span class="pill danger" title="${esc(vaultPendingItem.lastError || '')}">⚠ 待同步云端</span><div class="muted" style="font-size:11px;margin-top:2px;">${esc((vaultPendingItem.lastError || '等待回传登录态').slice(0, 36))}</div>`;
+            statusHtml = `<span class="pill danger" title="${esc(vaultPendingItem.lastError || '')}">⚠ 待同步云端</span><div class="muted" style="font-size:11px;">${esc((vaultPendingItem.lastError || '等待回传登录态').slice(0, 36))}</div>`;
           } else if (status === 'running_by_me') {
             const startedText = w.activeSession?.startedAt ? formatShortIsoTime(w.activeSession.startedAt) : '';
             const geomText = w.activeSession?.width && w.activeSession?.height
               ? `${w.activeSession.width}×${w.activeSession.height}`
               : '';
             const sessionSub = [startedText ? `启动于 ${startedText}` : '', geomText].filter(Boolean).join(' · ');
-            statusHtml = `<span class="pill ok">云端运行中（我）</span>${sessionSub ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(sessionSub)}</div>` : ''}`;
+            statusHtml = `<span class="pill ok">云端运行中（我）</span>${sessionSub ? `<div class="muted" style="font-size:11px;">${esc(sessionSub)}</div>` : ''}`;
           } else if (status === 'occupied_by_other') {
-            statusHtml = '<span class="pill warn">使用中（已被占用）</span>';
+            statusHtml = '<span class="pill warn">使用中（已占用）</span>';
           } else if (status === 'cooldown') {
-            statusHtml = `<span class="pill warn">冷却中</span>${w.cooldownUntil ? `<div class="muted" style="font-size:11px;margin-top:3px;">至 ${esc(formatShortIsoTime(w.cooldownUntil))}</div>` : ''}`;
+            statusHtml = `<span class="pill warn">冷却中</span>${w.cooldownUntil ? `<div class="muted" style="font-size:11px;">至 ${esc(formatShortIsoTime(w.cooldownUntil))}</div>` : ''}`;
           } else if (status === 'device_missing') {
-            statusHtml = '<span class="pill danger">未绑定设备</span>';
+            statusHtml = '<span class="pill warn" title="首次启动时自动生成并锁定设备指纹">待初始化设备</span>';
           } else if (isVaultManualSyncable) {
-            statusHtml = '<span class="pill warn">待手动同步</span><div class="muted" style="font-size:11px;margin-top:2px;">本地已关闭，点击右侧同步到云端</div>';
+            statusHtml = '<span class="pill warn">待手动同步</span><div class="muted" style="font-size:11px;">本地已关闭，可手动上传</div>';
           } else if (lastVaultPush?.status === 'ok') {
             const pct = lastVaultPush.savedPct > 0 ? ` · 省 ${lastVaultPush.savedPct}%` : '';
-            statusHtml = `<span class="pill">空闲</span><div class="muted" style="font-size:11px;margin-top:2px;color:#86efac;">✓ 已压缩同步 (${esc(formatSyncBytes(lastVaultPush.wireBytes || lastVaultPush.compressedBytes))}${pct})</div>`;
+            statusHtml = `<span class="pill">空闲</span><div class="muted" style="font-size:11px;color:#86efac;">✓ 已同步 (${esc(formatSyncBytes(lastVaultPush.wireBytes || lastVaultPush.compressedBytes))}${pct})</div>`;
           } else if (lastVaultPush?.status === 'unchanged') {
-            statusHtml = '<span class="pill">空闲</span><div class="muted" style="font-size:11px;margin-top:2px;">✓ 本地无变更</div>';
+            statusHtml = '<span class="pill">空闲</span><div class="muted" style="font-size:11px;">✓ 本地无变更</div>';
           }
 
-          // Actions
+          // Actions (grouped into primary launch row + secondary tools row)
           const localBtnLabel = isLocalPulling ? '拉取中…' : (isLocalBusy ? '启动中…' : '⚡ 本地打开');
-          let actionsHtml = '';
+          let primaryActionsHtml = '';
           if (isRunningLocallyHere) {
-            actionsHtml = `<button type="button" class="danger sm" data-action="stop-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>关闭并同步</button>`;
+            primaryActionsHtml = `<button type="button" class="danger sm" data-action="stop-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>关闭并同步</button>`;
           } else if (status === 'running_by_me') {
-            actionsHtml = `
+            primaryActionsHtml = `
               <button type="button" class="primary sm" data-action="open-vault-viewer" data-account-id="${esc(accountId)}" ${isBusy ? 'disabled' : ''}>打开画面</button>
               <button type="button" class="danger sm" data-action="stop-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isStopping ? '关闭中...' : '关闭'}</button>
             `;
           } else if (status === 'occupied_by_other') {
-            actionsHtml = '<button type="button" class="sm" disabled>使用中（已被占用）</button>';
+            primaryActionsHtml = '<button type="button" class="sm" disabled>使用中（已占用）</button>';
           } else if (status === 'cooldown') {
-            actionsHtml = '<button type="button" class="sm" disabled>冷却中</button>';
-          } else if (status === 'device_missing') {
-            actionsHtml = '<button type="button" class="sm" disabled>未绑定设备</button>';
+            primaryActionsHtml = '<button type="button" class="sm" disabled>冷却中</button>';
           } else if (!canLaunch) {
-            actionsHtml = '<button type="button" class="sm" disabled>仅查看权限</button>';
+            primaryActionsHtml = '<button type="button" class="sm" disabled>仅查看权限</button>';
           } else {
             if (localReady) {
-              actionsHtml += `<button type="button" class="primary sm" data-action="launch-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${esc(localBtnLabel)}</button>`;
+              primaryActionsHtml += `<button type="button" class="primary sm" data-action="launch-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${esc(localBtnLabel)}</button>`;
+              primaryActionsHtml += `<button type="button" class="sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '☁️ 云端打开'}</button>`;
               if (vaultPendingItem && !isLocalPushing) {
-                actionsHtml += `<button type="button" class="sm" data-action="sync-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬆ 立即同步</button>`;
+                primaryActionsHtml += `<button type="button" class="sm" data-action="sync-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬆ 立即同步</button>`;
               } else if (isVaultManualSyncable) {
-                actionsHtml += `<button type="button" class="primary sm" data-action="sync-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬆ 同步到云端</button>`;
+                primaryActionsHtml += `<button type="button" class="primary sm" data-action="sync-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬆ 同步到云端</button>`;
               }
-              actionsHtml += `<button type="button" class="sm" data-action="pull-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬇ 同步到本地</button>`;
-              actionsHtml += `<button type="button" class="sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '☁️ 云端打开'}</button>`;
+              primaryActionsHtml += `<button type="button" class="sm" data-action="pull-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''} title="仅同步云端最新登录态到本地缓存">⬇ 同步到本地</button>`;
             } else {
-              actionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '启动云端浏览器'}</button>`;
+              primaryActionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '☁️ 启动云端浏览器'}</button>`;
             }
           }
+
+          let toolActionsHtml = '';
           if (po || w.exitIp) {
-            actionsHtml += `<button type="button" class="sm" data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="查看代理出口网络与 6 源纯净度检测">IP 检测</button>`;
+            toolActionsHtml += `<button type="button" class="sm" data-action="open-vault-net-report" data-account-id="${esc(accountId)}" title="查看代理出口网络与多源纯净度检测">IP 检测</button>`;
           }
           if (canLaunch) {
-            actionsHtml += `<button type="button" class="sm" data-action="open-vault-proxy-modal" data-account-id="${esc(accountId)}" ${isRunningOrStarting ? 'disabled title="运行中不可修改代理，请先停止会话；修改将在下次启动生效"' : (isRotating ? 'disabled title="轮换并探测中…"' : 'title="为当前分配配置自定义代理覆盖"')}>编辑代理</button>`;
+            toolActionsHtml += `<button type="button" class="sm" data-action="open-vault-proxy-modal" data-account-id="${esc(accountId)}" ${isRunningOrStarting ? 'disabled title="运行中不可修改代理，请先停止会话；修改将在下次启动生效"' : (isRotating ? 'disabled title="轮换并探测中…"' : 'title="为当前分配配置自定义代理覆盖"')}>编辑代理</button>`;
             if (po) {
               const rotateDisabled = isRotating || isRunningOrStarting || !hasSavedRotateUrl;
               const rotateTitle = isRotating
@@ -3434,36 +3549,41 @@
                   : (!hasSavedRotateUrl
                     ? '未配置 IP 轮换 URL，请先填写并保存 IP 轮换 URL 后再轮换'
                     : '手动轮换代理 IP 并立即探测新出口（下次启动云端浏览器时生效）'));
-              actionsHtml += `<button type="button" class="sm" data-action="rotate-vault-proxy" data-account-id="${esc(accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">${isRotating ? '轮换并探测中…' : '轮换 IP'}</button>`;
+              toolActionsHtml += `<button type="button" class="sm" data-action="rotate-vault-proxy" data-account-id="${esc(accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">${isRotating ? '轮换中…' : '轮换 IP'}</button>`;
             }
           }
-          actionsHtml += `<button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="添加或修改该账号的备注（运行中也可随时备注）">备注</button>`;
+          toolActionsHtml += `<button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="添加或修改该账号的备注（运行中也可随时备注）">备注</button>`;
 
           const vaultNoteBadgeHtml = w.grantNote
-            ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="点击修改备注" style="padding:2px 7px;font-size:11px;max-width:100%;text-align:left;white-space:normal;word-break:break-word;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35);color:#bfdbfe;">✎ 备注: ${esc(w.grantNote)}</button></div>`
-            : `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="点击添加备注" style="padding:1px 6px;font-size:11px;opacity:.78;">+ 添加备注</button></div>`;
+            ? `<div style="margin-top:5px;"><button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="点击修改备注" style="padding:2px 8px;font-size:11px;max-width:100%;text-align:left;white-space:normal;word-break:break-word;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35);color:#bfdbfe;">✎ 备注: ${esc(w.grantNote)}</button></div>`
+            : `<div style="margin-top:5px;"><button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="点击添加备注" style="padding:2px 7px;font-size:11px;opacity:.75;">+ 添加备注</button></div>`;
 
+          const showDistinctDevId = w.deviceId && w.deviceId !== w.acctId;
           return `<tr>
-            <td>
-              <strong class="mono" style="word-break:break-all;">${esc(email)}</strong>
-              <div class="muted mono" style="font-size:11px;margin-top:2px;">
-                ${w.acctId ? `ACCT: ${esc(w.acctId)}` : ''}${w.acctId && w.deviceId ? ' · ' : ''}${w.deviceId ? `DEV: ${esc(w.deviceId)}` : ''}
+            <td class="vault-col-account">
+              <strong class="mono" style="word-break:break-all;font-size:12.5px;color:#f1f5f9;">${esc(email)}</strong>
+              <div class="muted mono" style="font-size:11px;margin-top:3px;">
+                ${w.acctId ? `ID: ${esc(w.acctId)}` : (w.deviceId ? `DEV: ${esc(w.deviceId)}` : '')}${showDistinctDevId ? ` · DEV: ${esc(w.deviceId)}` : ''}
               </div>
               ${vaultNoteBadgeHtml}
             </td>
-            <td>
-              <div style="display:flex;flex-wrap:wrap;gap:4px;">${stageBadges.join('') || '<span class="muted">-</span>'}</div>
-              ${subMeta.length ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(subMeta.join(' · '))}</div>` : ''}
+            <td class="vault-col-stage">
+              <div style="display:flex;flex-wrap:wrap;gap:5px;">${stageBadges.join('') || '<span class="muted">-</span>'}</div>
+              ${subMeta.length ? `<div class="muted" style="font-size:11px;margin-top:4px;line-height:1.4;">${esc(subMeta.join(' · '))}</div>` : ''}
             </td>
-            <td>${renderVaultCredentialControls(w)}</td>
-            <td>${renderVaultExitCell(w, { isBusy, canLaunch })}</td>
-            <td>
-              <div>${esc(expiryText)}</div>
-              <div class="muted" style="font-size:11px;margin-top:2px;">单次上限 ${esc(maxMin)} 分钟</div>
-              ${w.grantNote ? `<div class="muted" style="font-size:11px;margin-top:2px;word-break:break-word;">备注: ${esc(w.grantNote)}</div>` : ''}
+            <td class="vault-col-creds">${renderVaultCredentialControls(w)}</td>
+            <td class="vault-col-exit">${renderVaultExitCell(w, { isBusy, canLaunch })}</td>
+            <td class="vault-col-grant">
+              <div style="font-size:12.5px;font-weight:500;">${esc(expiryText)}</div>
+              <div class="muted" style="font-size:11px;margin-top:3px;">单次上限 ${esc(maxMin)} 分钟</div>
             </td>
-            <td>${statusHtml}</td>
-            <td class="actions">${actionsHtml}</td>
+            <td class="vault-col-status"><div class="vault-status-stack">${statusHtml}</div></td>
+            <td class="vault-col-actions">
+              <div class="vault-actions-stack">
+                <div class="vault-actions-row">${primaryActionsHtml}</div>
+                <div class="vault-actions-row vault-actions-tools">${toolActionsHtml}</div>
+              </div>
+            </td>
           </tr>`;
         }).join('');
         setHtmlIfChanged(tbody, nextVaultHtml);
@@ -5386,10 +5506,11 @@
         const mark = tone === 'adopt' ? '✓' : tone === 'reject' ? '✕' : '!';
         const score = rep.overallScore != null ? Math.round(rep.overallScore) : '?';
         const reason = rep.shortReasonZh || rep.verdictLabelZh || '';
+        const compactRepStyle = 'border-radius:6px;padding:2px 8px;font-size:11px;line-height:1.35;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;';
         if (!interactive || !action) {
-          return `<span class="pill ${cls}" style="padding:1px 8px;" title="${esc(rep.verdictReasonZh || '点击查看 6 源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</span>`;
+          return `<span class="pill ${cls}" style="${compactRepStyle}" title="${esc(rep.verdictReasonZh || '点击查看多源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</span>`;
         }
-        return `<button type="button" class="pill ${cls}" style="cursor:pointer;padding:1px 8px;margin-top:3px;" data-action="${esc(action)}" ${idAttr}="${esc(targetId)}" title="${esc(rep.verdictReasonZh || '点击查看 6 源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</button>`;
+        return `<button type="button" class="pill ${cls}" style="cursor:pointer;margin-top:2px;${compactRepStyle}" data-action="${esc(action)}" ${idAttr}="${esc(targetId)}" title="${esc(rep.verdictReasonZh || '点击查看多源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</button>`;
       }
 
       function renderProfileProxyCell(p, perms, isProfileBusy) {

@@ -381,6 +381,38 @@ test('parseIpqsResponse, parseTrustIpResponse and parseBrowserLeaksHtml parse cl
     assert.equal(bl.status, 'ok');
     assert.equal(bl.score, 100);
     assert.equal(bl.details.isResidential, true);
+
+    // Regression: national/carrier ISP ASNs (e.g. VNPT AS135905 with BGP.Tools row-tags VPSH, TOR, BIZNET, EYEBALL)
+    // must NOT false-positive as an IP-level Tor exit node when Usage Type is Corporate / Business.
+    const vnptBl = parseBrowserLeaksHtml(`
+      <table>
+        <tr><td>ISP</td><td>VIETSERVER</td></tr>
+        <tr><td>Network</td><td><a href="https://bgp.tools/as/135905">AS135905</a> VIETNAM POSTS AND TELECOMMUNICATIONS GROUP <span class="row-tag">(<span title="Server Hosting">VPSH</span>, <span title="Tor services">TOR</span>, <span title="Business Broadband">BIZNET</span>, <span title="Eyeball">EYEBALL</span>)</span></td></tr>
+        <tr><td>Usage Type</td><td>Corporate / Business</td></tr>
+        <tr><td>Timezone</td><td>Asia/Bangkok <span class="row-tag">(<span title="ICT">ICT</span>)</span></td></tr>
+      </table>
+    `, '103.207.39.239', 80);
+    assert.equal(vnptBl.details.isTor, false);
+    assert.equal(vnptBl.details.isProxy, false);
+    assert.equal(vnptBl.score, 100);
+
+    // Regression: IPQS HTML fallback must not match Yes/Detected across adjacent No cells
+    const ipqsCleanHtml = parseIpqsResponse(`
+      <div>Fraud Score: <span>3</span></div>
+      <table>
+        <tr><td>VPN</td><td>No</td></tr>
+        <tr><td>Proxy Status</td><td>No</td></tr>
+        <tr><td>Active Tor</td><td>No</td></tr>
+        <tr><td>Recent Abuse</td><td>False</td></tr>
+        <tr><td>Bot Status</td><td>No</td></tr>
+        <tr><td>Connection</td><td>Clean / Residential Detected</td></tr>
+      </table>
+    `, '128.241.28.197', 110);
+    assert.equal(ipqsCleanHtml.riskScore, 3);
+    assert.equal(ipqsCleanHtml.details.vpn, false);
+    assert.equal(ipqsCleanHtml.details.proxy, false);
+    assert.equal(ipqsCleanHtml.details.tor, false);
+    assert.equal(ipqsCleanHtml.details.bot, false);
 });
 
 

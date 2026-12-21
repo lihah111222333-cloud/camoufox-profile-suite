@@ -4,6 +4,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
     ALL_VAULT_SCOPES,
     DEFAULT_GRANT_MAX_SESSION_MINUTES,
@@ -73,6 +75,328 @@ const VALID_WORKSPACE_REVEAL_FIELD_SET = new Set(VAULT_WORKSPACE_REVEAL_FIELDS);
 const VALID_CLOUD_STREAM_STATUS_SET = new Set(['starting', 'running', 'stopping', 'stopped', 'failed']);
 const PROXY_GCM_IV_LEN = 12;
 const PROXY_GCM_TAG_LEN = 16;
+const __storeDirname = path.dirname(fileURLToPath(import.meta.url));
+
+const FALLBACK_WINDOWS_DEVICE_SKUS = Object.freeze([
+    Object.freeze({
+        presetId: 'win-dell-xps13-9340-ultra7-32g',
+        deviceModel: 'Dell XPS 13 9340',
+        deviceNamePrefix: 'LAPTOP-',
+        macOui: '8C:8D:28',
+        cpuModel: 'Intel Core Ultra 7 155H',
+        gpuModel: 'Intel(R) Arc(TM) Graphics',
+        ramGb: 32,
+        vramGb: null,
+        storageGb: 1024,
+        architecture: 'x86',
+        osVersion: '10.0.26100',
+        webgpuAdapterInfo: Object.freeze({ vendor: 'intel', architecture: 'xe-lpg' })
+    }),
+    Object.freeze({
+        presetId: 'win-thinkpad-x1c-gen12-ultra7-32g',
+        deviceModel: 'Lenovo ThinkPad X1 Carbon Gen 12',
+        deviceNamePrefix: 'LAPTOP-',
+        macOui: '38:F3:AB',
+        cpuModel: 'Intel Core Ultra 7 165U',
+        gpuModel: 'Intel(R) Graphics',
+        ramGb: 32,
+        vramGb: null,
+        storageGb: 1024,
+        architecture: 'x86',
+        osVersion: '10.0.26100',
+        webgpuAdapterInfo: Object.freeze({ vendor: 'intel', architecture: 'xe-lpg' })
+    }),
+    Object.freeze({
+        presetId: 'win-desktop-r7-7800x3d-rtx4080-32g',
+        deviceModel: 'Custom Gaming Desktop (AMD Ryzen 7 7800X3D + RTX 4080)',
+        deviceNamePrefix: 'DESKTOP-',
+        macOui: '04:42:1A',
+        cpuModel: 'AMD Ryzen 7 7800X3D 8-Core Processor',
+        gpuModel: 'NVIDIA GeForce RTX 4080',
+        ramGb: 32,
+        vramGb: 16,
+        storageGb: 2048,
+        architecture: 'x86',
+        osVersion: '10.0.26100',
+        webgpuAdapterInfo: Object.freeze({ vendor: 'nvidia', architecture: 'ada-lovelace' })
+    }),
+    Object.freeze({
+        presetId: 'win-surface-pro9-i7-16g',
+        deviceModel: 'Microsoft Surface Pro 9',
+        deviceNamePrefix: 'DESKTOP-',
+        macOui: '60:45:BD',
+        cpuModel: '12th Gen Intel(R) Core(TM) i7-1255U',
+        gpuModel: 'Intel(R) Iris(R) Xe Graphics',
+        ramGb: 16,
+        vramGb: null,
+        storageGb: 512,
+        architecture: 'x86',
+        osVersion: '10.0.22631',
+        webgpuAdapterInfo: Object.freeze({ vendor: 'intel', architecture: 'gen-12lp' })
+    })
+]);
+
+const FALLBACK_COUNTRY_TIMEZONES = Object.freeze({
+    US: { timezone: 'America/New_York', city: 'New York', lat: 40.7128, lon: -74.006 },
+    VN: { timezone: 'Asia/Ho_Chi_Minh', city: 'Ho Chi Minh City', lat: 10.8231, lon: 106.6297 },
+    SG: { timezone: 'Asia/Singapore', city: 'Singapore', lat: 1.3521, lon: 103.8198 },
+    JP: { timezone: 'Asia/Tokyo', city: 'Tokyo', lat: 35.6762, lon: 139.6503 },
+    KR: { timezone: 'Asia/Seoul', city: 'Seoul', lat: 37.5665, lon: 126.978 },
+    HK: { timezone: 'Asia/Hong_Kong', city: 'Hong Kong', lat: 22.3193, lon: 114.1694 },
+    TW: { timezone: 'Asia/Taipei', city: 'Taipei', lat: 25.033, lon: 121.5654 },
+    GB: { timezone: 'Europe/London', city: 'London', lat: 51.5072, lon: -0.1276 },
+    DE: { timezone: 'Europe/Berlin', city: 'Berlin', lat: 52.52, lon: 13.405 },
+    FR: { timezone: 'Europe/Paris', city: 'Paris', lat: 48.8566, lon: 2.3522 },
+    NL: { timezone: 'Europe/Amsterdam', city: 'Amsterdam', lat: 52.3676, lon: 4.9041 },
+    CA: { timezone: 'America/Toronto', city: 'Toronto', lat: 43.6532, lon: -79.3832 },
+    AU: { timezone: 'Australia/Sydney', city: 'Sydney', lat: -33.8688, lon: 151.2093 },
+    BR: { timezone: 'America/Sao_Paulo', city: 'Sao Paulo', lat: -23.5505, lon: -46.6333 },
+    IN: { timezone: 'Asia/Kolkata', city: 'Mumbai', lat: 19.076, lon: 72.8777 },
+    TH: { timezone: 'Asia/Bangkok', city: 'Bangkok', lat: 13.7563, lon: 100.5018 },
+    ID: { timezone: 'Asia/Jakarta', city: 'Jakarta', lat: -6.2088, lon: 106.8456 },
+    MY: { timezone: 'Asia/Kuala_Lumpur', city: 'Kuala Lumpur', lat: 3.139, lon: 101.6869 },
+    PH: { timezone: 'Asia/Manila', city: 'Manila', lat: 14.5995, lon: 120.9842 }
+});
+
+const REQUIRED_VAULT_PARITY_PREFS = Object.freeze({
+    'privacy.purge_trackers.enabled': false,
+    'privacy.bounceTrackingProtection.mode': 0,
+    'network.proxy.socks_remote_dns': true,
+    'network.proxy.failover_direct': false,
+    'network.trr.mode': 5
+});
+
+let _cachedDevicePresetsModPromise = null;
+async function loadDevicePresetsModuleBestEffort() {
+    if (_cachedDevicePresetsModPromise) return _cachedDevicePresetsModPromise;
+    _cachedDevicePresetsModPromise = (async () => {
+        const candidates = [
+            path.resolve(__storeDirname, '../src/camoufox/device-presets.js'),
+            path.resolve(__storeDirname, '../../fingerprint/src/camoufox/device-presets.js')
+        ];
+        for (const candidate of candidates) {
+            if (!fs.existsSync(candidate)) continue;
+            try {
+                return await import(pathToFileURL(candidate).href);
+            } catch {
+                // try next candidate or built-in fallback
+            }
+        }
+        return null;
+    })();
+    return _cachedDevicePresetsModPromise;
+}
+
+function parseProxyUsernameCountryHint(rawUsername) {
+    const s = String(rawUsername || '').trim();
+    if (!s) return null;
+    const patterns = [
+        /(?:^|[;._-])cr\.([a-z]{2})(?:$|[;._-])/i,
+        /(?:^|[;._-])(?:country|cc)[._-]([a-z]{2})(?:$|[;._-])/i,
+        /(?:^|[;._-])region[._-]([a-z]{2})(?:$|[;._-])/i
+    ];
+    for (const re of patterns) {
+        const m = re.exec(s);
+        if (m && m[1]) return m[1].toUpperCase();
+    }
+    return null;
+}
+
+function inferGeoHintForAutoDevice(acctRow, grantRow = null, proxyGeoHint = null) {
+    const normCc = (raw) => {
+        const c = String(raw || '').trim().toUpperCase();
+        return /^[A-Z]{2}$/.test(c) ? c : null;
+    };
+    const meta = (grantRow?.proxy_override_meta_json && typeof grantRow.proxy_override_meta_json === 'object')
+        ? grantRow.proxy_override_meta_json
+        : null;
+    const probe = (meta?.lastProbe && typeof meta.lastProbe === 'object') ? meta.lastProbe : null;
+    const country = normCc(proxyGeoHint?.country)
+        || normCc(probe?.country)
+        || parseProxyUsernameCountryHint(proxyGeoHint?.username || meta?.usernamePreview)
+        || normCc(acctRow?.exit_country)
+        || 'US';
+    const timezone = pickNonEmptyString(
+        proxyGeoHint?.timezone ?? proxyGeoHint?.timeZone ?? probe?.timezone,
+        null
+    );
+    const city = pickNonEmptyString(
+        proxyGeoHint?.city ?? probe?.city ?? acctRow?.exit_city,
+        null
+    );
+    return { country, timezone, city };
+}
+
+async function buildAutoProvisionedVaultProfileSpec({
+    deviceId,
+    email = '',
+    country = 'US',
+    timezone = null,
+    city = null,
+    nowIso = null
+}) {
+    const cleanId = String(deviceId || '').trim();
+    const safeTitle = (`acct_${String(email || cleanId).trim().replace(/[^a-zA-Z0-9._-]/g, '_')}`).slice(0, 60);
+    const cleanCountry = /^[A-Z]{2}$/.test(String(country || '').trim().toUpperCase())
+        ? String(country).trim().toUpperCase()
+        : 'US';
+    const ts = nowIso || new Date().toISOString();
+
+    const presetsMod = await loadDevicePresetsModuleBestEffort();
+    if (presetsMod && typeof presetsMod.resolveDeterministicDeviceProfile === 'function') {
+        const resolved = presetsMod.resolveDeterministicDeviceProfile(cleanId, {
+            os: 'windows',
+            preferHostAffinity: false,
+            country: cleanCountry,
+            language: 'en-US',
+            ...(timezone ? { timeZone: timezone } : {})
+        });
+        const resolvedGeo = (resolved.geolocation && typeof resolved.geolocation === 'object')
+            ? {
+                ...resolved.geolocation,
+                country: resolved.geolocation.country || cleanCountry,
+                ...(city ? { city } : {})
+            }
+            : null;
+        return {
+            id: cleanId,
+            profileId: cleanId,
+            title: safeTitle,
+            os: 'windows',
+            targetOs: 'windows',
+            browserFamily: 'firefox',
+            proxy: null,
+            geoip: false,
+            humanize: false,
+            headless: false,
+            useSharedBrowser: false,
+            profileDir: '',
+            storageStatePath: '',
+            locale: null,
+            timezoneId: null,
+            country: null,
+            webrtc_ip: null,
+            geolocation: null,
+            ff_version: null,
+            window: [1360, 900],
+            preset: null,
+            presetId: resolved.presetId,
+            deviceModel: resolved.hardwareProfile.deviceModel,
+            deviceName: resolved.deviceName,
+            macAddress: resolved.macAddress,
+            resolvedLocale: resolved.language || 'en-US',
+            resolvedLanguages: Array.isArray(resolved.languages) && resolved.languages.length > 0
+                ? resolved.languages
+                : ['en-US', 'en'],
+            acceptLanguage: resolved.acceptLanguage || 'en-US,en;q=0.9',
+            resolvedTimezoneId: timezone || resolved.timeZone || 'America/New_York',
+            resolvedGeolocation: resolvedGeo,
+            renderingPolicy: {
+                canvasNoise: true,
+                blockWebgpu: true
+            },
+            firefox_user_prefs: { ...REQUIRED_VAULT_PARITY_PREFS },
+            securityPolicy: resolved.securityPolicy,
+            hardwareProfile: resolved.hardwareProfile,
+            seeds: resolved.seeds,
+            _autoProvisioned: true,
+            createdAt: ts,
+            updatedAt: ts
+        };
+    }
+
+    // Self-contained deterministic fallback when device-presets.js is absent
+    const md5Hex = crypto.createHash('md5').update(cleanId).digest('hex');
+    const seedInt = Number.parseInt(md5Hex.slice(0, 8), 16);
+    const sku = FALLBACK_WINDOWS_DEVICE_SKUS[seedInt % FALLBACK_WINDOWS_DEVICE_SKUS.length];
+    const deviceName = `${sku.deviceNamePrefix}${md5Hex.slice(0, 7).toUpperCase()}`;
+    const macAddress = `${sku.macOui}:${[md5Hex.slice(16, 18), md5Hex.slice(18, 20), md5Hex.slice(20, 22)].map((b) => b.toUpperCase()).join(':')}`;
+    let charSum = 0;
+    let hash32 = 0;
+    for (let i = 0; i < cleanId.length; i += 1) {
+        const code = cleanId.charCodeAt(i);
+        charSum += code;
+        hash32 = (Math.imul(31, hash32) + code) | 0;
+    }
+    const seeds = {
+        audioFp: (charSum % 2000) - 1000 || 1,
+        clientRectFp: (Math.abs(hash32) % 20000) - 10000 || 1,
+        canvasMark: Number.parseInt(md5Hex.slice(8, 16), 16) % 10000
+    };
+    const fallbackGeo = FALLBACK_COUNTRY_TIMEZONES[cleanCountry] || FALLBACK_COUNTRY_TIMEZONES.US;
+    const jitterLat = Number((fallbackGeo.lat + (((seedInt % 1000) - 500) * 0.00004)).toFixed(6));
+    const jitterLon = Number((fallbackGeo.lon + ((((seedInt >>> 10) % 1000) - 500) * 0.00004)).toFixed(6));
+    return {
+        id: cleanId,
+        profileId: cleanId,
+        title: safeTitle,
+        os: 'windows',
+        targetOs: 'windows',
+        browserFamily: 'firefox',
+        proxy: null,
+        geoip: false,
+        humanize: false,
+        headless: false,
+        useSharedBrowser: false,
+        profileDir: '',
+        storageStatePath: '',
+        locale: null,
+        timezoneId: null,
+        country: null,
+        webrtc_ip: null,
+        geolocation: null,
+        ff_version: null,
+        window: [1360, 900],
+        preset: null,
+        presetId: sku.presetId,
+        deviceModel: sku.deviceModel,
+        deviceName,
+        macAddress,
+        resolvedLocale: 'en-US',
+        resolvedLanguages: ['en-US', 'en'],
+        acceptLanguage: 'en-US,en;q=0.9',
+        resolvedTimezoneId: timezone || fallbackGeo.timezone,
+        resolvedGeolocation: {
+            country: cleanCountry,
+            city: city || fallbackGeo.city,
+            latitude: jitterLat,
+            longitude: jitterLon,
+            accuracy: 25
+        },
+        renderingPolicy: {
+            canvasNoise: true,
+            blockWebgpu: true
+        },
+        firefox_user_prefs: { ...REQUIRED_VAULT_PARITY_PREFS },
+        securityPolicy: {
+            portScanProtection: { enabled: true, allowedPorts: [] },
+            canvasSkipHosts: [
+                'canva.com', 'www.canva.com', 'figma.com', 'www.figma.com',
+                'photopea.com', 'www.photopea.com', 'docs.google.com',
+                'sheets.google.com', 'slides.google.com', 'excalidraw.com', 'miro.com'
+            ],
+            skipCpuSoftwareCanvasMask: true
+        },
+        hardwareProfile: {
+            deviceModel: sku.deviceModel,
+            deviceName,
+            productType: deviceName,
+            cpuModel: sku.cpuModel,
+            gpuModel: sku.gpuModel,
+            ramGb: sku.ramGb,
+            vramGb: sku.vramGb,
+            storageGb: sku.storageGb,
+            architecture: sku.architecture,
+            osVersion: sku.osVersion,
+            macAddress,
+            webgpuAdapterInfo: { ...sku.webgpuAdapterInfo }
+        },
+        seeds,
+        _autoProvisioned: true,
+        createdAt: ts,
+        updatedAt: ts
+    };
+}
 
 function sha256Hex(input) {
     const data = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
@@ -2617,7 +2941,8 @@ export function createAccountVaultStore({
                 let expectedIdentitySha = existingDevice?.identity_sha256
                     ? String(existingDevice.identity_sha256).trim().toLowerCase()
                     : null;
-                if (existingDevice && !expectedIdentitySha && existingDevice.profile_spec_enc) {
+                let existingStoredSpec = null;
+                if (existingDevice && existingDevice.profile_spec_enc && (!expectedIdentitySha || currentMaxRev === 0)) {
                     try {
                         const existingSpecBuf = openField(kekRing, {
                             ciphertext: existingDevice.profile_spec_enc,
@@ -2630,19 +2955,28 @@ export function createAccountVaultStore({
                             entityId: existingDevice.device_id,
                             recordId: existingDevice.device_id
                         });
-                        const existingStoredSpec = JSON.parse(existingSpecBuf.toString('utf8'));
-                        expectedIdentitySha = computeProfileIdentitySha256(existingStoredSpec);
+                        existingStoredSpec = JSON.parse(existingSpecBuf.toString('utf8'));
+                        if (!expectedIdentitySha) {
+                            expectedIdentitySha = computeProfileIdentitySha256(existingStoredSpec);
+                        }
                     } catch {
                         // Fall through if legacy spec could not be parsed
                     }
                 }
+                const canAdoptInitialIdentityOverAutoProvisioned = Boolean(
+                    existingDevice
+                    && currentMaxRev === 0
+                    && existingStoredSpec?._autoProvisioned === true
+                    && cleanSpec?._autoProvisioned !== true
+                );
 
                 if (
                     existingDevice &&
                     incomingIdentitySha &&
                     expectedIdentitySha &&
                     incomingIdentitySha !== expectedIdentitySha &&
-                    allowIdentityMigration !== true
+                    allowIdentityMigration !== true &&
+                    !canAdoptInitialIdentityOverAutoProvisioned
                 ) {
                     throw makeError(
                         '设备指纹身份发生漂移，拒绝静默覆盖（需显式 allowIdentityMigration=true）',
@@ -4126,12 +4460,20 @@ export function createAccountVaultStore({
                     }
                 });
 
+                const ensuredDev = await ensureAccountDeviceInTx(client, acct, {
+                    grantRow,
+                    actor: cleanActor,
+                    ip,
+                    nowIso
+                });
+                const effectivePrimaryDeviceId = ensuredDev?.deviceId || acct.primary_device_id || null;
+
                 out.push(mapGrantRow({
                     ...grantRow,
                     email: acct.email,
                     acct_id: acct.acct_id,
                     stage: acct.stage,
-                    primary_device_id: acct.primary_device_id,
+                    primary_device_id: effectivePrimaryDeviceId,
                     exit_sn: acct.exit_sn,
                     exit_city: acct.exit_city,
                     exit_country: acct.exit_country
@@ -4371,17 +4713,31 @@ export function createAccountVaultStore({
             };
         }
 
+        let effectivePrimaryDeviceId = acctRow.primary_device_id || null;
+        if (!effectivePrimaryDeviceId) {
+            const { rows: ownedDevs } = await db.query(
+                'SELECT device_id FROM vault.devices WHERE account_id = $1::uuid ORDER BY updated_at DESC LIMIT 1',
+                [acctRow.id]
+            );
+            if (ownedDevs[0]?.device_id) {
+                effectivePrimaryDeviceId = ownedDevs[0].device_id;
+            }
+        }
+
         const grant = mapGrantRow({
             ...grantRow,
             email: acctRow.email,
             acct_id: acctRow.acct_id,
             stage: acctRow.stage,
-            primary_device_id: acctRow.primary_device_id,
+            primary_device_id: effectivePrimaryDeviceId,
             exit_sn: acctRow.exit_sn,
             exit_city: acctRow.exit_city,
             exit_country: acctRow.exit_country
         });
-        const account = mapAccountSummaryForGrant(acctRow);
+        const account = mapAccountSummaryForGrant({
+            ...acctRow,
+            primary_device_id: effectivePrimaryDeviceId
+        });
 
         const now = await resolveTxNow(db);
         if (grant.expiresAt && Date.parse(grant.expiresAt) <= now.getTime()) {
@@ -4490,7 +4846,10 @@ export function createAccountVaultStore({
              FROM vault.account_grants g
              JOIN vault.accounts a ON a.id = g.account_id
              LEFT JOIN vault.devices d
-                 ON d.device_id = a.primary_device_id
+                 ON d.device_id = COALESCE(
+                     a.primary_device_id,
+                     (SELECT d2.device_id FROM vault.devices d2 WHERE d2.account_id = a.id ORDER BY d2.updated_at DESC LIMIT 1)
+                 )
                  AND (d.account_id IS NULL OR d.account_id = a.id)
              LEFT JOIN vault.account_leases l ON l.account_id = a.id
              LEFT JOIN LATERAL (
@@ -4507,6 +4866,28 @@ export function createAccountVaultStore({
              ORDER BY g.created_at ASC, a.email ASC`,
             [cleanUserId, nowIso]
         );
+
+        for (const row of rows) {
+            if (!row.device_id) {
+                try {
+                    const ensured = await ensureAccountDevice({
+                        accountIdOrEmail: row.account_id,
+                        grantRowHint: row,
+                        actor: 'workspace-auto-provision'
+                    });
+                    if (ensured?.deviceId) {
+                        row.device_id = ensured.deviceId;
+                        row.primary_device_id = ensured.deviceId;
+                        row.os = ensured.os || row.os || 'windows';
+                        row.device_model = ensured.deviceModel || row.device_model || null;
+                        row.resolved_locale = ensured.resolvedLocale || row.resolved_locale || 'en-US';
+                        row.resolved_timezone = ensured.resolvedTimezone || row.resolved_timezone || null;
+                    }
+                } catch {
+                    // Leave row.device_id null if DB is read-only or account was concurrently deleted
+                }
+            }
+        }
 
         const items = rows.map((row) => {
             const memStream = activeStreamsByAccountId instanceof Map
@@ -5664,6 +6045,245 @@ export function createAccountVaultStore({
         };
     }
 
+    async function ensureAccountDeviceInTx(client, acctRow, {
+        grantRow = null,
+        proxyGeoHint = null,
+        actor = 'system',
+        ip = null,
+        nowIso = null
+    } = {}) {
+        if (!acctRow || !acctRow.id) return null;
+        const ts = nowIso || (await resolveTxNow(client)).toISOString();
+
+        // 1) Check if primary_device_id already points to a valid vault.devices row
+        if (acctRow.primary_device_id && DEVICE_ID_RE.test(String(acctRow.primary_device_id).trim())) {
+            const cleanPrimary = String(acctRow.primary_device_id).trim();
+            const { rows: primaryRows } = await client.query(
+                'SELECT * FROM vault.devices WHERE device_id = $1 FOR UPDATE',
+                [cleanPrimary]
+            );
+            const pDev = primaryRows[0] || null;
+            if (pDev && (!pDev.account_id || pDev.account_id === acctRow.id)) {
+                if (!pDev.account_id) {
+                    await client.query(
+                        'UPDATE vault.devices SET account_id = $2::uuid, updated_at = $3::timestamptz WHERE device_id = $1',
+                        [cleanPrimary, acctRow.id, ts]
+                    );
+                }
+                return {
+                    created: false,
+                    deviceId: pDev.device_id,
+                    os: pDev.os || null,
+                    deviceModel: pDev.device_model || null,
+                    resolvedLocale: pDev.resolved_locale || null,
+                    resolvedTimezone: pDev.resolved_timezone || null,
+                    identitySha256: pDev.identity_sha256 || null,
+                    specSha256: pDev.spec_sha256 || null
+                };
+            }
+        }
+
+        // 2) Check if any vault.devices row is already owned by this account
+        const { rows: ownedRows } = await client.query(
+            'SELECT * FROM vault.devices WHERE account_id = $1::uuid ORDER BY updated_at DESC LIMIT 1',
+            [acctRow.id]
+        );
+        if (ownedRows[0]) {
+            const oDev = ownedRows[0];
+            if (acctRow.primary_device_id !== oDev.device_id) {
+                await client.query(
+                    'UPDATE vault.accounts SET primary_device_id = $2, updated_at = $3::timestamptz WHERE id = $1::uuid',
+                    [acctRow.id, oDev.device_id, ts]
+                );
+            }
+            return {
+                created: false,
+                deviceId: oDev.device_id,
+                os: oDev.os || null,
+                deviceModel: oDev.device_model || null,
+                resolvedLocale: oDev.resolved_locale || null,
+                resolvedTimezone: oDev.resolved_timezone || null,
+                identitySha256: oDev.identity_sha256 || null,
+                specSha256: oDev.spec_sha256 || null
+            };
+        }
+
+        // 3) Resolve deterministic candidate deviceId (prefer acct_id -> profileIdForAccount(email))
+        let candidateDeviceId = null;
+        for (const cand of [acctRow.primary_device_id, acctRow.acct_id, profileIdForAccount(acctRow.email)]) {
+            const trimmed = cand ? String(cand).trim() : '';
+            if (trimmed && DEVICE_ID_RE.test(trimmed)) {
+                candidateDeviceId = trimmed;
+                break;
+            }
+        }
+        if (!candidateDeviceId) {
+            candidateDeviceId = `acct-${sha256Hex(String(acctRow.id)).slice(0, 12)}`;
+        }
+
+        const { rows: candRows } = await client.query(
+            'SELECT * FROM vault.devices WHERE device_id = $1 FOR UPDATE',
+            [candidateDeviceId]
+        );
+        if (candRows[0]) {
+            const cDev = candRows[0];
+            if (!cDev.account_id || cDev.account_id === acctRow.id) {
+                await client.query(
+                    'UPDATE vault.devices SET account_id = $2::uuid, updated_at = $3::timestamptz WHERE device_id = $1',
+                    [cDev.device_id, acctRow.id, ts]
+                );
+                await client.query(
+                    'UPDATE vault.accounts SET primary_device_id = $2, updated_at = $3::timestamptz WHERE id = $1::uuid',
+                    [acctRow.id, cDev.device_id, ts]
+                );
+                return {
+                    created: false,
+                    deviceId: cDev.device_id,
+                    os: cDev.os || null,
+                    deviceModel: cDev.device_model || null,
+                    resolvedLocale: cDev.resolved_locale || null,
+                    resolvedTimezone: cDev.resolved_timezone || null,
+                    identitySha256: cDev.identity_sha256 || null,
+                    specSha256: cDev.spec_sha256 || null
+                };
+            }
+            candidateDeviceId = `acct-${sha256Hex(`${acctRow.id}:${acctRow.email || ''}`).slice(0, 12)}`;
+        }
+
+        // 4) Infer country/timezone hint from grant proxy override or account exit metadata
+        let effectiveGrantRow = grantRow;
+        if (!effectiveGrantRow || !effectiveGrantRow.proxy_override_meta_json) {
+            const { rows: gRows } = await client.query(
+                `SELECT proxy_override_meta_json
+                 FROM vault.account_grants
+                 WHERE account_id = $1::uuid AND revoked_at IS NULL AND proxy_override_meta_json IS NOT NULL
+                 ORDER BY proxy_override_updated_at DESC NULLS LAST, updated_at DESC
+                 LIMIT 1`,
+                [acctRow.id]
+            );
+            effectiveGrantRow = gRows[0] || null;
+        }
+        const geoHint = inferGeoHintForAutoDevice(acctRow, effectiveGrantRow, proxyGeoHint);
+
+        const rawSpec = await buildAutoProvisionedVaultProfileSpec({
+            deviceId: candidateDeviceId,
+            email: acctRow.email || candidateDeviceId,
+            country: geoHint.country,
+            timezone: geoHint.timezone,
+            city: geoHint.city,
+            nowIso: ts
+        });
+        const cleanSpec = stripMachinePathsFromProfileSpec(rawSpec);
+        const specJson = JSON.stringify(cleanSpec);
+        const specSha256 = sha256Hex(specJson);
+        const identitySha256 = computeProfileIdentitySha256(cleanSpec);
+        const specSchemaVersion = resolveSpecSchemaVersion(cleanSpec);
+        const sealedSpec = sealField(kekRing, specJson, {
+            table: 'devices',
+            entityId: candidateDeviceId,
+            recordId: candidateDeviceId
+        });
+
+        await client.query(
+            `INSERT INTO vault.devices (
+                device_id, account_id, storage_mode, device_model, os,
+                resolved_locale, resolved_timezone, exit_sn_origin, camoufox_version,
+                profile_spec_enc, iv, auth_tag, wrapped_dek, kek_version,
+                spec_sha256, spec_version, identity_sha256, spec_schema_version,
+                created_at, updated_at
+            ) VALUES (
+                $1, $2::uuid, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12, $13, $14,
+                $15, 1, $17, $18,
+                $16::timestamptz, $16::timestamptz
+            )`,
+            [
+                candidateDeviceId,
+                acctRow.id,
+                'snapshot',
+                cleanSpec.deviceModel || null,
+                cleanSpec.os || 'windows',
+                cleanSpec.resolvedLocale || 'en-US',
+                cleanSpec.resolvedTimezoneId || null,
+                acctRow.exit_sn || null,
+                '159.0',
+                sealedSpec.ciphertext,
+                sealedSpec.iv,
+                sealedSpec.authTag,
+                sealedSpec.wrappedDek,
+                sealedSpec.kekVersion,
+                specSha256,
+                ts,
+                identitySha256,
+                specSchemaVersion
+            ]
+        );
+
+        await client.query(
+            `UPDATE vault.accounts
+             SET primary_device_id = $2,
+                 updated_at = $3::timestamptz
+             WHERE id = $1::uuid`,
+            [acctRow.id, candidateDeviceId, ts]
+        );
+
+        await writeAudit(client, {
+            action: 'device.auto_provision',
+            actor: String(actor || 'system'),
+            actorType: 'system',
+            accountId: acctRow.id,
+            deviceId: candidateDeviceId,
+            ip,
+            ok: true,
+            detail: {
+                presetId: cleanSpec.presetId || null,
+                deviceModel: cleanSpec.deviceModel || null,
+                os: cleanSpec.os || 'windows',
+                country: geoHint.country,
+                resolvedTimezone: cleanSpec.resolvedTimezoneId || null,
+                identitySha256
+            }
+        });
+
+        return {
+            created: true,
+            deviceId: candidateDeviceId,
+            os: cleanSpec.os || 'windows',
+            deviceModel: cleanSpec.deviceModel || null,
+            resolvedLocale: cleanSpec.resolvedLocale || 'en-US',
+            resolvedTimezone: cleanSpec.resolvedTimezoneId || null,
+            identitySha256,
+            specSha256
+        };
+    }
+
+    async function ensureAccountDevice({
+        accountIdOrEmail,
+        grantRowHint = null,
+        proxyGeoHint = null,
+        actor = 'system',
+        ip = null
+    } = {}) {
+        assertNoNullByte(accountIdOrEmail, 'accountIdOrEmail');
+        const cleanRef = String(accountIdOrEmail || '').trim();
+        if (!cleanRef) {
+            throw makeError('accountIdOrEmail is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return withTx(async (client) => {
+            const acctRow = await resolveAccountRow(client, cleanRef, { forUpdate: true });
+            if (!acctRow) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            return ensureAccountDeviceInTx(client, acctRow, {
+                grantRow: grantRowHint,
+                proxyGeoHint,
+                actor,
+                ip
+            });
+        });
+    }
+
     return {
         runMigrations,
         createMachineToken,
@@ -5673,6 +6293,7 @@ export function createAccountVaultStore({
         listAccounts,
         getAccount,
         ingestAccount,
+        ensureAccountDevice,
         revealSecret,
         revealWorkspaceCredentials,
         acquireLease,

@@ -623,11 +623,12 @@ export function renderIpReputationPillHtml(
     rep.verdictReasonZh ||
     (isZh ? "点击查看 6 源详细评测" : "View multi-source IP evaluation");
   const inner = `${mark} ${score}${label ? ` · ${escapeSharedHtml(label)}` : ""}${reason ? ` · ${escapeSharedHtml(reason)}` : ""}`;
+  const compactRepStyle = "border-radius:6px;padding:2px 8px;font-size:11px;line-height:1.35;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;display:inline-flex;align-items:center;text-align:left;";
   if (!interactive || !action) {
-    return `<span class="pill ${cls}" style="padding:1px 8px;${escapeSharedHtml(extraStyle)}" title="${escapeSharedHtml(titleText)}">${inner}</span>`;
+    return `<span class="pill ${cls}" style="${compactRepStyle}${escapeSharedHtml(extraStyle)}" title="${escapeSharedHtml(titleText)}">${inner}</span>`;
   }
   const safeAttrName = /^[a-z0-9-]+$/i.test(String(idAttr || "")) ? String(idAttr) : "data-id";
-  return `<button type="button" class="pill ${cls}" style="cursor:pointer;padding:1px 8px;margin-top:3px;${escapeSharedHtml(extraStyle)}" data-action="${escapeSharedHtml(action)}" ${safeAttrName}="${escapeSharedHtml(idValue)}" title="${escapeSharedHtml(titleText)}">${inner}</button>`;
+  return `<button type="button" class="pill ${cls}" style="cursor:pointer;margin-top:2px;${compactRepStyle}${escapeSharedHtml(extraStyle)}" data-action="${escapeSharedHtml(action)}" ${safeAttrName}="${escapeSharedHtml(idValue)}" title="${escapeSharedHtml(titleText)}">${inner}</button>`;
 }
 
 /**
