@@ -3401,7 +3401,7 @@
           const isLaunching = vaultLaunchingIds.has(accountId);
           const isStopping = vaultStoppingIds.has(accountId);
           const isRotating = vaultRotatingIds.has(accountId);
-          const isRefreshingElig = vaultRefreshingEligibilityIds.has(accountId);
+          const isRefreshingElig = typeof vaultRefreshingEligibilityIds !== 'undefined' && vaultRefreshingEligibilityIds.has(accountId);
           const localReady = Boolean(state.localSync?.localRunnerReady);
           const vLocal = state.localSync?.vaultLocal || {};
           const activeLocalVault = (vLocal.activeSessions || []).find((s) => s && String(s.accountId) === accountId) || null;
