@@ -1464,59 +1464,65 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         && typeof client.createProfile === 'function'
     );
 
-    if (!wantNetdOnCreate) {
-        try {
-            const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
-            log('新 profile ' + profileId);
-            return { session, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine: null };
-        } catch (err) {
-            const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
-            if (!isExist) throw err;
-        }
-    } else {
-        // 新建 profile 时仍把真实上游隧道写入 profile.json（供后续复用和 IP 锁定反查），
-        // 再在运行期把本地 netd 加密 DNS 回环端口传给 CamoufoxProfile。
-        let profileData = null;
-        try {
-            profileData = await client.createProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
-        } catch (err) {
-            const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
-            if (!isExist) throw err;
-        }
-        if (profileData) {
-            let networkEngine = null;
+    const preExistingSpec = (!options._profileModule && !options._clientModule)
+        ? readPersistedProfileSpec(profileId, baseLaunchOptions.profilesDir || null, client)
+        : null;
+
+    if (!preExistingSpec) {
+        if (!wantNetdOnCreate) {
             try {
-                networkEngine = await startNetdEncryptedDnsForProfile({
-                    profileId,
-                    safeName,
-                    upstreamProxy: effectiveProxy,
-                    options,
-                    log,
-                });
-                const runtimeProxy = formatNetdEngineProxyUrl(networkEngine);
-                const { proxy: _creationProxy, ...startBase } = baseLaunchOptions;
-                const path = require('node:path');
-                const newStartOpts = {
-                    ...startBase,
-                    profilesDir: profileData.profileDir ? path.dirname(profileData.profileDir) : startBase.profilesDir,
-                    os: profileData.os,
-                    geoip: profileData.geoip,
-                    humanize: profileData.humanize,
-                    ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
-                };
-                const mgr = new CamoufoxProfile(profileData.id, newStartOpts);
-                await mgr.start(profileData._storageGeneration, profileData);
-                attachNetworkEngineLifecycle(mgr, networkEngine, log);
+                const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
                 log('新 profile ' + profileId);
-                return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine };
-            } catch (startErr) {
-                try { await networkEngine?.close?.(); } catch { /* ignore */ }
+                return { session, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine: null };
+            } catch (err) {
+                const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
+                if (!isExist) throw err;
+            }
+        } else {
+            // 新建 profile 时仍把真实上游隧道写入 profile.json（供后续复用和 IP 锁定反查），
+            // 再在运行期把本地 netd 加密 DNS 回环端口传给 CamoufoxProfile。
+            let profileData = null;
+            try {
+                profileData = await client.createProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
+            } catch (err) {
+                const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
+                if (!isExist) throw err;
+            }
+            if (profileData) {
+                let networkEngine = null;
                 try {
-                    if (typeof client.deleteProfile === 'function') {
-                        await client.deleteProfile(profileData.id, { profilesDir: baseLaunchOptions.profilesDir });
-                    }
-                } catch { /* ignore */ }
-                throw startErr;
+                    networkEngine = await startNetdEncryptedDnsForProfile({
+                        profileId,
+                        safeName,
+                        upstreamProxy: effectiveProxy,
+                        options,
+                        log,
+                    });
+                    const runtimeProxy = formatNetdEngineProxyUrl(networkEngine);
+                    const { proxy: _creationProxy, ...startBase } = baseLaunchOptions;
+                    const path = require('node:path');
+                    const newStartOpts = {
+                        ...startBase,
+                        profilesDir: profileData.profileDir ? path.dirname(profileData.profileDir) : startBase.profilesDir,
+                        os: profileData.os,
+                        geoip: profileData.geoip,
+                        humanize: profileData.humanize,
+                        ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
+                    };
+                    const mgr = new CamoufoxProfile(profileData.id, newStartOpts);
+                    await mgr.start(profileData._storageGeneration, profileData);
+                    attachNetworkEngineLifecycle(mgr, networkEngine, log);
+                    log('新 profile ' + profileId);
+                    return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine };
+                } catch (startErr) {
+                    try { await networkEngine?.close?.(); } catch { /* ignore */ }
+                    try {
+                        if (typeof client.deleteProfile === 'function') {
+                            await client.deleteProfile(profileData.id, { profilesDir: baseLaunchOptions.profilesDir });
+                        }
+                    } catch { /* ignore */ }
+                    throw startErr;
+                }
             }
         }
     }
@@ -1648,7 +1654,10 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
                 ...(profilesDir ? { profilesDir } : {}),
                 ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
             };
-            const mgr = new CamoufoxProfile(profileId, startOpts);
+            const mgr = new CamoufoxProfile(profileId, {
+                ...startOpts,
+                suppressRecoverableStartErrorLog: true,
+            });
             try {
                 await mgr.start();
             } catch (startErr) {

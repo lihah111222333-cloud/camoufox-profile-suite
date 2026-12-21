@@ -1358,23 +1358,85 @@ async function handleSocks5Client(clientSocket, upstream, {
         upstreamSocket.once('close', cleanup);
 
         if (cmd === 0x01) {
-            // ---- TCP CONNECT ----
+            // ---- TCP CONNECT (with bounded same-upstream retry on transient REP=0x01 peer handoff; NEVER direct egress!) ----
             const upstreamReq = Buffer.concat([Buffer.from([SOCKS_VER, 0x01, 0x00]), target.raw]);
-            upstreamSocket.write(upstreamReq);
+            const maxTransientRetries = 2;
+            let respHead = null;
+            let bound = null;
+            let lastConnectErr = null;
 
-            const respHead = await readExact(upstreamSocket, 3);
-            const bound = await readSocks5Address(upstreamSocket);
-            if (respHead[1] !== 0x00) {
+            for (let attempt = 0; attempt <= maxTransientRetries; attempt += 1) {
+                if (attempt > 0) {
+                    const backoffMs = attempt === 1 ? 150 : 350;
+                    await new Promise((r) => setTimeout(r, backoffMs));
+                    if (closed || clientSocket.destroyed) {
+                        cleanup();
+                        return;
+                    }
+                    try {
+                        upstreamSocket = await connectUpstreamSocks5(upstream, {
+                            hostResolver,
+                            activeSockets,
+                            isCancelled: () => closed || clientSocket.destroyed
+                        });
+                    } catch (retryDialErr) {
+                        lastConnectErr = retryDialErr;
+                        break;
+                    }
+                    if (closed || clientSocket.destroyed) {
+                        try { upstreamSocket?.destroy(); } catch { /* ignore */ }
+                        cleanup();
+                        return;
+                    }
+                    configureRelaySocket(upstreamSocket, cleanup);
+                } else {
+                    upstreamSocket.off('close', cleanup);
+                    upstreamSocket.off('error', cleanup);
+                    upstreamSocket.on('error', () => {});
+                }
+
+                try {
+                    upstreamSocket.write(upstreamReq);
+                    respHead = await readExact(upstreamSocket, 3);
+                    bound = await readSocks5Address(upstreamSocket);
+                    lastConnectErr = null;
+                } catch (ioErr) {
+                    lastConnectErr = ioErr;
+                    respHead = null;
+                    bound = null;
+                }
+
+                if (respHead && respHead[1] === 0x00 && bound && !upstreamSocket.destroyed) {
+                    upstreamSocket.once('error', cleanup);
+                    upstreamSocket.once('close', cleanup);
+                    break;
+                }
+
+                // Only retry transient General SOCKS server failure (0x01) or premature socket drop during sticky-peer rotation.
+                // Deterministic rejections (0x02 ruleset, 0x03 net unreachable, 0x04 host, 0x05 refused) fail immediately.
+                const canRetrySameUpstream = attempt < maxTransientRetries && (!respHead || respHead[1] === 0x01);
+                if (!canRetrySameUpstream) {
+                    break;
+                }
+                try { upstreamSocket?.destroy(); } catch { /* ignore */ }
+                upstreamSocket = null;
+            }
+
+            if (lastConnectErr && !respHead) {
+                throw lastConnectErr;
+            }
+            if (!respHead || respHead[1] !== 0x00 || !bound) {
+                const failRep = respHead?.[1] || 0x01;
                 emitSocksAnomaly({
                     stage: 'connect',
                     reason: 'upstream_socks_rejected',
                     targetHost: target.host,
                     targetPort: target.port,
-                    repCode: respHead[1],
-                    error: `SOCKS5 upstream CONNECT rejected (rep=${respHead[1]})`
+                    repCode: failRep,
+                    error: `SOCKS5 upstream CONNECT rejected (rep=${failRep})`
                 });
                 try {
-                    clientSocket.write(buildSocks5Reply(respHead[1]));
+                    clientSocket.write(buildSocks5Reply(failRep));
                     clientSocket.end();
                 } catch { /* ignore */ }
                 cleanup();

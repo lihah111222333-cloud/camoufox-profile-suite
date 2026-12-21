@@ -414,8 +414,19 @@ try {
             } catch (e) { log('追踪初始化失败（继续）: ' + String((e && e.message) || e).slice(0, 120)); tracker = null; }
 
             let local = null;
-            try { local = await AO.startLocalProxy(t.scanner_entry, { log }); } catch { /* use direct */ }
-            const apiProxy = local ? local.url : '';
+            const fallbackRemoteProxy = AO.normalizeCurlProxy(t.scanner_entry, { requireProxy: true, targetUrl: 'https://oauth2.googleapis.com/token' });
+            try {
+                local = await AO.startLocalProxy(t.scanner_entry, { log });
+            } catch (e) {
+                log('本地代理桥接未就绪，改走远程 SOCKS5h 隧道代理（严禁直连物理出口）: ' + String((e && e.message) || e).slice(0, 120));
+                const probe = await AO.curlRequest({ url: 'https://api.ipify.org', proxy: fallbackRemoteProxy, requireProxy: true, timeoutMs: 12 });
+                if (!probe.ok || !probe.body.trim()) {
+                    log('账号绑定代理隧道已断流或不可达，触发断流保护中止（阻断物理出口）');
+                    process.exitCode = 5;
+                    return;
+                }
+            }
+            const apiProxy = local ? local.url : fallbackRemoteProxy;
             let session = null;
             let pa = null;
             let nativeId = targetNativeId || ACCT_PROFILE_ID;
@@ -423,7 +434,7 @@ try {
             try {
                 const nowSec = Math.floor(Date.now() / 1000);
                 if (tok.refresh_token && (!tok.access_token || (Number(tok.expires_at || 0) > 0 && Number(tok.expires_at) <= nowSec + 60))) {
-                    const refreshed = await AO.refreshAccessToken({ refreshToken: tok.refresh_token, proxy: apiProxy });
+                    const refreshed = await AO.refreshAccessToken({ refreshToken: tok.refresh_token, proxy: apiProxy, requireProxy: true });
                     tok = {
                         ...tok,
                         access_token: refreshed.access_token,
@@ -435,14 +446,14 @@ try {
                 }
                 let pr = null;
                 try {
-                    pr = await AO.ensureProject({ accessToken: tok.access_token, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log(m) });
+                    pr = await AO.ensureProject({ accessToken: tok.access_token, version: tok.hub_version || '1.5.31', proxy: apiProxy, requireProxy: true, log: (m) => log(m) });
                 } catch (e) {
                     log('ensureProject 失败: ' + String((e && e.message) || e).slice(0, 160));
                     process.exitCode = 4;
                     return;
                 }
                 if (pr.eligibility === 'ready') {
-                    const fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log(m), tokenRecord: tok }).catch((e) => ({ ok: false, error: String(e.message || e).slice(0, 120) }));
+                    const fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, requireProxy: true, log: (m) => log(m), tokenRecord: tok }).catch((e) => ({ ok: false, error: String(e.message || e).slice(0, 120) }));
                     log('已经是 ready，已回写 token 状态: ' + JSON.stringify(fin));
                     const updatedTok = readLatestTokenFromStateDir(EMAIL) || tok;
                     const nowIso = new Date().toISOString();
@@ -694,7 +705,7 @@ try {
 
                 let fin = null;
                 if (landed) {
-                    try { fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log('复核: ' + m), tokenRecord: tok }); } catch (e) { fin = { ok: false, error: String(e.message || e).slice(0, 140) }; }
+                    try { fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, requireProxy: true, log: (m) => log('复核: ' + m), tokenRecord: tok }); } catch (e) { fin = { ok: false, error: String(e.message || e).slice(0, 140) }; }
                     log('复核并回写资格: ' + JSON.stringify(fin));
                 }
                 if (landed && fin && fin.eligibility === 'ready') {

@@ -1230,6 +1230,7 @@
       const vaultLaunchingIds = new Set();
       const vaultStoppingIds = new Set();
       const vaultRotatingIds = new Set();
+      const vaultRefreshingEligibilityIds = new Set();
       const vaultRevealedSecrets = new Map();
       let vaultTotpTickTimer = null;
       const localBusyIds = new Set();
@@ -3400,6 +3401,7 @@
           const isLaunching = vaultLaunchingIds.has(accountId);
           const isStopping = vaultStoppingIds.has(accountId);
           const isRotating = vaultRotatingIds.has(accountId);
+          const isRefreshingElig = vaultRefreshingEligibilityIds.has(accountId);
           const localReady = Boolean(state.localSync?.localRunnerReady);
           const vLocal = state.localSync?.vaultLocal || {};
           const activeLocalVault = (vLocal.activeSessions || []).find((s) => s && String(s.accountId) === accountId) || null;
@@ -3444,11 +3446,20 @@
           }
           if (w.eligibility) {
             const eligStr = String(w.eligibility);
-            const eligCls = /eligible|pro|ultra|ok|active/i.test(eligStr) ? 'ok' : (/ineligible|blocked|denied/i.test(eligStr) ? 'danger' : '');
+            const eligCls = /^(?:ready|eligible|pro|ultra|ok|active)$/i.test(eligStr)
+              ? 'ok'
+              : (/verification|verify|challenge/i.test(eligStr)
+                ? 'warn'
+                : (/ineligible|blocked|denied/i.test(eligStr) ? 'danger' : ''));
             stageBadges.push(`<span class="pill ${eligCls}">${esc(eligStr)}</span>`);
           }
           if (w.validationRequired) {
             stageBadges.push('<span class="pill warn">需验证</span>');
+          }
+          if (w.hasRefreshToken && (w.validationRequired || (w.eligibility && String(w.eligibility).toLowerCase() !== 'ready'))) {
+            stageBadges.push(
+              `<button type="button" class="sm" data-action="refresh-vault-antigravity" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isRefreshingElig ? 'disabled' : ''} title="通过该账号绑定代理向 Google 实时核验反重力资格（自动开通项目并刷新可用模型数；代理断流即保护阻断，绝不走物理出口）" style="padding:1px 7px;font-size:11px;">${isRefreshingElig ? '核验中…' : '↻ 刷新资格'}</button>`
+            );
           }
           const subMeta = [];
           if (w.modelsCount !== null && w.modelsCount !== undefined && Number(w.modelsCount) >= 0) {
@@ -3551,6 +3562,9 @@
                     : '手动轮换代理 IP 并立即探测新出口（下次启动云端浏览器时生效）'));
               toolActionsHtml += `<button type="button" class="sm" data-action="rotate-vault-proxy" data-account-id="${esc(accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">${isRotating ? '轮换中…' : '轮换 IP'}</button>`;
             }
+          }
+          if (w.hasRefreshToken) {
+            toolActionsHtml += `<button type="button" class="sm" data-action="refresh-vault-antigravity" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isRefreshingElig ? 'disabled' : ''} title="通过账号绑定代理实时核验反重力资格与可用模型数（代理断流即保护阻断，绝不直连物理出口）">${isRefreshingElig ? '核验中…' : '刷新资格'}</button>`;
           }
           toolActionsHtml += `<button type="button" class="sm" data-action="edit-vault-note" data-account-id="${esc(accountId)}" title="添加或修改该账号的备注（运行中也可随时备注）">备注</button>`;
 
@@ -4306,6 +4320,7 @@
           }
           await refreshLocalSyncStatus();
           await loadProfilesOnly();
+          schedulePostSyncEligibilityReload(accountId);
         } catch (e) {
           showNotice('');
           showAlert(formatVaultLocalRpcError(e, '关闭或同步失败，数据已保留在本地待同步队列'));
@@ -4336,6 +4351,7 @@
           }
           await refreshLocalSyncStatus();
           await loadProfilesOnly();
+          schedulePostSyncEligibilityReload(accountId);
         } catch (e) {
           showNotice('');
           showAlert(formatVaultLocalRpcError(e, '同步失败'));
@@ -4441,6 +4457,116 @@
         void launchVaultWorkspace(accountId, label);
       }
 
+      function schedulePostSyncEligibilityReload(accountId) {
+        const w = (state.vaultWorkspaces || []).find((x) => String(x?.accountId) === String(accountId));
+        if (!w || !w.hasRefreshToken) return;
+        if (!w.validationRequired && String(w.eligibility || '').toLowerCase() === 'ready') return;
+        setTimeout(() => {
+          if (state.me) {
+            loadProfilesOnly().catch(() => {});
+          }
+        }, 3800);
+      }
+
+      function openAntigravityValidationModal({ accountId, email, result }) {
+        const label = email || result?.email || accountId;
+        const valUrl = typeof result?.validationUrl === 'string' ? result.validationUrl.trim() : '';
+        const reasons = Array.isArray(result?.reasons) && result.reasons.length
+          ? result.reasons.join(', ')
+          : 'VALIDATION_REQUIRED';
+        const exitIp = result?.exitIp ? String(result.exitIp) : '账号绑定代理';
+        openModal(`
+          <h3>反重力资格尚未核销 · <span class="mono">${esc(label)}</span></h3>
+          <div class="warn-box" style="margin-bottom:12px;">
+            <div><strong>Google 官方接口仍返回需验证（${esc(reasons)}）</strong></div>
+            <div style="margin-top:6px;line-height:1.5;font-size:12.5px;">
+              已通过该账号绑定代理（出口 <span class="mono">${esc(exitIp)}</span>，零物理出口直连）向 Google Cloud Code 实时核验：Google 侧尚未解除该账号的 <span class="mono">VALIDATION_REQUIRED</span>。常见原因是浏览器内验证未跳转到最终完成页（<span class="mono">auth_success_gemini</span>），或验证途中代理对 <span class="mono">accounts.google.com</span> / <span class="mono">signaler-pa.googleapis.com</span> 发生瞬时断流拒绝。
+            </div>
+          </div>
+          ${valUrl ? `
+            <div class="field">
+              <label>该账号专属反重力验证链接（已锁定当前邮箱，请在账号隔离浏览器内打开）</label>
+              <pre class="code-box" style="max-height:110px;overflow-y:auto;word-break:break-all;white-space:pre-wrap;">${esc(valUrl)}</pre>
+            </div>
+          ` : ''}
+          <div class="info-box" style="margin-bottom:0;">
+            <div class="notice-body" style="font-size:12px;line-height:1.6;">
+              1. 先点击「IP 检测」（若代理节点异常，先点击「轮换 IP」或更换稳定代理）；<br/>
+              2. 点击「⚡ 本地打开」或「☁️ 云端打开」启动该账号隔离浏览器；<br/>
+              3. 复制上方专属验证链接粘贴到该隔离浏览器地址栏，完成扫码或短信验证直至页面提示验证成功；<br/>
+              4. 关闭浏览器自动同步（或点击「↻ 刷新资格」），系统将自动调用 <span class="mono">onboardUser</span> 开通项目并刷新模型数。
+            </div>
+          </div>
+          <div class="modal-foot">
+            ${valUrl ? '<button type="button" class="primary" id="btnCopyAgValUrl">复制专属验证链接</button>' : ''}
+            <button type="button" id="btnRecheckAgElig">重新核验资格</button>
+            <button type="button" data-action="close-modal">关闭</button>
+          </div>
+        `, { wide: true });
+
+        const copyBtn = document.getElementById('btnCopyAgValUrl');
+        if (copyBtn && valUrl) {
+          copyBtn.onclick = async () => {
+            const ok = await copyTextToClipboard(valUrl);
+            if (ok) {
+              copyBtn.textContent = '✓ 已复制验证链接';
+              setTimeout(() => { if (copyBtn) copyBtn.textContent = '复制专属验证链接'; }, 2200);
+            } else {
+              showAlert('复制失败，请手动选中上方链接复制');
+            }
+          };
+        }
+        const recheckBtn = document.getElementById('btnRecheckAgElig');
+        if (recheckBtn) {
+          recheckBtn.onclick = () => {
+            closeModal();
+            void refreshVaultAntigravityEligibility(accountId, label);
+          };
+        }
+      }
+
+      async function refreshVaultAntigravityEligibility(accountId, email, opts = {}) {
+        if (!accountId || vaultRefreshingEligibilityIds.has(accountId)) return;
+        const label = email || accountId;
+        vaultRefreshingEligibilityIds.add(accountId);
+        renderVaultWorkspaces();
+        if (opts.triggerBtn) {
+          opts.triggerBtn.disabled = true;
+          opts.triggerBtn.textContent = '核验中…';
+        }
+        try {
+          showNotice(`正在通过账号「${label}」绑定的代理解析并向 Google 实时核验反重力资格（断流保护开启，绝不直连物理出口）…`);
+          const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/antigravity/refresh`, {
+            method: 'POST',
+            body: {}
+          });
+          await loadProfilesOnly().catch(() => {});
+          if (opts.reloadGrantModalUserId && activeVaultGrantModalUserId === opts.reloadGrantModalUserId) {
+            await openVaultGrantsModal(opts.reloadGrantModalUserId).catch(() => {});
+          }
+          if (res?.eligibility === 'ready' && !res?.validationRequired) {
+            const projBit = res.projectId ? ` · Project: ${res.projectId}` : '';
+            showNotice(`✅ 账号「${label}」反重力资格已核销就绪（ready · 模型: ${Number(res.modelsCount || 0)}${projBit}）。`);
+          } else if (res?.validationRequired) {
+            showNotice('');
+            openAntigravityValidationModal({ accountId, email: label, result: res });
+          } else {
+            const reasonBit = Array.isArray(res?.reasons) && res.reasons.length ? `（${res.reasons.join(', ')}）` : '';
+            showNotice(`账号「${label}」当前反重力资格状态：${res?.eligibility || 'unknown'}${reasonBit} · 模型: ${Number(res?.modelsCount || 0)}`);
+          }
+        } catch (e) {
+          showNotice('');
+          showAlert(e?.message || '刷新反重力资格失败（已触发代理断流保护，未走物理出口）');
+          if (opts.triggerBtn) {
+            opts.triggerBtn.disabled = false;
+            opts.triggerBtn.textContent = '刷新资格';
+          }
+        } finally {
+          vaultRefreshingEligibilityIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
       async function stopVaultWorkspace(accountId, email) {
         if (!accountId || vaultStoppingIds.has(accountId)) return;
         vaultStoppingIds.add(accountId);
@@ -4450,6 +4576,7 @@
           await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/stop`, { method: 'POST' });
           showNotice(`已关闭账号「${label}」的云端浏览器会话。`);
           await loadProfilesOnly();
+          schedulePostSyncEligibilityReload(accountId);
         } catch (e) {
           showAlert(e.message || '关闭云端浏览器失败');
         } finally {
@@ -6484,11 +6611,22 @@
             const geoPillHtml = g.allowProxyGeoMismatch
               ? '<span class="pill warn" title="该授权允许成员配置与账号国家不一致的代理覆盖">允许跨国家</span>'
               : '';
+            const acct = accountById.get(String(g?.accountId || '')) || accountById.get(String(g?.email || '').toLowerCase()) || null;
+            const eligText = acct?.eligibility ? String(acct.eligibility) : '';
+            const eligPillCls = /^(?:ready|eligible|pro|ultra|ok|active)$/i.test(eligText)
+              ? 'ok'
+              : (/verification|verify|challenge/i.test(eligText) ? 'warn' : '');
+            const eligBadgeHtml = eligText
+              ? `<span class="pill ${eligPillCls}">${esc(eligText)}${typeof acct?.modelsCount === 'number' ? ` · 模型:${acct.modelsCount}` : ''}</span>`
+              : '';
+            const valReqBadgeHtml = acct?.validationRequired ? '<span class="pill warn">需验证</span>' : '';
             return `<div class="vault-grant-row">
               <div style="min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <strong class="mono" style="word-break:break-all;">${esc(g.email || g.accountId)}</strong>
                   ${g.acctId ? `<span class="pill">${esc(g.acctId)}</span>` : ''}
+                  ${eligBadgeHtml}
+                  ${valReqBadgeHtml}
                   ${proxyBadgeHtml}
                   ${geoPillHtml}
                 </div>
@@ -6497,6 +6635,7 @@
                 </div>
               </div>
               <div style="display:flex;gap:6px;flex:0 0 auto;align-items:center;">
+                ${acct?.hasRt ? `<button type="button" class="sm" data-action="refresh-admin-vault-antigravity" data-account-id="${esc(g.accountId)}" data-email="${esc(g.email || g.accountId)}" data-user-id="${esc(u.id)}" title="通过账号绑定代理实时核验反重力资格（断流保护，绝不走物理出口）">刷新资格</button>` : ''}
                 ${po ? `<button type="button" class="sm" data-action="rotate-vault-grant-proxy" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}" data-label="${esc(g.email || g.accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">轮换 IP</button>` : ''}
                 ${po ? `<button type="button" class="sm" data-action="clear-vault-grant-proxy" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}">清空代理覆盖</button>` : ''}
                 <button type="button" class="danger sm" data-action="revoke-vault-grant" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}">回收</button>
@@ -7195,6 +7334,15 @@
             break;
           case 'rotate-vault-proxy':
             rotateVaultWorkspaceProxy(btn.dataset.accountId);
+            break;
+          case 'refresh-vault-antigravity':
+            refreshVaultAntigravityEligibility(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'refresh-admin-vault-antigravity':
+            refreshVaultAntigravityEligibility(btn.dataset.accountId, btn.dataset.email, {
+              triggerBtn: btn,
+              reloadGrantModalUserId: btn.dataset.userId || ''
+            });
             break;
           case 'vault-reveal-secret':
             revealVaultCredential(btn.dataset.accountId, btn.dataset.slot);

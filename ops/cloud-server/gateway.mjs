@@ -86,6 +86,26 @@ const {
     readSyncStreamHeader
 } = await loadZstdStreamSyncModule();
 
+async function loadAntigravityEligibilityModule() {
+    const candidates = [
+        path.resolve(__dirname, '..', 'shared', 'antigravity-eligibility.mjs'),
+        path.resolve(__dirname, '..', '..', 'shared', 'antigravity-eligibility.mjs'),
+        path.resolve(__dirname, '..', '..', 'fingerprint', 'shared', 'antigravity-eligibility.mjs')
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return import(pathToFileURL(candidate).href);
+        }
+    }
+    throw new Error(`Unable to locate shared/antigravity-eligibility.mjs from ${__dirname}`);
+}
+
+const {
+    normalizeProxyForCurl,
+    probeAndEnsureAntigravityEligibility,
+    redactAntigravitySecrets
+} = await loadAntigravityEligibilityModule();
+
 const LISTEN_HOST = process.env.CLOUD_HOST || '0.0.0.0';
 const LISTEN_PORT = Number(process.env.CLOUD_PORT || 8443);
 const DEFAULT_UPDATE_PORT = LISTEN_PORT === 8443 ? 8444 : (LISTEN_PORT === 9443 ? 9444 : 0);
@@ -1052,6 +1072,9 @@ export function createCloudGateway({
     vaultStreamRunner = null,
     probeProxyImpl = null,
     rotateProxyImpl = null,
+    probeAntigravityImpl = null,
+    resolveAccountExitProxyImpl = null,
+    autoRefreshAntigravityOnSync = true,
     allowPrivateProxyHosts = false,
     onIpBlacklistChange = null,
     knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || '',
@@ -2065,6 +2088,451 @@ export function createCloudGateway({
             return record;
         }
         return null;
+    }
+
+    const inFlightAntigravityRefreshes = new Map();
+    let isClosingGateway = false;
+
+    function readGatewayTunnelsGroupsReadOnly() {
+        const envTunnelsJson = typeof process.env.CAMOUFOX_TUNNELS_JSON === 'string'
+            ? process.env.CAMOUFOX_TUNNELS_JSON.trim()
+            : '';
+        const candidates = [
+            envTunnelsJson || null,
+            process.env.CAMOUFOX_FARM_STATE_DIR ? path.join(process.env.CAMOUFOX_FARM_STATE_DIR, 'tunnels.json') : null,
+            path.resolve(__dirname, '../../farm/state/tunnels.json'),
+            '/root/camoufox-profile-suite/farm/state/tunnels.json'
+        ].filter(Boolean);
+        for (const fp of candidates) {
+            try {
+                if (!fs.existsSync(fp)) continue;
+                const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+                if (parsed?.groups && typeof parsed.groups === 'object' && !Array.isArray(parsed.groups)) {
+                    return parsed.groups;
+                }
+            } catch {
+                // Read-only best-effort fallback
+            }
+        }
+        return {};
+    }
+
+    async function queryPhoneEdgeTunnelEntryBestEffort(exitSn) {
+        const cleanSn = String(exitSn || '').trim();
+        if (!cleanSn) return null;
+        const baseRaw = String(process.env.PHONE_EDGE_URL || 'http://127.0.0.1:18083').trim().replace(/\/+$/, '');
+        if (!baseRaw) return null;
+        try {
+            const parsedBase = new URL(baseRaw);
+            const isLoopback = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(parsedBase.hostname);
+            if (!isLoopback && !process.env.PHONE_EDGE_URL) return null;
+            const resp = await fetch(`${baseRaw}/api/v1/frontend/tunnels?limit=400`, {
+                method: 'GET',
+                headers: { Accept: 'application/json' },
+                signal: AbortSignal.timeout(3000)
+            });
+            if (!resp.ok) return null;
+            const data = await resp.json().catch(() => null);
+            const list = Array.isArray(data?.items)
+                ? data.items
+                : (Array.isArray(data?.tunnels) ? data.tunnels : (Array.isArray(data) ? data : []));
+            const hit = list.find((item) => {
+                const sn = String(item?.device_sn || item?.sn || item?.deviceSn || '').trim();
+                return sn === cleanSn && typeof item?.scanner_entry === 'string' && item.scanner_entry.trim();
+            });
+            return hit ? String(hit.scanner_entry).trim() : null;
+        } catch {
+            return null;
+        }
+    }
+
+    async function resolveDefaultExitProxyForAccount({ vaultStore, accountId, exit }) {
+        if (typeof resolveAccountExitProxyImpl === 'function') {
+            return resolveAccountExitProxyImpl({ vaultStore, accountId, exit });
+        }
+        let proxy = null;
+        let exitSn = exit?.sn ? String(exit.sn).trim() : '';
+        let exitIp = exit?.ip ? String(exit.ip).trim() : '';
+
+        if (typeof vaultStore?.getAccount === 'function' && typeof vaultStore?.pullDeviceBundle === 'function') {
+            try {
+                const acctSummary = await vaultStore.getAccount(accountId);
+                const primaryDeviceId = acctSummary?.device?.primaryNativeProfileId
+                    || acctSummary?.primaryDeviceId
+                    || acctSummary?.primary_device_id
+                    || null;
+                if (primaryDeviceId) {
+                    const bundle = await vaultStore.pullDeviceBundle({
+                        accountIdOrEmail: accountId,
+                        deviceId: primaryDeviceId,
+                        machineId: 'cloud-gateway-antigravity-probe',
+                        actor: 'system'
+                    });
+                    const spec = bundle?.profileSpec || bundle?.device?.profileSpec || null;
+                    if (spec?.proxy) {
+                        proxy = spec.proxy;
+                    }
+                    if (!exitSn && (spec?.exitSn || spec?.exit)) {
+                        exitSn = String(spec.exitSn || spec.exit).trim();
+                    }
+                    if (!exitIp && spec?.exitIp) {
+                        exitIp = String(spec.exitIp).trim();
+                    }
+                }
+            } catch {
+                // Best-effort device spec lookup; falls through to tunnels.json / phone-edge
+            }
+        }
+
+        if (!proxy && exitSn) {
+            const groups = readGatewayTunnelsGroupsReadOnly();
+            const entry = groups[exitSn];
+            if (entry && entry.proxy) {
+                proxy = String(entry.proxy).trim();
+                if (!exitIp && (entry.lastProbe?.ip || entry.ip)) {
+                    exitIp = String(entry.lastProbe?.ip || entry.ip).trim();
+                }
+            }
+        }
+
+        if (!proxy && exitSn) {
+            const edgeEntry = await queryPhoneEdgeTunnelEntryBestEffort(exitSn);
+            if (edgeEntry) {
+                proxy = edgeEntry;
+            }
+        }
+
+        return {
+            proxy: proxy || null,
+            exitSn: exitSn || null,
+            exitIp: exitIp || null
+        };
+    }
+
+    async function executeAntigravityEligibilityRefresh({
+        vaultStore,
+        vaultRunner,
+        accountId,
+        user,
+        isAdminUser = false,
+        ip = null,
+        trigger = 'manual'
+    }) {
+        if (typeof vaultStore?.getAntigravityRefreshContext !== 'function') {
+            throw Object.assign(new Error('Account Vault 反重力资格复核接口未就绪'), {
+                status: 503,
+                code: VAULT_ERROR_CODES.NOT_CONFIGURED
+            });
+        }
+        const ctx = await vaultStore.getAntigravityRefreshContext({
+            accountIdOrEmail: accountId,
+            userId: user?.id || null,
+            isAdmin: Boolean(isAdminUser)
+        });
+        const canonicalAccountId = String(ctx.accountId);
+        const existingPromise = inFlightAntigravityRefreshes.get(canonicalAccountId);
+        if (existingPromise) {
+            return existingPromise;
+        }
+
+        const taskPromise = (async () => {
+            const actorLabel = String(user?.username || user?.id || 'system');
+            const actorType = isAdminUser ? 'admin' : 'user';
+            let proxySource = 'account_default';
+            let resolvedExitIp = ctx.exit?.ip || null;
+            let safeProxyUrl = '';
+
+            try {
+                const overrideProxy = extractOverrideProxyFromRecord(ctx.grantProxy);
+                if (overrideProxy) {
+                    proxySource = 'grant_override';
+                    const ovType = String(overrideProxy.type || overrideProxy.kind || '').trim().toLowerCase();
+                    if (ovType === 'wireguard') {
+                        throw Object.assign(new Error(VAULT_WIREGUARD_UNSUPPORTED_MESSAGE), {
+                            status: 422,
+                            code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported'
+                        });
+                    }
+                    if (typeof vaultRunner?.probeProxy === 'function') {
+                        let rawProbe = null;
+                        try {
+                            rawProbe = await vaultRunner.probeProxy(overrideProxy);
+                        } catch (probeErr) {
+                            if (
+                                probeErr?.status !== 503
+                                && probeErr?.code !== VAULT_ERROR_CODES.NOT_CONFIGURED
+                            ) {
+                                throw Object.assign(
+                                    new Error(
+                                        redactAntigravitySecrets(
+                                            probeErr?.message || '自定义代理连通性探测失败，已触发断流保护（阻断物理出口直连）'
+                                        )
+                                    ),
+                                    {
+                                        status: 422,
+                                        code: VAULT_ERROR_CODES.PROXY_UNREACHABLE || 'vault_proxy_unreachable'
+                                    }
+                                );
+                            }
+                        }
+                        if (rawProbe) {
+                            if (rawProbe.ok === false) {
+                                throw Object.assign(
+                                    new Error(
+                                        redactAntigravitySecrets(
+                                            rawProbe.error || '自定义代理不可达，已触发断流保护（阻断物理出口直连）'
+                                        )
+                                    ),
+                                    {
+                                        status: 422,
+                                        code: VAULT_ERROR_CODES.PROXY_UNREACHABLE || 'vault_proxy_unreachable'
+                                    }
+                                );
+                            }
+                            if (rawProbe.ip) {
+                                resolvedExitIp = String(rawProbe.ip).trim();
+                            }
+                            const actualCountry = normalizeIsoCountry2(rawProbe.country);
+                            if (actualCountry) {
+                                const expectedCountry = await resolveExpectedCountryForAccount(
+                                    vaultStore,
+                                    canonicalAccountId,
+                                    { exitCountry: ctx.exit?.country || null }
+                                );
+                                const allowGeoMismatch = Boolean(ctx.grantProxy?.allowProxyGeoMismatch);
+                                if (expectedCountry && actualCountry !== expectedCountry && !allowGeoMismatch) {
+                                    throw Object.assign(
+                                        new Error(
+                                            `自定义代理出口国家 (${actualCountry}) 与账号归属国家 (${expectedCountry}) 不一致，已阻断资格探测`
+                                        ),
+                                        {
+                                            status: 409,
+                                            code: VAULT_ERROR_CODES.PROXY_GEO_MISMATCH || 'vault_proxy_geo_mismatch',
+                                            expectedCountry,
+                                            actualCountry
+                                        }
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    safeProxyUrl = normalizeProxyForCurl(overrideProxy, { requireProxy: true });
+                } else {
+                    const defExit = await resolveDefaultExitProxyForAccount({
+                        vaultStore,
+                        accountId: canonicalAccountId,
+                        exit: ctx.exit
+                    });
+                    if (!defExit?.proxy) {
+                        throw Object.assign(
+                            new Error(
+                                '禁止无代理直连物理出口：该账号未绑定可用代理或手机隧道离线，请先在「编辑代理」中配置可用代理后再刷新资格'
+                            ),
+                            {
+                                status: 409,
+                                code: 'vault_proxy_required'
+                            }
+                        );
+                    }
+                    if (defExit.exitIp) {
+                        resolvedExitIp = defExit.exitIp;
+                    }
+                    safeProxyUrl = normalizeProxyForCurl(defExit.proxy, { requireProxy: true });
+                }
+
+                const probeFn = typeof probeAntigravityImpl === 'function'
+                    ? probeAntigravityImpl
+                    : probeAndEnsureAntigravityEligibility;
+                const probeOut = await probeFn({
+                    refreshToken: ctx.oauth.refreshToken,
+                    accessToken: ctx.oauth.accessToken,
+                    email: ctx.email,
+                    proxy: safeProxyUrl,
+                    requireProxy: true,
+                    onboardIfEligible: true
+                });
+
+                const nextEligibility = String(probeOut?.eligibility || 'unknown').trim() || 'unknown';
+                const nextValidationRequired = Boolean(probeOut?.validationRequired);
+                const nextProjectId = probeOut?.projectId ? String(probeOut.projectId).trim() : null;
+                const nextModelsCount = Number.isFinite(Number(probeOut?.modelsCount))
+                    ? Math.max(0, Math.trunc(Number(probeOut.modelsCount)))
+                    : 0;
+                const checkedAt = probeOut?.checkedAt ? String(probeOut.checkedAt) : new Date().toISOString();
+                const refreshed = probeOut?.refreshedTokens || null;
+                const hasNewSecret = Boolean(refreshed?.access_token || refreshed?.refresh_token);
+
+                await vaultStore.ingestAccount({
+                    email: ctx.email,
+                    acctId: ctx.acctId || undefined,
+                    accountPatch: {
+                        eligibility: nextEligibility,
+                        validationRequired: nextValidationRequired,
+                        ...(nextProjectId ? { projectId: nextProjectId } : {}),
+                        modelsCount: nextModelsCount,
+                        lastCheckedAt: checkedAt,
+                        ...(nextEligibility === 'ready' && (ctx.validationRequired || ctx.eligibility !== 'ready')
+                            ? { lastEvent: 'antigravity-validation-ready' }
+                            : {})
+                    },
+                    oauthToken: {
+                        provider: 'antigravity',
+                        refresh_token: refreshed?.refresh_token || ctx.oauth.refreshToken,
+                        access_token: refreshed?.access_token || ctx.oauth.accessToken,
+                        id_token: refreshed?.id_token || ctx.oauth.idToken,
+                        ...(refreshed?.scope ? { scope: refreshed.scope } : {}),
+                        ...(probeOut?.tierId ? { tier_id: String(probeOut.tierId) } : {}),
+                        ...(nextProjectId ? { project_id: nextProjectId } : {}),
+                        eligibility: nextEligibility,
+                        validation_required: nextValidationRequired,
+                        models_count: nextModelsCount,
+                        ...(Number(refreshed?.expires_in) > 0
+                            ? { expires_at: new Date(Date.now() + Number(refreshed.expires_in) * 1000).toISOString() }
+                            : {})
+                    },
+                    rotate: hasNewSecret,
+                    actor: actorLabel,
+                    ip
+                });
+
+                if (typeof vaultStore.writeAntigravityRefreshAudit === 'function') {
+                    await vaultStore.writeAntigravityRefreshAudit({
+                        accountId: canonicalAccountId,
+                        actor: actorLabel,
+                        actorType,
+                        ip,
+                        ok: true,
+                        detail: {
+                            trigger,
+                            proxySource,
+                            exitIp: resolvedExitIp,
+                            previousEligibility: ctx.eligibility,
+                            previousValidationRequired: ctx.validationRequired,
+                            eligibility: nextEligibility,
+                            validationRequired: nextValidationRequired,
+                            projectId: nextProjectId || ctx.projectId || null,
+                            modelsCount: nextModelsCount
+                        }
+                    });
+                }
+                cloudDb.appendAudit({
+                    userId: user?.id || null,
+                    username: user?.username || actorLabel,
+                    ip,
+                    action: 'workspace.antigravity.refresh',
+                    target: canonicalAccountId,
+                    detail: {
+                        trigger,
+                        proxySource,
+                        exitIp: resolvedExitIp,
+                        previousEligibility: ctx.eligibility,
+                        previousValidationRequired: ctx.validationRequired,
+                        eligibility: nextEligibility,
+                        validationRequired: nextValidationRequired,
+                        modelsCount: nextModelsCount
+                    }
+                });
+
+                return {
+                    ok: true,
+                    accountId: canonicalAccountId,
+                    email: ctx.email,
+                    previousEligibility: ctx.eligibility,
+                    previousValidationRequired: ctx.validationRequired,
+                    eligibility: nextEligibility,
+                    validationRequired: nextValidationRequired,
+                    validationUrl: nextValidationRequired ? (probeOut?.validationUrl || null) : null,
+                    projectId: nextProjectId || ctx.projectId || null,
+                    tierId: probeOut?.tierId || null,
+                    modelsCount: nextModelsCount,
+                    reasons: Array.isArray(probeOut?.reasons) ? probeOut.reasons : [],
+                    proxySource,
+                    exitIp: resolvedExitIp,
+                    checkedAt
+                };
+            } catch (err) {
+                const status = Number.isInteger(err?.statusCode)
+                    ? err.statusCode
+                    : (Number.isInteger(err?.status)
+                        ? err.status
+                        : (Number.isInteger(err?.httpStatus) ? err.httpStatus : 502));
+                const safeMsg = redactAntigravitySecrets(err?.message || '反重力资格在线核验失败');
+                const code = err?.code || (err?.proxyDisconnected ? 'vault_proxy_unreachable' : 'antigravity_refresh_failed');
+                if (typeof vaultStore.writeAntigravityRefreshAudit === 'function') {
+                    await vaultStore.writeAntigravityRefreshAudit({
+                        accountId: canonicalAccountId,
+                        actor: actorLabel,
+                        actorType,
+                        ip,
+                        ok: false,
+                        detail: {
+                            trigger,
+                            proxySource,
+                            exitIp: resolvedExitIp,
+                            code,
+                            stage: err?.stage || null,
+                            error: safeMsg.slice(0, 200)
+                        }
+                    });
+                }
+                const normalizedErr = new Error(safeMsg);
+                normalizedErr.status = status;
+                normalizedErr.statusCode = status;
+                normalizedErr.code = code;
+                if (err?.expectedCountry) normalizedErr.expectedCountry = err.expectedCountry;
+                if (err?.actualCountry) normalizedErr.actualCountry = err.actualCountry;
+                throw normalizedErr;
+            }
+        })();
+
+        inFlightAntigravityRefreshes.set(canonicalAccountId, taskPromise);
+        try {
+            return await taskPromise;
+        } finally {
+            if (inFlightAntigravityRefreshes.get(canonicalAccountId) === taskPromise) {
+                inFlightAntigravityRefreshes.delete(canonicalAccountId);
+            }
+        }
+    }
+
+    function triggerAutoAntigravityRefreshBestEffort({
+        vaultStore,
+        accountId,
+        user,
+        isAdminUser = false,
+        ip = null,
+        trigger = 'auto'
+    }) {
+        if (isClosingGateway || autoRefreshAntigravityOnSync === false) return;
+        const canProbe = typeof probeAntigravityImpl === 'function'
+            || Boolean(process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET || process.env.COCKPIT_TOOLS_DIR);
+        if (!canProbe || !vaultStore || !accountId) return;
+
+        void (async () => {
+            if (isClosingGateway) return;
+            const summary = typeof vaultStore.getAccount === 'function'
+                ? await vaultStore.getAccount(accountId).catch(() => null)
+                : null;
+            if (!summary || !summary.hasRt) return;
+            const needsCheck = Boolean(
+                summary.validationRequired
+                || summary.eligibility === 'verification'
+                || !summary.eligibility
+            );
+            if (!needsCheck || isClosingGateway) return;
+            const vaultRunner = getVaultStreamRunner();
+            await executeAntigravityEligibilityRefresh({
+                vaultStore,
+                vaultRunner,
+                accountId: summary.id || accountId,
+                user,
+                isAdminUser,
+                ip,
+                trigger
+            });
+        })().catch(() => {
+            // Best-effort background refresh; never disrupts session stop or local push
+        });
     }
 
     async function requireVaultStore(res) {
@@ -4858,6 +5326,36 @@ export function createCloudGateway({
             return;
         }
 
+        const wsAccountAntigravityRefreshMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/antigravity\/refresh$/);
+        const adminVaultAntigravityRefreshMatch = pathname.match(/^\/api\/admin\/vault\/accounts\/([^/]+)\/antigravity\/refresh$/);
+        if ((wsAccountAntigravityRefreshMatch || adminVaultAntigravityRefreshMatch) && req.method === 'POST') {
+            if (adminVaultAntigravityRefreshMatch && !isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可调用管理端资格刷新接口' });
+                return;
+            }
+            const rawId = (wsAccountAntigravityRefreshMatch || adminVaultAntigravityRefreshMatch)[1];
+            const accountId = decodeRouteParam(rawId, '账号 ID');
+            await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const vaultRunner = getVaultStreamRunner();
+                const refreshed = await executeAntigravityEligibilityRefresh({
+                    vaultStore,
+                    vaultRunner,
+                    accountId,
+                    user,
+                    isAdminUser,
+                    ip,
+                    trigger: adminVaultAntigravityRefreshMatch ? 'admin_manual' : 'workspace_manual'
+                });
+                sendJson(res, 200, refreshed, { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
         const wsAccountStopMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/stop$/);
         if (wsAccountStopMatch && req.method === 'POST') {
             const accountId = decodeRouteParam(wsAccountStopMatch[1], '账号 ID');
@@ -4873,7 +5371,19 @@ export function createCloudGateway({
                     sendJson(res, 403, { error: '仅管理员或当前会话启动者可关闭此浏览器会话' });
                     return;
                 }
-                await vaultRunner.stopAccountSession(active.accountId, { reason: 'user_stopped', actor: user });
+                const stoppedAccountId = active.accountId;
+                await vaultRunner.stopAccountSession(stoppedAccountId, { reason: 'user_stopped', actor: user });
+                const vaultStore = await getVaultStore().catch(() => null);
+                if (vaultStore) {
+                    triggerAutoAntigravityRefreshBestEffort({
+                        vaultStore,
+                        accountId: stoppedAccountId,
+                        user,
+                        isAdminUser,
+                        ip,
+                        trigger: 'after_cloud_stop'
+                    });
+                }
                 sendJson(res, 200, { ok: true });
             } catch (err) {
                 sendVaultApiError(res, err);
@@ -5655,6 +6165,15 @@ export function createCloudGateway({
                             wireBytes: wireBytes || rawBytes,
                             releasedLease: Boolean(tempLeaseAcquired || releaseAfterPush)
                         }
+                    });
+
+                    triggerAutoAntigravityRefreshBestEffort({
+                        vaultStore,
+                        accountId: canonicalAccountId,
+                        user,
+                        isAdminUser,
+                        ip,
+                        trigger: 'after_local_push'
                     });
 
                     sendJson(res, 200, {
@@ -9403,7 +9922,11 @@ export function createCloudGateway({
     });
 
     async function close() {
+        isClosingGateway = true;
         clearInterval(maintenanceTimer);
+        if (inFlightAntigravityRefreshes.size > 0) {
+            await Promise.allSettled([...inFlightAntigravityRefreshes.values()]);
+        }
         await streams.shutdownAll();
         if (vaultRunnerInstance && typeof vaultRunnerInstance.shutdownAll === 'function') {
             await vaultRunnerInstance.shutdownAll();

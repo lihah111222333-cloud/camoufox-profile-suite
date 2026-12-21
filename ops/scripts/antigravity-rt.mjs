@@ -98,14 +98,33 @@ try {
             const v = await AP.judgeExit(acct, { sn: acct.exit, ip }, (m) => log(m));
             if (!(v.verdict === 'same' || v.verdict === 'drift')) { log('出口判定未通过: ' + v.verdict + ' ' + String(v.reason || '')); process.exitCode = 3; return; }
 
-            // API 出站默认走账号出口
-            let proxy = '';
-            let local = null;
-            if (process.env.NO_EXIT_PROXY !== '1') {
-                try { local = await AO.startLocalProxy(t.scanner_entry, { log }); proxy = local.url; }
-                catch (e) { log(String(e.message) + '；API 改为直连'); }
+            // API 出站强制走账号绑定出口（断流/失败直接中止，绝不回退物理出口）
+            const allowDirect = process.env.NO_EXIT_PROXY === '1'
+                && process.env.CAMOUFOX_ALLOW_DIRECT_EGRESS === '1'
+                && process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS !== '1';
+            if (process.env.NO_EXIT_PROXY === '1' && !allowDirect) {
+                log('禁止直连物理出口：NO_EXIT_PROXY=1 需要显式 CAMOUFOX_ALLOW_DIRECT_EGRESS=1（且未禁用直连）');
+                process.exitCode = 5;
+                return;
             }
-            const version = await AO.fetchHubVersion({ proxy, log });
+            let proxy = allowDirect ? '' : AO.normalizeCurlProxy(t.scanner_entry, { requireProxy: true, targetUrl: 'https://oauth2.googleapis.com/token' });
+            let local = null;
+            if (!allowDirect) {
+                try {
+                    local = await AO.startLocalProxy(t.scanner_entry, { log });
+                    proxy = local.url;
+                } catch (e) {
+                    log(String(e.message) + '；改走远程 SOCKS5h 隧道代理核验连通性（严禁直连物理出口）');
+                    const probe = await AO.curlRequest({ url: 'https://api.ipify.org', proxy, requireProxy: true, timeoutMs: 12 });
+                    if (!probe.ok || !probe.body.trim()) {
+                        log('账号绑定代理隧道不可用，已触发断流保护停止执行（阻断物理出口）');
+                        process.exitCode = 5;
+                        return;
+                    }
+                }
+            }
+            const requireProxy = !allowDirect;
+            const version = await AO.fetchHubVersion({ proxy, requireProxy, log });
             log('反重力客户端版本号 ' + version + ' | UA: ' + AO.antigravityUserAgent(version));
 
             // 本机回调监听先起（随机端口），并把该端口放进浏览器的本地端口白名单（allowedLocalPorts）。

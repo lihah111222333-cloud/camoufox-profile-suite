@@ -1002,10 +1002,16 @@ export async function createProfile(profileName, proxy = null, options = {}) {
             releaseProfileLease(lease);
         }
     } catch (error) {
-        logger.error('Error creating Camoufox profile', {
-            error: error instanceof Error ? error : new Error(String(error || 'Unknown error')),
-            errorCode: error?.code ? String(error.code) : null
-        });
+        if (error?.code === 'EEXIST') {
+            logger.debug('Camoufox profile already exists; caller may reuse existing profile', {
+                errorCode: 'EEXIST'
+            });
+        } else {
+            logger.error('Error creating Camoufox profile', {
+                error: error instanceof Error ? error : new Error(String(error || 'Unknown error')),
+                errorCode: error?.code ? String(error.code) : null
+            });
+        }
         throw error;
     }
 }
@@ -2126,14 +2132,39 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 'layout.css.prefers-color-scheme.content-override': fallbackUseDarkTheme ? 0 : 1,
                 ...(fallbackShouldBlockWebgpu ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {})
             };
+            // Fail-closed proxy kill-switch: whenever a proxy is configured, NEVER allow Gecko
+            // to fail over to direct physical egress, DoH, QUIC/HTTP3, or direct WebRTC ICE if the proxy drops.
+            const isSocksProxy = Boolean(
+                normalizedProxy?.server && /^socks/i.test(String(normalizedProxy.server))
+            );
+            const proxiedKillSwitchDefaults = normalizedProxy && !useSharedBrowser
+                ? {
+                      'network.http.http3.enable': false,
+                      'network.captive-portal-service.enabled': false,
+                      'network.connectivity-service.enabled': false
+                  }
+                : {};
+            const proxiedKillSwitchEnforced = normalizedProxy && !useSharedBrowser
+                ? {
+                      ...(isSocksProxy ? { 'network.proxy.socks_remote_dns': true } : {}),
+                      'network.proxy.failover_direct': false,
+                      'network.trr.mode': 5,
+                      'media.peerconnection.ice.default_address_only': true,
+                      'media.peerconnection.ice.proxy_only_if_behind_proxy': true
+                  }
+                : {};
             const mergedFirefoxUserPrefs = launchSpec
                 ? {
                       ...launchSpec.firefox_user_prefs,
-                      ...effectiveFirefoxUserPrefs
+                      ...proxiedKillSwitchDefaults,
+                      ...effectiveFirefoxUserPrefs,
+                      ...proxiedKillSwitchEnforced
                   }
                 : {
                       ...fallbackBaselinePrefs,
-                      ...effectiveFirefoxUserPrefs
+                      ...proxiedKillSwitchDefaults,
+                      ...effectiveFirefoxUserPrefs,
+                      ...proxiedKillSwitchEnforced
                   };
             const mergedLaunchConfig = launchSpec
                 ? { ...launchSpec.config }

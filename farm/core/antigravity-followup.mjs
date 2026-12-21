@@ -129,14 +129,41 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
     } catch { /* ignore */ }
   };
   try {
-    let apiProxy = proxy;
-    if (proxy && /^socks5h?:\/\//i.test(String(proxy))) {
+    let dynamicPortAllowed = false;
+    if (session?.securityGuards && typeof session.securityGuards.allowLocalPort === 'function') {
       try {
-        localProxy = await AO.startLocalProxy(String(proxy).replace(/^socks5:\/\//i, 'socks5h://'), { log });
-        apiProxy = localProxy.url;
-        log('AF API 出站走本地代理');
-      } catch (e) {
-        log('AF 本地代理启动失败，回退远程代理: ' + String((e && e.message) || e).slice(0, 120));
+        session.securityGuards.allowLocalPort(cb.port);
+        dynamicPortAllowed = true;
+      } catch {
+        // managed-proxy 模式不允许本地端口白名单，回退请求层截获
+      }
+    }
+    session._afRevokeCbPort = dynamicPortAllowed
+      ? () => { try { session.securityGuards.revokeLocalPort?.(cb.port); } catch { /* ignore */ } }
+      : null;
+
+    const netdPort = Number(session?.networkEngine?.port);
+    const netdKind = String(session?.networkEngine?.kind || 'socks5').toLowerCase();
+    const hasSessionNetd = Number.isInteger(netdPort) && netdPort > 0 && netdPort <= 65535;
+    if (!hasSessionNetd && (!proxy || !String(proxy).trim())) {
+      throw new Error('AF OAuth 缺少账号绑定代理，已阻断物理出口直连');
+    }
+    let apiProxy = '';
+    if (hasSessionNetd) {
+      apiProxy = netdKind === 'http'
+        ? `http://127.0.0.1:${netdPort}`
+        : `socks5h://127.0.0.1:${netdPort}`;
+      log(`AF API 出站复用同会话 netd 引擎 (${apiProxy})`);
+    } else {
+      apiProxy = AO.normalizeCurlProxy(String(proxy), { requireProxy: true, targetUrl: 'https://oauth2.googleapis.com/token' });
+      if (/^socks5h?:\/\//i.test(apiProxy)) {
+        try {
+          localProxy = await AO.startLocalProxy(apiProxy, { log });
+          apiProxy = localProxy.url;
+          log('AF API 出站走本地代理');
+        } catch (e) {
+          log('AF 本地代理启动失败，改用远程 SOCKS5h 代理（严禁直连物理出口）: ' + String((e && e.message) || e).slice(0, 120));
+        }
       }
     }
     cb.waitForCode().then((x) => { serverRes = x; });
@@ -249,12 +276,12 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
     const codeRes = fromBrowser || serverRes || await Promise.race([cb.waitForCode(), sleep(15000).then(() => ({ ok: false, error: 'AF OAuth 回调没来' }))]);
     if (!codeRes || !codeRes.ok) throw new Error('AF OAuth 没拿到授权码: ' + ((codeRes && codeRes.error) || ''));
     log('AF OAuth 拿到授权码，换令牌');
-    const tokens = await AO.exchangeCode({ code: codeRes.code, redirectUri: cb.redirectUri, proxy: apiProxy });
+    const tokens = await AO.exchangeCode({ code: codeRes.code, redirectUri: cb.redirectUri, proxy: apiProxy, requireProxy: true });
     if (!tokens.refresh_token) throw new Error('AF OAuth 没有 refresh_token');
-    const user = await AO.getUserInfo({ accessToken: tokens.access_token, proxy: apiProxy });
+    const user = await AO.getUserInfo({ accessToken: tokens.access_token, proxy: apiProxy, requireProxy: true });
     if (String(user.email || '').toLowerCase() !== String(email).toLowerCase()) throw new Error('AF OAuth 身份不一致');
-    const v = version || (await AO.fetchHubVersion({ proxy: apiProxy, log: () => {} })) || '1.5.31';
-    const pr = await AO.ensureProject({ accessToken: tokens.access_token, version: v, proxy: apiProxy, log: (m) => log('AF ' + m) });
+    const v = version || (await AO.fetchHubVersion({ proxy: apiProxy, requireProxy: true, log: () => {} })) || '1.5.31';
+    const pr = await AO.ensureProject({ accessToken: tokens.access_token, version: v, proxy: apiProxy, requireProxy: true, log: (m) => log('AF ' + m) });
     const now = Math.floor(Date.now() / 1000);
     const tok = {
       email, refresh_token: tokens.refresh_token, access_token: tokens.access_token,
@@ -270,6 +297,7 @@ export async function runRtInPage({ page, session, email, exitSn, proxy, version
     log('AF RT 完成 | eligibility=' + (pr.eligibility || '') + ' | project=' + (pr.projectId || '') + ' | 需要验证=' + Boolean(pr.validationUrl));
     return { ok: true, token: tok, eligibility: pr.eligibility || '', projectId: pr.projectId || '', validationUrl: pr.validationUrl || '', version: v };
   } finally {
+    try { if (typeof session?._afRevokeCbPort === 'function') { session._afRevokeCbPort(); session._afRevokeCbPort = null; } } catch { /* ignore */ }
     try { session.context.off('request', onRequest); } catch { /* ignore */ }
     try { cb.close(); } catch { /* ignore */ }
     try { if (localProxy) localProxy.stop(); } catch { /* ignore */ }
@@ -300,7 +328,21 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
     log('AF 二维码已解出，准备 B 打开');
     let B = null;
     try {
-      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, headless: resolveDefaultHeadless() });
+      if (!proxy || !String(proxy).trim()) {
+        throw new Error('AF 资格验证缺少绑定代理，已阻断物理出口直连');
+      }
+      B = await createAndStartProfile('afvB' + Date.now() + '-' + process.pid, proxy, {
+        os: 'windows',
+        geoip: false,
+        humanize: false,
+        window: [1360, 900],
+        firefox_user_prefs: {
+          'network.proxy.socks_remote_dns': true,
+          'network.proxy.failover_direct': false,
+          'network.trr.mode': 5,
+        },
+        headless: resolveDefaultHeadless(),
+      });
       const pb = await B.getPage();
       const target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('AF [B] ' + m) });
       if (!target) throw new Error('AF B 没有抓到目标号码/正文');
@@ -490,17 +532,17 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       appendLedger(email, { event: 'antigravity-validation', ok: Boolean(landed), stopReason: stop, path: info.path, via: 'same-session' });
       if (!landed) { log('AF 资格验证未通过: ' + (stop || 'timeout') + ' | ' + info.path); return { ok: false, eligibility: '', landed: '', reason: stop || 'timeout' }; }
       let verifyLocal = null;
-      let verifyProxy = proxy;
-      if (proxy && /^socks5h?:\/\//i.test(String(proxy))) {
+      let verifyProxy = AO.normalizeCurlProxy(String(proxy), { requireProxy: true, targetUrl: 'https://oauth2.googleapis.com/token' });
+      if (/^socks5h?:\/\//i.test(verifyProxy)) {
         try {
-          verifyLocal = await AO.startLocalProxy(String(proxy).replace(/^socks5:\/\//i, 'socks5h://'), { log });
+          verifyLocal = await AO.startLocalProxy(verifyProxy, { log });
           verifyProxy = verifyLocal.url;
           log('AF 复核 API 出站走本地代理');
-        } catch (e) { log('AF 复核本地代理启动失败: ' + String((e && e.message) || e).slice(0, 120)); }
+        } catch (e) { log('AF 复核本地代理启动失败，维持远程 SOCKS5h 代理（严禁直连物理出口）: ' + String((e && e.message) || e).slice(0, 120)); }
       }
       let fin;
       try {
-        fin = await AO.finalizeAccountEligibility({ email, version: version || '1.5.31', proxy: verifyProxy, log: (m) => log('AF 复核: ' + m), tokenRecord: token });
+        fin = await AO.finalizeAccountEligibility({ email, version: version || '1.5.31', proxy: verifyProxy, requireProxy: true, log: (m) => log('AF 复核: ' + m), tokenRecord: token });
       } finally {
         try { if (verifyLocal) verifyLocal.stop(); } catch { /* ignore */ }
       }

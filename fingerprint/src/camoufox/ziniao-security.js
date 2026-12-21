@@ -472,6 +472,67 @@ export function evaluatePortScanRequest(targetUrl, options = {}) {
     };
 }
 
+const TRUSTED_OAUTH_IDP_HOSTS = new Set([
+    'accounts.google.com',
+    'oauth2.googleapis.com',
+    'accounts.youtube.com',
+    'login.microsoftonline.com',
+    'github.com',
+    'appleid.apple.com',
+    'auth.openai.com',
+    'claude.ai'
+]);
+
+const OAUTH_LOOPBACK_CALLBACK_PATH_RE = /^\/(?:oauth-callback|oauth2callback|auth\/callback|oauth\/callback|callback)\/?$/i;
+
+/**
+ * Check whether a loopback request is a genuine RFC 8252 top-level OAuth 2.0 authorization
+ * redirect from a trusted HTTPS identity provider (e.g. accounts.google.com -> http://localhost:<port>/oauth-callback?state=...&code=...).
+ * Never permits XHR/fetch/WebSocket/subresource/iframe probes, sensitive ports, userinfo URLs, or untrusted initiators.
+ */
+export function isTrustedOAuthLoopbackCallback(
+    targetUrl,
+    { initiatorUrl = null, method = 'GET', resourceType = 'other', isMainFrame = false } = {}
+) {
+    if (typeof targetUrl !== 'string' || !targetUrl) return false;
+    if (String(method || '').toUpperCase() !== 'GET') return false;
+    if (String(resourceType || '').toLowerCase() !== 'document' || !isMainFrame) return false;
+    if (typeof initiatorUrl !== 'string' || !initiatorUrl.trim()) return false;
+
+    let initParsed;
+    try {
+        initParsed = new URL(initiatorUrl.trim());
+    } catch {
+        return false;
+    }
+    if (initParsed.protocol.toLowerCase() !== 'https:') return false;
+    const initHost = initParsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!TRUSTED_OAUTH_IDP_HOSTS.has(initHost)) return false;
+
+    let parsed;
+    try {
+        parsed = new URL(targetUrl.trim());
+    } catch {
+        return false;
+    }
+    if (parsed.protocol.toLowerCase() !== 'http:') return false;
+    if (parsed.username || parsed.password) return false;
+    const targetHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (targetHost !== 'localhost' && targetHost !== '127.0.0.1') return false;
+    if (!parsed.port) return false;
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return false;
+    if (SENSITIVE_LOCAL_PORT_CATALOG[port] || (port >= 5900 && port <= 5910)) return false;
+    if (!OAUTH_LOOPBACK_CALLBACK_PATH_RE.test(parsed.pathname)) return false;
+
+    const state = parsed.searchParams.get('state');
+    const code = parsed.searchParams.get('code');
+    const oauthErr = parsed.searchParams.get('error');
+    if (!state || (!code && !oauthErr)) return false;
+
+    return true;
+}
+
 /**
  * 2. Internal Browser Scheme & Extension Probing Guard
  *    Absorbed from Ziniao `defaultSpecialList` / `debugSpecialList` (`main.index.js`).
@@ -1911,6 +1972,34 @@ export async function attachZiniaoSecurityGuardsToContext(context, options = {})
     const profileId = String(options.profileId || 'default-profile');
     const portScanProtectionEnabled =
         portProtOpts.enabled !== undefined ? Boolean(portProtOpts.enabled) : true;
+    const allowOAuthLoopbackCallback =
+        mode === 'url-only' && portProtOpts.allowOAuthLoopbackCallback !== false;
+    const dynamicAllowedPorts = new Set(
+        Array.isArray(portProtOpts.allowedPorts)
+            ? portProtOpts.allowedPorts
+                  .map(Number)
+                  .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+            : []
+    );
+    const allowLocalPort = (port) => {
+        if (mode === 'managed-proxy') {
+            const err = new Error('Camoufox managed-proxy mode requires the URL guard without local exceptions.');
+            err.code = 'ERR_CAMOUFOX_MANAGED_EGRESS_BINDING';
+            throw err;
+        }
+        const numPort = Number(port);
+        if (!Number.isInteger(numPort) || numPort < 1 || numPort > 65535) {
+            throw new RangeError(`Invalid local allowlist port: ${port}`);
+        }
+        dynamicAllowedPorts.add(numPort);
+        return numPort;
+    };
+    const revokeLocalPort = (port) => {
+        const numPort = Number(port);
+        if (!Number.isInteger(numPort)) return false;
+        return dynamicAllowedPorts.delete(numPort);
+    };
+    const getAllowedLocalPorts = () => [...dynamicAllowedPorts];
     let webrtcInitScriptAttached = false;
 
     // Default off on Camoufox C++ (which enforces ICE/IP isolation natively via Necko/libwebrtc prefs
@@ -1956,13 +2045,23 @@ export async function attachZiniaoSecurityGuardsToContext(context, options = {})
                 ? req.resourceType() || 'other'
                 : String(req.resourceType || 'other');
         let initiatorUrl = null;
+        let isMainFrame = false;
         try {
             const frame = typeof req.frame === 'function' ? req.frame() : null;
-            if (frame && typeof frame.url === 'function') {
-                initiatorUrl = frame.url() || null;
+            if (frame) {
+                if (typeof frame.url === 'function') {
+                    initiatorUrl = frame.url() || null;
+                }
+                isMainFrame =
+                    typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : true;
+            } else if (typeof req.isNavigationRequest === 'function') {
+                isMainFrame = Boolean(req.isNavigationRequest());
+            } else {
+                isMainFrame = String(resourceType).toLowerCase() === 'document';
             }
         } catch {
             initiatorUrl = null;
+            isMainFrame = false;
         }
 
         // 1. Check internal browser scheme probing
@@ -1990,10 +2089,22 @@ export async function attachZiniaoSecurityGuardsToContext(context, options = {})
         const portEval = evaluatePortScanRequest(reqUrl, {
             initiatorUrl,
             enabled: portProtOpts.enabled !== undefined ? portProtOpts.enabled : true,
-            allowedPorts: portProtOpts.allowedPorts || [],
+            allowedPorts: [...dynamicAllowedPorts],
             allowSameOriginLocalDev: portProtOpts.allowSameOriginLocalDev ?? false
         });
         if (portEval.shouldBlock) {
+            if (
+                allowOAuthLoopbackCallback &&
+                isTrustedOAuthLoopbackCallback(reqUrl, {
+                    initiatorUrl,
+                    method,
+                    resourceType,
+                    isMainFrame
+                })
+            ) {
+                await route.continue();
+                return;
+            }
             const ev = {
                 type: 'local-port-scan-probe',
                 timestamp: new Date().toISOString(),
@@ -2025,6 +2136,9 @@ export async function attachZiniaoSecurityGuardsToContext(context, options = {})
         get blockedPortScans() { return samples('local-port-scan-probe'); },
         get blockedInternalSchemes() { return samples('internal-scheme-probe'); },
         getStats,
+        allowLocalPort,
+        revokeLocalPort,
+        getAllowedLocalPorts,
         detach: async () => {
             if (detached) return;
             if (hasRoute && typeof context.unroute === 'function') {
@@ -2045,6 +2159,7 @@ export default {
     isLocalOrPrivateTarget,
     classifyScannedPortRisk,
     evaluatePortScanRequest,
+    isTrustedOAuthLoopbackCallback,
     evaluateInternalSchemeAccess,
     computeHexHammingDistance,
     computeHashSimilarity,

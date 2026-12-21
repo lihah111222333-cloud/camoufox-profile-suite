@@ -3924,27 +3924,84 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
 
             let closeAllPromise = null;
             let closingIntentionally = false;
+            let circuitBreakerServer = null;
+            const circuitBreakerSockets = new Set();
+            const armFailClosedLoopbackCircuitBreaker = () => {
+                if (closingIntentionally || circuitBreakerServer || !Number.isInteger(proxyPort) || proxyPort <= 0) {
+                    return;
+                }
+                try {
+                    const srv = net.createServer((sock) => {
+                        circuitBreakerSockets.add(sock);
+                        sock.once('close', () => circuitBreakerSockets.delete(sock));
+                        sock.on('error', () => {});
+                        sock.setTimeout(1500, () => { try { sock.destroy(); } catch { /* ignore */ } });
+                        sock.once('data', (chunk) => {
+                            try {
+                                if (chunk && chunk[0] === 0x05) {
+                                    // SOCKS5 greeting -> no-auth -> immediate 0x01 general SOCKS failure on command
+                                    sock.write(Buffer.from([0x05, 0x00]));
+                                    sock.once('data', () => {
+                                        try {
+                                            sock.end(Buffer.from([0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                                        } catch {
+                                            try { sock.destroy(); } catch { /* ignore */ }
+                                        }
+                                    });
+                                } else {
+                                    sock.end('HTTP/1.1 503 Proxy Disconnected (Direct Egress Blocked)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+                                }
+                            } catch {
+                                try { sock.destroy(); } catch { /* ignore */ }
+                            }
+                        });
+                    });
+                    srv.on('error', () => {
+                        try { srv.close(); } catch { /* ignore */ }
+                        if (circuitBreakerServer === srv) circuitBreakerServer = null;
+                    });
+                    srv.listen({ host: '127.0.0.1', port: proxyPort, exclusive: true });
+                    srv.unref?.();
+                    circuitBreakerServer = srv;
+                } catch {
+                    circuitBreakerServer = null;
+                }
+            };
+            const closeCircuitBreaker = () => {
+                for (const s of circuitBreakerSockets) {
+                    try { s.destroy(); } catch { /* ignore */ }
+                }
+                circuitBreakerSockets.clear();
+                if (circuitBreakerServer) {
+                    try { circuitBreakerServer.close(); } catch { /* ignore */ }
+                    circuitBreakerServer = null;
+                }
+            };
             const onNetdUnexpectedExit = typeof _internalOpts?.onNetdUnexpectedExit === 'function'
                 ? _internalOpts.onNetdUnexpectedExit
                 : null;
-            if (netdChild && onNetdUnexpectedExit) {
+            if (netdChild) {
                 netdChild.once('exit', (code, signal) => {
                     if (closingIntentionally) return;
-                    try {
-                        onNetdUnexpectedExit({
-                            profileId,
-                            engine: 'xfrpc-netd',
-                            pid: netdChild.pid || null,
-                            exitCode: code ?? null,
-                            signal: signal || null
-                        });
-                    } catch { /* ignore */ }
+                    armFailClosedLoopbackCircuitBreaker();
+                    if (onNetdUnexpectedExit) {
+                        try {
+                            onNetdUnexpectedExit({
+                                profileId,
+                                engine: 'xfrpc-netd',
+                                pid: netdChild.pid || null,
+                                exitCode: code ?? null,
+                                signal: signal || null
+                            });
+                        } catch { /* ignore */ }
+                    }
                 });
             }
             const closeAll = () => {
                 if (closeAllPromise) return closeAllPromise;
                 closingIntentionally = true;
                 closeAllPromise = (async () => {
+                    closeCircuitBreaker();
                     try { tcp2udp?.close(); } catch { /* ignore */ }
                     await Promise.allSettled([
                         terminateChildProcess(netdChild),

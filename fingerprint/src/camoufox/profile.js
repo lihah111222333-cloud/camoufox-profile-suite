@@ -1170,10 +1170,14 @@ export class CamoufoxProfile {
         const attempt = { createdProfile, beforeReady: shouldAudit ? audit : undefined };
         try {
             logger.info('Starting Camoufox profile', { profileId: this.profileId });
+            const {
+                suppressRecoverableStartErrorLog: _suppressRecoverableStartErrorLog,
+                ...clientStartOptions
+            } = this.options || {};
 
             const session = await camoufoxClient.startProfile(
                 this.profileId,
-                { ...this.options, profilesDir: this.#profilesDir ?? this.options?.profilesDir, signal },
+                { ...clientStartOptions, profilesDir: this.#profilesDir ?? this.options?.profilesDir, signal },
                 expectedStorageGeneration,
                 attempt
             );
@@ -1209,10 +1213,24 @@ export class CamoufoxProfile {
                 this.#profilesDir = attempt.lifecycle.profilesDir;
                 if (attempt.lifecycle.canReuse()) await this.#stopSession();
             }
-            logger.error('Failed to start Camoufox profile', {
-                profileId: this.profileId,
-                error: error?.message
-            });
+            const errMsg = String(error?.message || '');
+            const isRecoverableLeaseError =
+                /in use by an active owner/i.test(errMsg) ||
+                /lease owner could not be verified/i.test(errMsg) ||
+                /invalid camoufox profile lease/i.test(errMsg) ||
+                error?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED' ||
+                /native browser exit is unconfirmed/i.test(errMsg);
+            if (this.options?.suppressRecoverableStartErrorLog === true && isRecoverableLeaseError) {
+                logger.warn('Camoufox profile startup hit existing lease marker; attempting stale-lease check', {
+                    profileId: this.profileId,
+                    error: error?.message
+                });
+            } else {
+                logger.error('Failed to start Camoufox profile', {
+                    profileId: this.profileId,
+                    error: error?.message
+                });
+            }
             throw error;
         }
     }
@@ -1393,10 +1411,16 @@ export async function createAndStartProfile(profileName, proxy = null, options =
 
             return profileManager;
         } catch (error) {
-            logger.error('Failed to create and start Camoufox profile', {
-                error: error instanceof Error ? error : new Error(String(error || 'Unknown error')),
-                errorCode: error?.code ? String(error.code) : null
-            });
+            if (error?.code === 'EEXIST') {
+                logger.debug('Camoufox profile already exists during createAndStartProfile', {
+                    errorCode: 'EEXIST'
+                });
+            } else {
+                logger.error('Failed to create and start Camoufox profile', {
+                    error: error instanceof Error ? error : new Error(String(error || 'Unknown error')),
+                    errorCode: error?.code ? String(error.code) : null
+                });
+            }
             if (!profileData) throw error;
             throw startupError(error, await rollback());
         }

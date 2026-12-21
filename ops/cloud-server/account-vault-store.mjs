@@ -1599,7 +1599,9 @@ export function createAccountVaultStore({
                     ? oauthToken.validationRequired
                     : (typeof oauthToken?.validation_required === 'boolean'
                         ? oauthToken.validation_required
-                        : account.validation_required));
+                        : (nextEligibility === 'ready'
+                            ? false
+                            : (nextEligibility === 'verification' ? true : account.validation_required))));
             const nextProjectId = pickNonEmptyString(
                 patch.projectId ?? patch.project_id ?? oauthToken?.projectId ?? oauthToken?.project_id ?? evObj?.projectId,
                 account.project_id
@@ -1875,12 +1877,40 @@ export function createAccountVaultStore({
                 }
             }
 
+            const hasOauthMetaPatch = (
+                patch.eligibility !== undefined
+                || typeof patch.validationRequired === 'boolean'
+                || patch.projectId !== undefined
+                || patch.project_id !== undefined
+                || typeof patch.modelsCount === 'number'
+                || evObj?.eligibility !== undefined
+                || evObj?.projectId !== undefined
+                || Boolean(oauthToken && typeof oauthToken === 'object')
+            );
+
             if (oauthToken && typeof oauthToken === 'object') {
                 const refreshToken = oauthToken.refresh_token ?? oauthToken.refreshToken ?? '';
                 const accessToken = oauthToken.access_token ?? oauthToken.accessToken ?? '';
                 const idToken = oauthToken.id_token ?? oauthToken.idToken ?? '';
+                const provider = String(oauthToken.provider || 'antigravity').trim() || 'antigravity';
+                const tokMeta = [
+                    oauthToken.scope ? String(oauthToken.scope) : null,
+                    oauthToken.tier_id ?? oauthToken.tierId ?? null,
+                    pickNonEmptyString(oauthToken.project_id ?? oauthToken.projectId, nextProjectId),
+                    pickNonEmptyString(oauthToken.eligibility, nextEligibility),
+                    Boolean(
+                        typeof oauthToken.validation_required === 'boolean'
+                            ? oauthToken.validation_required
+                            : (typeof oauthToken.validationRequired === 'boolean'
+                                ? oauthToken.validationRequired
+                                : nextValidationRequired)
+                    ),
+                    typeof (oauthToken.models_count ?? oauthToken.modelsCount) === 'number'
+                        ? (oauthToken.models_count ?? oauthToken.modelsCount)
+                        : (typeof nextModelsCount === 'number' ? nextModelsCount : null),
+                    parseOptionalTimestamp(oauthToken.expires_at ?? oauthToken.expiresAt, 'oauthToken.expiresAt')
+                ];
                 if (refreshToken || accessToken || idToken) {
-                    const provider = String(oauthToken.provider || 'antigravity').trim();
                     const payloadObj = {
                         refresh_token: refreshToken ? String(refreshToken) : '',
                         access_token: accessToken ? String(accessToken) : '',
@@ -1896,18 +1926,7 @@ export function createAccountVaultStore({
                         [account.id, provider]
                     );
                     const curTok = tokRows[0];
-                    const tokMeta = [
-                        oauthToken.scope ? String(oauthToken.scope) : null,
-                        oauthToken.tier_id ?? oauthToken.tierId ?? null,
-                        oauthToken.project_id ?? oauthToken.projectId ?? null,
-                        oauthToken.eligibility ?? null,
-                        Boolean(oauthToken.validation_required ?? oauthToken.validationRequired ?? false),
-                        typeof (oauthToken.models_count ?? oauthToken.modelsCount) === 'number'
-                            ? (oauthToken.models_count ?? oauthToken.modelsCount)
-                            : null,
-                        parseOptionalTimestamp(oauthToken.expires_at ?? oauthToken.expiresAt, 'oauthToken.expiresAt')
-                    ];
-                    if (curTok && curTok.fingerprint_sha256 === fp) {
+                    if (curTok && (curTok.fingerprint_sha256 === fp || rotate !== true)) {
                         await client.query(
                             `UPDATE vault.account_oauth_tokens
                              SET scope = COALESCE($2, scope),
@@ -1983,6 +2002,63 @@ export function createAccountVaultStore({
                             detail: { credType: `oauth:${provider}`, version: nextVer }
                         });
                     }
+                } else {
+                    const { rows: tokRows } = await client.query(
+                        `SELECT id, version, fingerprint_sha256
+                         FROM vault.account_oauth_tokens
+                         WHERE account_id = $1::uuid AND provider = $2 AND is_current = TRUE
+                         FOR UPDATE`,
+                        [account.id, provider]
+                    );
+                    const curTok = tokRows[0];
+                    if (curTok) {
+                        await client.query(
+                            `UPDATE vault.account_oauth_tokens
+                             SET scope = COALESCE($2, scope),
+                                 tier_id = COALESCE($3, tier_id),
+                                 project_id = COALESCE($4, project_id),
+                                 eligibility = COALESCE($5, eligibility),
+                                 validation_required = $6,
+                                 models_count = COALESCE($7, models_count),
+                                 expires_at = COALESCE($8::timestamptz, expires_at),
+                                 updated_at = $9::timestamptz
+                             WHERE id = $1::uuid`,
+                            [curTok.id, ...tokMeta, nowIso]
+                        );
+                    }
+                }
+            } else if (hasOauthMetaPatch) {
+                const { rows: tokRows } = await client.query(
+                    `SELECT id, version, fingerprint_sha256
+                     FROM vault.account_oauth_tokens
+                     WHERE account_id = $1::uuid AND provider = $2 AND is_current = TRUE
+                     FOR UPDATE`,
+                    [account.id, 'antigravity']
+                );
+                const curTok = tokRows[0];
+                if (curTok) {
+                    const syncTokMeta = [
+                        null,
+                        null,
+                        nextProjectId,
+                        nextEligibility,
+                        Boolean(nextValidationRequired),
+                        typeof nextModelsCount === 'number' ? nextModelsCount : null,
+                        null
+                    ];
+                    await client.query(
+                        `UPDATE vault.account_oauth_tokens
+                         SET scope = COALESCE($2, scope),
+                             tier_id = COALESCE($3, tier_id),
+                             project_id = COALESCE($4, project_id),
+                             eligibility = COALESCE($5, eligibility),
+                             validation_required = $6,
+                             models_count = COALESCE($7, models_count),
+                             expires_at = COALESCE($8::timestamptz, expires_at),
+                             updated_at = $9::timestamptz
+                         WHERE id = $1::uuid`,
+                        [curTok.id, ...syncTokMeta, nowIso]
+                    );
                 }
             }
 
@@ -6284,6 +6360,165 @@ export function createAccountVaultStore({
         });
     }
 
+    async function getAntigravityRefreshContext({
+        accountIdOrEmail,
+        userId = null,
+        isAdmin = false
+    } = {}) {
+        assertNoNullByte(accountIdOrEmail, 'accountIdOrEmail');
+        assertNoNullByte(userId, 'userId');
+
+        const cleanRef = String(accountIdOrEmail || '').trim();
+        if (!cleanRef) {
+            throw makeError('accountId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+
+        let account = null;
+        if (!isAdmin) {
+            if (!cleanUserId) {
+                throw makeError('Account grant required', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+            }
+            const check = await checkUserAccountGrant({
+                userId: cleanUserId,
+                accountId: cleanRef,
+                requiredPerm: 'view'
+            });
+            if (!check.allowed) {
+                if (check.code === VAULT_ERROR_CODES.GRANT_EXPIRED) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+                throw makeError(
+                    'Account grant not found or forbidden',
+                    403,
+                    check.code || VAULT_ERROR_CODES.GRANT_FORBIDDEN
+                );
+            }
+            account = await resolveAccountRow(db, check.account.id);
+        } else {
+            account = await resolveAccountRow(db, cleanRef);
+        }
+
+        if (!account) {
+            throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+        }
+
+        const { rows: tokRows } = await db.query(
+            `SELECT id, payload_enc, iv, auth_tag, wrapped_dek, kek_version
+             FROM vault.account_oauth_tokens
+             WHERE account_id = $1::uuid AND provider = 'antigravity' AND is_current = TRUE`,
+            [account.id]
+        );
+        const tokRow = tokRows[0];
+        if (!tokRow) {
+            throw makeError(
+                '该账号未保存反重力 OAuth 刷新令牌（RT），无法在线核验资格',
+                404,
+                VAULT_ERROR_CODES.NOT_FOUND
+            );
+        }
+        const jsonText = openField(kekRing, {
+            ciphertext: tokRow.payload_enc,
+            iv: tokRow.iv,
+            auth_tag: tokRow.auth_tag,
+            wrapped_dek: tokRow.wrapped_dek,
+            kek_version: tokRow.kek_version
+        }, {
+            table: 'account_oauth_tokens',
+            entityId: account.id,
+            recordId: tokRow.id
+        }).toString('utf8');
+        const parsedTok = JSON.parse(jsonText);
+        const refreshToken = String(parsedTok?.refresh_token || '').trim();
+        const accessToken = String(parsedTok?.access_token || '').trim();
+        const idToken = String(parsedTok?.id_token || '').trim();
+        if (!refreshToken && !accessToken) {
+            throw makeError(
+                '该账号未保存有效的反重力 OAuth 刷新令牌（RT）',
+                404,
+                VAULT_ERROR_CODES.NOT_FOUND
+            );
+        }
+
+        let grantProxy = null;
+        if (cleanUserId) {
+            grantProxy = await getGrantProxyOverrideDecrypted({
+                userId: cleanUserId,
+                accountId: account.id
+            });
+        }
+        if (!grantProxy && isAdmin) {
+            const { grants } = await listAccountGrants({
+                accountId: account.id,
+                includeRevoked: false,
+                limit: 20
+            });
+            const nowMs = (await resolveTxNow(db)).getTime();
+            for (const g of grants) {
+                if (!g?.proxyOverride?.enabled) continue;
+                if (g.expiresAt && Date.parse(g.expiresAt) <= nowMs) continue;
+                const candidate = await getGrantProxyOverrideDecrypted({ grantId: g.id });
+                if (candidate?.proxy) {
+                    grantProxy = candidate;
+                    break;
+                }
+            }
+        }
+
+        return {
+            accountId: account.id,
+            email: normalizeEmail(account.email),
+            acctId: account.acct_id || null,
+            stage: account.stage || null,
+            eligibility: account.eligibility || null,
+            validationRequired: Boolean(account.validation_required),
+            projectId: account.project_id || null,
+            modelsCount: account.models_count === null || account.models_count === undefined
+                ? null
+                : Number(account.models_count),
+            exit: {
+                sn: account.exit_sn || null,
+                ip: account.exit_ip || null,
+                country: account.exit_country || null,
+                city: account.exit_city || null,
+                org: account.exit_org || null,
+                tunnelLost: Boolean(account.tunnel_lost_since)
+            },
+            oauth: {
+                refreshToken,
+                accessToken,
+                idToken
+            },
+            grantProxy
+        };
+    }
+
+    async function writeAntigravityRefreshAudit({
+        accountId = null,
+        actor = 'system',
+        actorType = 'user',
+        ip = null,
+        ok = true,
+        detail = {}
+    } = {}) {
+        try {
+            await writeAudit(db, {
+                action: 'antigravity.eligibility.refresh',
+                actor: String(actor || 'system').trim() || 'system',
+                actorType,
+                accountId,
+                ip,
+                ok: Boolean(ok),
+                detail
+            });
+        } catch (auditErr) {
+            logger?.warn?.(
+                'Audit write failed during writeAntigravityRefreshAudit',
+                redactText(String(auditErr?.message || ''))
+            );
+        }
+    }
+
     return {
         runMigrations,
         createMachineToken,
@@ -6294,6 +6529,8 @@ export function createAccountVaultStore({
         getAccount,
         ingestAccount,
         ensureAccountDevice,
+        getAntigravityRefreshContext,
+        writeAntigravityRefreshAudit,
         revealSecret,
         revealWorkspaceCredentials,
         acquireLease,

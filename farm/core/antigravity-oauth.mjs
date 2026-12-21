@@ -65,18 +65,79 @@ const redact = (s) => String(s || '')
 export function clientSecret() {
     const fromEnv = String(process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET || '').trim();
     if (fromEnv) return fromEnv;
-    const base = process.env.COCKPIT_TOOLS_DIR || '/Users/rich/Desktop/develop/work/cockpit-tools/cockpit-tools';
-    const sources = [
-        [base + '/src-tauri/src/modules/oauth.rs', /^const CLIENT_SECRET: &str = "([^"]+)"/m],
-        [base + '/sidecars/super-ai-tools-gateway/third_party/CLIProxyAPI/internal/auth/antigravity/constants.go', /ClientSecret\s*=\s*"([^"]+)"/],
+    const explicitDir = typeof process.env.COCKPIT_TOOLS_DIR === 'string' && process.env.COCKPIT_TOOLS_DIR.trim()
+        ? process.env.COCKPIT_TOOLS_DIR.trim()
+        : null;
+    const candidateBases = explicitDir
+        ? [explicitDir]
+        : [
+            '/Volumes/hello/wj/cockpit-tools',
+            '/Volumes/hello/wj/super-ai-tools',
+            '/Users/rich/Desktop/develop/work/cockpit-tools/cockpit-tools',
+        ];
+    const relSources = [
+        ['/src-tauri/src/modules/oauth.rs', /^const CLIENT_SECRET: &str = "([^"]+)"/m],
+        ['/sidecars/super-ai-tools-gateway/third_party/CLIProxyAPI/internal/auth/antigravity/constants.go', /ClientSecret\s*=\s*"([^"]+)"/],
+        ['/scripts/antigravity-verify-cli.mjs', /OAUTH_CLIENT_SECRET\s*=\s*'([^']+)'/],
     ];
-    for (const [file, re] of sources) {
-        try { const m = fs.readFileSync(file, 'utf8').match(re); if (m && m[1]) return m[1]; } catch { /* 下一个来源 */ }
+    for (const base of candidateBases) {
+        for (const [rel, re] of relSources) {
+            try { const m = fs.readFileSync(base + rel, 'utf8').match(re); if (m && m[1]) return m[1]; } catch { /* 下一个来源 */ }
+        }
     }
     throw new OAuthError('config', '拿不到反重力 OAuth 客户端密钥：设 ANTIGRAVITY_OAUTH_CLIENT_SECRET，或保证 cockpit-tools 源码在原位（可用 COCKPIT_TOOLS_DIR 指定）');
 }
 
-// ---------------------------------------------------------------- HTTP（curl，配置走标准输入）
+// ---------------------------------------------------------------- HTTP（curl，配置走标准输入，严格代理防直连泄漏）
+
+const PROXY_ENV_KEYS = [
+    'HTTP_PROXY', 'http_proxy',
+    'HTTPS_PROXY', 'https_proxy',
+    'ALL_PROXY', 'all_proxy',
+    'NO_PROXY', 'no_proxy',
+];
+const TRANSIENT_PROXY_EXIT_CODES = new Set([7, 28, 35, 52, 56, 97]);
+
+function isLoopbackUrl(rawUrl) {
+    try {
+        const u = new URL(String(rawUrl || ''));
+        return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]' || u.hostname === '::1';
+    } catch {
+        return false;
+    }
+}
+
+export function normalizeCurlProxy(rawProxy, { requireProxy = false, targetUrl = '' } = {}) {
+    const enforce = Boolean(
+        requireProxy
+        || process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS === '1'
+        || process.env.CAMOUFOX_REQUIRE_PROXY === '1'
+    );
+    const trimmed = typeof rawProxy === 'string' ? rawProxy.trim() : '';
+    if (!trimmed) {
+        if (enforce && !isLoopbackUrl(targetUrl)) {
+            throw new OAuthError('proxy_required', '禁止无代理直连物理出口：缺少有效的账号绑定代理', { httpStatus: 0 });
+        }
+        return '';
+    }
+    if (/[\r\n\0]/.test(trimmed) || /^wireguard:\/\//i.test(trimmed)) {
+        throw new OAuthError('proxy_invalid', '账号代理格式不支持或包含非法字符，已阻断物理出口直连', { httpStatus: 0 });
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new OAuthError('proxy_invalid', '账号代理地址无法解析，已阻断物理出口直连', { httpStatus: 0 });
+    }
+    const proto = parsed.protocol.toLowerCase();
+    const portNum = Number(parsed.port);
+    if (!['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks4a:'].includes(proto) || !parsed.hostname || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new OAuthError('proxy_invalid', '账号代理协议或端口无效，已阻断物理出口直连', { httpStatus: 0 });
+    }
+    if (proto === 'socks5:') return trimmed.replace(/^socks5:\/\//i, 'socks5h://');
+    if (proto === 'socks4:') return trimmed.replace(/^socks4:\/\//i, 'socks4a://');
+    return trimmed;
+}
 
 const cfgStr = (v) => '"' + String(v)
     .replace(/\\/g, '\\\\')
@@ -86,9 +147,37 @@ const cfgStr = (v) => '"' + String(v)
     .replace(/\t/g, '\\t')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '') + '"';
 
-/** 发一个请求：{ method, url, form | json, headers, proxy, timeoutMs } → { ok, status, body }。密钥与令牌只经标准输入。 */
-export function curlRequest({ method = 'GET', url, form = null, json = null, headers = {}, proxy = '', timeoutMs = 25 }) {
+function runCurlStdinOnce(configText, cleanEnv) {
+    return new Promise((resolve) => {
+        const c = spawn('curl', ['-q', '-sS', '-K', '-'], { stdio: ['pipe', 'pipe', 'pipe'], env: cleanEnv });
+        let out = '', err = '';
+        c.stdout.on('data', (d) => { out += d; });
+        c.stderr.on('data', (d) => { err += d; });
+        c.on('error', (e) => resolve({ ok: false, code: -1, status: 0, body: '', error: String(e && e.message || e) }));
+        c.on('close', (code) => {
+            const i = out.lastIndexOf('\n');
+            const status = Number((i >= 0 ? out.slice(i + 1) : '').trim()) || 0;
+            const body = i >= 0 ? out.slice(0, i) : out;
+            resolve({
+                ok: code === 0 && status >= 200 && status < 300,
+                code: code ?? -1,
+                status,
+                body,
+                error: code === 0 ? '' : (err.trim().slice(0, 160) || ('curl exit ' + code)),
+            });
+        });
+        c.stdin.end(configText);
+    });
+}
+
+/** 发一个请求：{ method, url, form | json, headers, proxy, requireProxy, ipv4Only, timeoutMs } → { ok, status, body }。密钥与令牌只经标准输入，代理断流绝不回退物理出口。 */
+export async function curlRequest({ method = 'GET', url, form = null, json = null, headers = {}, proxy = '', requireProxy = false, ipv4Only = true, timeoutMs = 25, retries = 1 }) {
+    const normalizedProxy = normalizeCurlProxy(proxy, { requireProxy, targetUrl: url });
     const lines = ['url = ' + cfgStr(url), 'request = ' + cfgStr(method), 'max-time = ' + Number(timeoutMs), 'silent', 'show-error', 'write-out = "\\n%{http_code}"'];
+    const hasIpv6Literal = /:\/\/\[[0-9a-fA-F:]+\]/.test(String(url || '')) || /:\/\/(?:[^@]+@)?\[[0-9a-fA-F:]+\]/.test(String(normalizedProxy || ''));
+    if (ipv4Only !== false && !hasIpv6Literal) {
+        lines.push('ipv4');
+    }
     for (const [k, v] of Object.entries(headers || {})) lines.push('header = ' + cfgStr(k + ': ' + v));
     if (form) {
         lines.push('header = "Content-Type: application/x-www-form-urlencoded"');
@@ -97,21 +186,30 @@ export function curlRequest({ method = 'GET', url, form = null, json = null, hea
         lines.push('header = "Content-Type: application/json"');
         lines.push('data = ' + cfgStr(JSON.stringify(json)));
     }
-    if (proxy) lines.push('proxy = ' + cfgStr(proxy));
-    return new Promise((resolve) => {
-        const c = spawn('curl', ['-sS', '-K', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
-        let out = '', err = '';
-        c.stdout.on('data', (d) => { out += d; });
-        c.stderr.on('data', (d) => { err += d; });
-        c.on('error', (e) => resolve({ ok: false, status: 0, body: '', error: String(e && e.message || e) }));
-        c.on('close', (code) => {
-            const i = out.lastIndexOf('\n');
-            const status = Number((i >= 0 ? out.slice(i + 1) : '').trim()) || 0;
-            const body = i >= 0 ? out.slice(0, i) : out;
-            resolve({ ok: code === 0 && status >= 200 && status < 300, status, body, error: code === 0 ? '' : (err.trim().slice(0, 160) || ('curl exit ' + code)) });
-        });
-        c.stdin.end(lines.join('\n') + '\n');
-    });
+    if (normalizedProxy) {
+        lines.push('proxy = ' + cfgStr(normalizedProxy));
+        lines.push('noproxy = ""');
+    }
+    const cleanEnv = { ...process.env };
+    for (const k of PROXY_ENV_KEYS) delete cleanEnv[k];
+    const configText = lines.join('\n') + '\n';
+    const maxRetries = normalizedProxy ? Math.max(0, Math.min(2, Number(retries) || 0)) : 0;
+    let last = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        if (attempt > 0) await sleep(300);
+        last = await runCurlStdinOnce(configText, cleanEnv);
+        if (last.status > 0 || last.code === 0) {
+            return { ok: last.ok, status: last.status, body: last.body, error: last.error };
+        }
+        if (!TRANSIENT_PROXY_EXIT_CODES.has(last.code)) break;
+    }
+    return {
+        ok: false,
+        status: last ? last.status : 0,
+        body: last ? last.body : '',
+        error: last ? last.error : 'curl failed',
+        proxyDisconnected: Boolean(normalizedProxy && last && last.status === 0),
+    };
 }
 
 function parseJson(body) { try { return JSON.parse(body); } catch { return null; } }
@@ -122,16 +220,28 @@ const cmpSemver = (a, b) => {
     return 0;
 };
 
-/** 起一个本地 HTTP 代理（ops/scripts/http2socks.mjs）把出站请求送到指定隧道出口，让 API 调用和浏览器同一个出口 IP */
-export async function startLocalProxy(socksEntry, { log = () => {} } = {}) {
+/** 起一个本地 HTTP 代理（ops/scripts/http2socks.mjs）把出站请求送到指定隧道出口，仅监听 127.0.0.1、封禁内网直连旁路且与浏览器统一 IPv4 出口 */
+export async function startLocalProxy(socksEntry, { log = () => {}, ipv4Only = true } = {}) {
     if (!socksEntry) return null;
+    const safeUpstream = normalizeCurlProxy(socksEntry, { requireProxy: true, targetUrl: 'https://api4.ipify.org' });
     const port = await new Promise((resolve) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
-    const child = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', socksEntry, '--port', String(port)], { stdio: 'ignore' });
+    const h2sArgs = [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', safeUpstream, '--port', String(port), '--bind', '127.0.0.1', '--block-private'];
+    if (ipv4Only !== false) h2sArgs.push('--ipv4-only');
+    const child = spawn('node', h2sArgs, { stdio: 'ignore' });
     const url = 'http://127.0.0.1:' + port;
     for (let i = 0; i < 8; i += 1) {
         await sleep(1500);
-        const r = await curlRequest({ url: 'https://api.ipify.org', proxy: url, timeoutMs: 10 });
-        if (r.ok && r.body.trim()) { log('API 出站走账号出口 ' + r.body.trim() + '（本地代理 ' + url + '）'); return { url, stop: () => { try { child.kill('SIGTERM'); } catch { /* ignore */ } } }; }
+        const probeUrl = ipv4Only !== false ? 'https://api4.ipify.org' : 'https://api.ipify.org';
+        let r = await curlRequest({ url: probeUrl, proxy: url, ipv4Only, timeoutMs: 10, retries: 0 });
+        if (!r.ok && probeUrl !== 'https://api.ipify.org') {
+            r = await curlRequest({ url: 'https://api.ipify.org', proxy: url, ipv4Only: false, timeoutMs: 10, retries: 0 });
+        }
+        if (r.ok && r.body.trim()) {
+            const exitIp = r.body.trim();
+            log('API 出站走账号出口 ' + exitIp + '（本地代理 ' + url + '）');
+            const stop = () => { try { child.kill('SIGTERM'); } catch { /* ignore */ } };
+            return { url, exitIp, stop, close: stop };
+        }
     }
     try { child.kill('SIGTERM'); } catch { /* ignore */ }
     throw new OAuthError('proxy', '本地代理没起来，无法让 API 走账号出口');
@@ -148,8 +258,8 @@ export function antigravityUserAgent(version, hub = HUB) {
     return 'antigravity/' + hub.clientChannel + '/' + v + ' (' + meta + ')';
 }
 
-export async function fetchHubVersion({ proxy = '', log = () => {} } = {}) {
-    const r = await curlRequest({ url: HUB_MANIFEST_URL, headers: { 'Cache-Control': 'no-cache' }, proxy, timeoutMs: 10 });
+export async function fetchHubVersion({ proxy = '', requireProxy = false, log = () => {} } = {}) {
+    const r = await curlRequest({ url: HUB_MANIFEST_URL, headers: { 'Cache-Control': 'no-cache' }, proxy, requireProxy, timeoutMs: 10 });
     const j = parseJson(r.body);
     const v = j && typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version.trim()) ? j.version.trim() : '';
     if (v) return v;
@@ -260,8 +370,11 @@ export async function startCallbackServer({ state, timeoutMs = 10 * 60 * 1000 })
 
 // ---------------------------------------------------------------- Google 令牌
 
-async function tokenRequest(stage, form, { proxy = '' } = {}) {
-    const r = await curlRequest({ method: 'POST', url: TOKEN_URL, form, headers: { 'User-Agent': 'Go-http-client/2.0' }, proxy, timeoutMs: 25 });
+async function tokenRequest(stage, form, { proxy = '', requireProxy = false } = {}) {
+    const r = await curlRequest({ method: 'POST', url: TOKEN_URL, form, headers: { 'User-Agent': 'Go-http-client/2.0' }, proxy, requireProxy, timeoutMs: 25 });
+    if (r.proxyDisconnected) {
+        throw new OAuthError('proxy_disconnected', 'Google ' + (stage === 'exchange' ? '换令牌' : '刷新令牌') + '时账号代理断流，已阻断物理出口直连', { httpStatus: 0, proxyDisconnected: true });
+    }
     const j = parseJson(r.body);
     if (!r.ok || !j || j.error) {
         const desc = String((j && (j.error_description || j.error)) || r.error || ('HTTP ' + r.status)).slice(0, 120);
@@ -277,18 +390,21 @@ async function tokenRequest(stage, form, { proxy = '' } = {}) {
     };
 }
 
-export async function exchangeCode({ code, redirectUri, proxy = '' }) {
-    return tokenRequest('exchange', { client_id: CLIENT_ID, client_secret: clientSecret(), code, redirect_uri: redirectUri, grant_type: 'authorization_code' }, { proxy });
+export async function exchangeCode({ code, redirectUri, proxy = '', requireProxy = false }) {
+    return tokenRequest('exchange', { client_id: CLIENT_ID, client_secret: clientSecret(), code, redirect_uri: redirectUri, grant_type: 'authorization_code' }, { proxy, requireProxy });
 }
 
-export async function refreshAccessToken({ refreshToken, proxy = '' }) {
-    return tokenRequest('refresh', { client_id: CLIENT_ID, client_secret: clientSecret(), refresh_token: refreshToken, grant_type: 'refresh_token' }, { proxy });
+export async function refreshAccessToken({ refreshToken, proxy = '', requireProxy = false }) {
+    return tokenRequest('refresh', { client_id: CLIENT_ID, client_secret: clientSecret(), refresh_token: refreshToken, grant_type: 'refresh_token' }, { proxy, requireProxy });
 }
 
 export const scopeLacksAicode = (scope) => !String(scope || '').split(/\s+/).includes('https://www.googleapis.com/auth/aicode');
 
-export async function getUserInfo({ accessToken, proxy = '' }) {
-    const r = await curlRequest({ url: USERINFO_URL, headers: { Authorization: 'Bearer ' + accessToken, 'User-Agent': 'Go-http-client/1.1' }, proxy, timeoutMs: 20 });
+export async function getUserInfo({ accessToken, proxy = '', requireProxy = false }) {
+    const r = await curlRequest({ url: USERINFO_URL, headers: { Authorization: 'Bearer ' + accessToken, 'User-Agent': 'Go-http-client/1.1' }, proxy, requireProxy, timeoutMs: 20 });
+    if (r.proxyDisconnected) {
+        throw new OAuthError('proxy_disconnected', 'Google 用户信息查询时账号代理断流，已阻断物理出口直连', { httpStatus: 0, proxyDisconnected: true });
+    }
     const j = parseJson(r.body);
     if (!r.ok || !j || !j.email) throw new OAuthError('userinfo', 'Google 用户信息查询失败: ' + redact((j && (j.error && j.error.message)) || r.error || ('HTTP ' + r.status)).slice(0, 120), { httpStatus: r.status });
     return { id: j.id ? String(j.id) : '', email: String(j.email), name: j.name ? String(j.name) : '' };
@@ -306,8 +422,11 @@ export const sanitizeValidationUrl = (link) => {
     } catch { return ''; }
 };
 
-async function antigravityRpc({ accessToken, version, path, body, proxy = '' }) {
-    const r = await curlRequest({ method: 'POST', url: ANTIGRAVITY_BASE_URL + '/' + path, json: body, headers: { Authorization: 'Bearer ' + accessToken, 'User-Agent': antigravityUserAgent(version) }, proxy, timeoutMs: 30 });
+async function antigravityRpc({ accessToken, version, path, body, proxy = '', requireProxy = false }) {
+    const r = await curlRequest({ method: 'POST', url: ANTIGRAVITY_BASE_URL + '/' + path, json: body, headers: { Authorization: 'Bearer ' + accessToken, 'User-Agent': antigravityUserAgent(version) }, proxy, requireProxy, timeoutMs: 30 });
+    if (r.proxyDisconnected) {
+        return { error: new OAuthError('proxy_disconnected', '反重力接口 ' + path + ' 访问时账号代理断流，已阻断物理出口直连', { httpStatus: 0, proxyDisconnected: true }) };
+    }
     const value = parseJson(r.body);
     const err = value && value.error && typeof value.error === 'object' ? value.error : null;
     if (r.status === 403 || (r.ok && err)) {
@@ -328,7 +447,18 @@ async function antigravityRpc({ accessToken, version, path, body, proxy = '' }) 
 const pick = (obj, camel, snake) => (obj && obj[camel] !== undefined ? obj[camel] : (obj && obj[snake] !== undefined ? obj[snake] : undefined));
 const tiersOf = (assist, name) => { const v = pick(assist, name, name.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase())); return Array.isArray(v) ? v : []; };
 const isDefaultTier = (t) => pick(t, 'isDefault', 'is_default') === true;
-const tierIdOf = (t) => { const raw = pick(t, 'tier', 'tier'); const id = typeof raw === 'string' ? raw : (raw && typeof raw.id === 'string' ? raw.id : ''); return id.trim(); };
+export const requiresUserDefinedProject = (t) => pick(t, 'userDefinedCloudaicompanionProject', 'user_defined_cloudaicompanion_project') === true;
+export const tierIdOf = (t) => {
+    if (!t || typeof t !== 'object') return '';
+    for (const cand of [
+        t.id,
+        pick(t, 'tierId', 'tier_id'),
+        typeof t.tier === 'string' ? t.tier : (t.tier && typeof t.tier.id === 'string' ? t.tier.id : ''),
+    ]) {
+        if (typeof cand === 'string' && cand.trim()) return cand.trim();
+    }
+    return '';
+};
 const reasonOf = (t) => { const r = pick(t, 'reasonCode', 'reason_code'); return (typeof r === 'string' && /^[A-Z0-9_]{1,80}$/.test(r)) ? r : ''; };
 const projectIdOf = (v) => {
     if (!v || typeof v !== 'object') return '';
@@ -339,27 +469,32 @@ const projectIdOf = (v) => {
     }
     return '';
 };
-const onboardTier = (assist) => {
-    const d = tiersOf(assist, 'allowedTiers').find((t) => isDefaultTier(t) && tierIdOf(t));
-    if (d) return tierIdOf(d);
+export const onboardTier = (assist) => {
+    const allowed = tiersOf(assist, 'allowedTiers');
+    const managedDefault = allowed.find((t) => !requiresUserDefinedProject(t) && isDefaultTier(t) && tierIdOf(t));
+    if (managedDefault) return tierIdOf(managedDefault);
+    const managedAny = allowed.find((t) => !requiresUserDefinedProject(t) && tierIdOf(t));
+    if (managedAny) return tierIdOf(managedAny);
     const cur = pick(assist, 'currentTier', 'current_tier');
-    if (cur && tierIdOf(cur)) return tierIdOf(cur);
+    if (cur && !requiresUserDefinedProject(cur) && tierIdOf(cur)) return tierIdOf(cur);
     return 'free-tier';
 };
 const usesGcpTos = (assist) => {
     const cur = pick(assist, 'currentTier', 'current_tier');
     const a = cur ? pick(cur, 'usesGcpTos', 'uses_gcp_tos') : undefined;
     if (typeof a === 'boolean') return a;
-    const d = tiersOf(assist, 'allowedTiers').find((t) => isDefaultTier(t));
+    const allowed = tiersOf(assist, 'allowedTiers');
+    const d = allowed.find((t) => !requiresUserDefinedProject(t) && isDefaultTier(t)) || allowed.find((t) => isDefaultTier(t));
     const b = d ? pick(d, 'usesGcpTos', 'uses_gcp_tos') : undefined;
     return b === true;
 };
-const projectChallenge = (assist) => {
+export const projectChallenge = (assist) => {
     const want = onboardTier(assist);
-    const hit = tiersOf(assist, 'ineligibleTiers').find((t) => {
+    const ineligible = tiersOf(assist, 'ineligibleTiers');
+    const hit = ineligible.find((t) => {
         const id = tierIdOf(t);
-        return reasonOf(t) === 'VALIDATION_REQUIRED' && (!id || id === want);
-    });
+        return reasonOf(t) === 'VALIDATION_REQUIRED' && (!id || id === want || id === 'free-tier');
+    }) || ineligible.find((t) => reasonOf(t) === 'VALIDATION_REQUIRED');
     if (!hit) return '';
     const link = sanitizeValidationUrl(pick(hit, 'validationUrl', 'validation_url')) || 'required';
     return link;
@@ -369,9 +504,9 @@ const projectChallenge = (assist) => {
  * 照 fetch_antigravity_app_project：先 loadCodeAssist，没有项目就 onboardUser（默认档位），再查一次。
  * 返回 { eligibility: ready|verification|ineligible|unknown, projectId, isGcpTos, validationUrl, reasons, tierId }
  */
-export async function ensureProject({ accessToken, version, proxy = '', log = () => {} }) {
+export async function ensureProject({ accessToken, version, proxy = '', requireProxy = false, log = () => {} }) {
     const load = async () => {
-        const r = await antigravityRpc({ accessToken, version, proxy, path: 'v1internal:loadCodeAssist', body: { metadata: { ideType: 'ANTIGRAVITY' } } });
+        const r = await antigravityRpc({ accessToken, version, proxy, requireProxy, path: 'v1internal:loadCodeAssist', body: { metadata: { ideType: 'ANTIGRAVITY' } } });
         if (r.challenge) return { challenge: r.challenge };
         if (r.error) throw r.error;
         return { assist: r.value };
@@ -386,14 +521,17 @@ export async function ensureProject({ accessToken, version, proxy = '', log = ()
     const ineligible = tiersOf(assist, 'ineligibleTiers');
     const challenge = projectChallenge(assist);
     if (challenge) { log('反重力要求先做人工验证（VALIDATION_REQUIRED）'); return { eligibility: 'verification', validationUrl: challenge, tierId }; }
-    const hasDefaultAllowed = tiersOf(assist, 'allowedTiers').some((t) => isDefaultTier(t) && tierIdOf(t));
-    if (!pick(assist, 'currentTier', 'current_tier') && !hasDefaultAllowed) {
-        const reason = ineligible.filter((t) => tierIdOf(t) === tierId).map(reasonOf).find(Boolean);
+    const hasManagedAllowed = tiersOf(assist, 'allowedTiers').some((t) => !requiresUserDefinedProject(t) && tierIdOf(t));
+    if (!pick(assist, 'currentTier', 'current_tier') && !hasManagedAllowed) {
+        const reason = ineligible.filter((t) => {
+            const id = tierIdOf(t);
+            return !id || id === tierId || id === 'free-tier';
+        }).map(reasonOf).find(Boolean) || ineligible.map(reasonOf).find(Boolean);
         if (reason) return { eligibility: 'ineligible', reasons: [reason], tierId };
     }
     const body = { tier_id: tierId, metadata: { ide_type: 'ANTIGRAVITY', ide_version: version, ide_name: 'antigravity' } };
     for (let attempt = 0; attempt < 5; attempt += 1) {
-        const op = await antigravityRpc({ accessToken, version, proxy, path: 'v1internal:onboardUser', body });
+        const op = await antigravityRpc({ accessToken, version, proxy, requireProxy, path: 'v1internal:onboardUser', body });
         if (op.challenge) return { eligibility: 'verification', validationUrl: op.challenge, tierId };
         if (op.error) throw op.error;
         if (op.value && op.value.done === true) {
@@ -414,8 +552,8 @@ export async function ensureProject({ accessToken, version, proxy = '', log = ()
 }
 
 /** 照 fetchAvailableModels：返回 { models: [id], webSearchModelIds } */
-export async function fetchAvailableModels({ accessToken, version, projectId, proxy = '' }) {
-    const r = await antigravityRpc({ accessToken, version, proxy, path: 'v1internal:fetchAvailableModels', body: { project: projectId } });
+export async function fetchAvailableModels({ accessToken, version, projectId, proxy = '', requireProxy = false }) {
+    const r = await antigravityRpc({ accessToken, version, proxy, requireProxy, path: 'v1internal:fetchAvailableModels', body: { project: projectId } });
     if (r.error) throw r.error;
     const v = r.value || {};
     const models = v.models && typeof v.models === 'object' ? Object.keys(v.models).map((k) => k.trim().toLowerCase()).filter(Boolean) : [];
@@ -463,24 +601,24 @@ export function recordLedgerEvent(row) { append600(LEDGER, { ts: new Date().toIS
  * 显示旧的 verification / 0 模型。这里把 ready、项目、模型数一起回写，
  * 所有验证入口共用这条收尾逻辑。
  */
-export async function finalizeAccountEligibility({ email, version = '1.5.31', proxy = '', log = () => {}, tokenRecord = null } = {}) {
+export async function finalizeAccountEligibility({ email, version = '1.5.31', proxy = '', requireProxy = false, log = () => {}, tokenRecord = null } = {}) {
     const base = tokenRecord || latestTokens(email);
     if (!base || !base.email) throw new Error('没有可回写的 Antigravity 令牌记录: ' + String(email || ''));
     let accessToken = String(base.access_token || '');
     let refreshed = null;
     const now = Math.floor(Date.now() / 1000);
     if ((!accessToken || (Number(base.expires_at || 0) > 0 && Number(base.expires_at) <= now + 60)) && base.refresh_token) {
-        refreshed = await refreshAccessToken({ refreshToken: base.refresh_token, proxy });
+        refreshed = await refreshAccessToken({ refreshToken: base.refresh_token, proxy, requireProxy });
         accessToken = refreshed.access_token;
     }
     if (!accessToken) throw new Error('令牌没有可用的 access_token');
-    const pr = await ensureProject({ accessToken, version, proxy, log });
+    const pr = await ensureProject({ accessToken, version, proxy, requireProxy, log });
     if (pr.eligibility !== 'ready') {
-        return { ok: false, eligibility: pr.eligibility, projectId: pr.projectId || '', validationRequired: Boolean(pr.validationUrl), reasons: pr.reasons || [] };
+        return { ok: false, eligibility: pr.eligibility, projectId: pr.projectId || '', validationRequired: Boolean(pr.validationUrl), validationUrl: pr.validationUrl || '', reasons: pr.reasons || [] };
     }
     let models = null;
     try {
-        const cat = await fetchAvailableModels({ accessToken, version, projectId: pr.projectId, proxy });
+        const cat = await fetchAvailableModels({ accessToken, version, projectId: pr.projectId, proxy, requireProxy });
         models = cat.models || [];
     } catch (e) {
         log('模型列表读取失败，保留已有模型数: ' + String((e && e.message) || e).slice(0, 120));

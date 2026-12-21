@@ -15049,7 +15049,48 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8, { checkerUrl =
     if (!tcpCheck.ok) {
         return null;
     }
+    // Prioritize IPv4-only GeoIP/egress endpoints first because Camoufox Studio & Cloud Stream
+    // launch proxied browser sessions with ipv4Only=true (xfrpc-netd egress='v4'). Dual-stack
+    // commercial proxies (e.g. DataImpulse) otherwise return an unused IPv6 address on dual-stack
+    // Cloudflare endpoints and trigger false split-routing mismatches against IPv4 reputation checks.
+    // Pure IPv6-only proxies automatically fall through to the dual-stack endpoints below.
     const endpoints = [
+        {
+            url: 'http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,isp,org,query',
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.status === 'success' && j.query)
+                    ? {
+                        kind: proto,
+                        ip: j.query || null,
+                        country: j.countryCode || null,
+                        region: j.regionName || null,
+                        city: j.city || null,
+                        timezone: j.timezone || null,
+                        org: j.org || j.isp || null
+                    }
+                    : null;
+            }
+        },
+        {
+            url: 'https://api4.ipify.org?format=json',
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.ip && net.isIP(String(j.ip).trim()) === 4)
+                    ? {
+                        kind: proto,
+                        ip: String(j.ip).trim(),
+                        country: null,
+                        region: null,
+                        city: null,
+                        timezone: null,
+                        org: null
+                    }
+                    : null;
+            }
+        },
         {
             url: 'https://my.ippure.com/v1/info',
             parse: (raw, proto) => {
@@ -15082,24 +15123,6 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8, { checkerUrl =
                         city: j.city || null,
                         timezone: (typeof j.timezone === 'object' ? j.timezone?.id : j.timezone) || null,
                         org: j.connection?.org || j.connection?.isp || null
-                    }
-                    : null;
-            }
-        },
-        {
-            url: 'http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,isp,org,query',
-            parse: (raw, proto) => {
-                if (!raw.trim().startsWith('{')) return null;
-                const j = JSON.parse(raw);
-                return (j && j.status === 'success' && j.query)
-                    ? {
-                        kind: proto,
-                        ip: j.query || null,
-                        country: j.countryCode || null,
-                        region: j.regionName || null,
-                        city: j.city || null,
-                        timezone: j.timezone || null,
-                        org: j.org || j.isp || null
                     }
                     : null;
             }
@@ -19802,6 +19825,18 @@ async function launchEphemeralVaultSession(params = {}) {
                 422,
                 VAULT_WIREGUARD_UNSUPPORTED_MESSAGE,
                 'vault_wireguard_unsupported'
+            );
+        }
+        // Fail closed when direct egress is disabled / in cloud mode and no valid proxy was bound (NEVER fall back to physical host egress!)
+        if (
+            !(launchOptions?.proxy || profileData?.proxy) &&
+            (CLOUD_MODE || process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS === '1') &&
+            params?.allowDirectEgressForTests !== true
+        ) {
+            throw new RpcError(
+                422,
+                '禁止直连物理出口：当前托管账号未配置有效的代理出口，已阻止启动浏览器',
+                'vault_proxy_required'
             );
         }
 

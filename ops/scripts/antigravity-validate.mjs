@@ -40,24 +40,21 @@ const { passUplevelingGate } = await import(ROOT + '/farm/core/gmail-phone-verif
 // 1) 读令牌
 const recs = fs.readFileSync(AO.TOKEN_FILE, 'utf8').split('\n').filter((l) => l.includes(EMAIL));
 if (!recs.length) { console.error('令牌文件里没有这个账号'); process.exit(2); }
-const rec = JSON.parse(recs[recs.length - 1]);
+let rec = JSON.parse(recs[recs.length - 1]);
 log('令牌就绪 | eligibility=' + rec.eligibility + ' | project=' + (rec.project_id || '(空)'));
-if (!rec.access_token) { console.error('令牌记录里没有 access_token'); process.exit(2); }
+if (!rec.access_token && !rec.refresh_token) { console.error('令牌记录里没有可用 access_token / refresh_token'); process.exit(2); }
 
-// 2) 取新票据
-const st = await AO.ensureProject({ accessToken: rec.access_token, version: '1.5.30', proxy: '', log: () => {} });
-if (st.eligibility === 'ready') {
-    log('已经是 ready 状态 | project=' + st.projectId + '，不需要再验证');
-    process.exit(0);
+// 2) 先取绑定出口（所有反重力 API 与浏览器请求强制走账号绑定出口，严禁直连物理出口）
+const allowDirect = process.env.NO_EXIT_PROXY === '1'
+    && process.env.CAMOUFOX_ALLOW_DIRECT_EGRESS === '1'
+    && process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS !== '1';
+if (process.env.NO_EXIT_PROXY === '1' && !allowDirect) {
+    console.error('禁止直连物理出口：NO_EXIT_PROXY=1 需要显式 CAMOUFOX_ALLOW_DIRECT_EGRESS=1（且未禁用直连）');
+    process.exit(5);
 }
-if (!st.validationUrl) { log('后端没给 validationUrl，eligibility=' + st.eligibility); process.exit(3); }
-const url = String(st.validationUrl);
-log('新票据已生成 | 目标=' + (() => { const m = url.match(/continue=([^&]+)/); return m ? decodeURIComponent(m[1]) : '(未解析)'; })());
-
-// 3) 取绑定出口（走账号注册时那条隧道）
 const exitSn = String(rec.exit || '').trim();
-let entry = '';
-if (exitSn) {
+let entry = String(process.env.V_PROXY || rec.proxy || '').trim();
+if (!entry && exitSn) {
     const raw = await curlGet(EDGE + '/api/v1/frontend/tunnels?limit=400');
     try {
         const items = JSON.parse(raw).items || [];
@@ -66,8 +63,45 @@ if (exitSn) {
     } catch { /* ignore */ }
     log('出口 SN=' + exitSn + ' | 隧道=' + (entry ? '已取到' : '未取到'));
 }
-if (process.env.NO_EXIT_PROXY !== '1' && !entry) { console.error('取不到绑定出口，停止（避免用本机 IP 触发风控）'); process.exit(5); }
-const proxy = process.env.NO_EXIT_PROXY === '1' ? null : entry.replace('socks5h://', 'socks5://');
+if (!allowDirect && !entry) {
+    console.error('取不到账号绑定代理/隧道出口，触发断流保护停止（严禁使用本机物理出口）');
+    process.exit(5);
+}
+const requireProxy = !allowDirect;
+const apiProxy = allowDirect ? '' : AO.normalizeCurlProxy(entry, { requireProxy: true, targetUrl: 'https://oauth2.googleapis.com/token' });
+if (!allowDirect) {
+    const probe = await AO.curlRequest({ url: 'https://api.ipify.org', proxy: apiProxy, requireProxy: true, timeoutMs: 12 });
+    if (!probe.ok || !probe.body.trim()) {
+        console.error('账号绑定代理断流或不可达，已阻止任何请求走物理出口');
+        process.exit(5);
+    }
+    log('出口连通确认: ' + probe.body.trim());
+}
+
+// 3) 刷新令牌并取新票据（全程走 apiProxy）
+const nowSec = Math.floor(Date.now() / 1000);
+if (rec.refresh_token && (!rec.access_token || (Number(rec.expires_at || 0) > 0 && Number(rec.expires_at) <= nowSec + 60))) {
+    const refreshed = await AO.refreshAccessToken({ refreshToken: rec.refresh_token, proxy: apiProxy, requireProxy });
+    rec = {
+        ...rec,
+        access_token: refreshed.access_token,
+        refresh_token: refreshed.refresh_token || rec.refresh_token,
+        id_token: refreshed.id_token || rec.id_token || '',
+        scope: refreshed.scope || rec.scope || '',
+        expires_at: nowSec + Number(refreshed.expires_in || 3600),
+    };
+}
+const st = await AO.ensureProject({ accessToken: rec.access_token, version: rec.hub_version || '1.5.31', proxy: apiProxy, requireProxy, log: () => {} });
+if (st.eligibility === 'ready') {
+    log('已经是 ready 状态 | project=' + st.projectId + '，同步回写最新资格');
+    await AO.finalizeAccountEligibility({ email: EMAIL, version: rec.hub_version || '1.5.31', proxy: apiProxy, requireProxy, log: (m) => log(m), tokenRecord: rec }).catch(() => {});
+    process.exit(0);
+}
+if (!st.validationUrl) { log('后端没给 validationUrl，eligibility=' + st.eligibility); process.exit(3); }
+const url = String(st.validationUrl);
+log('新票据已生成 | 目标=' + (() => { const m = url.match(/continue=([^&]+)/); return m ? decodeURIComponent(m[1]) : '(未解析)'; })());
+
+const proxy = allowDirect ? null : entry.replace(/^socks5h:\/\//i, 'socks5://');
 const P = { humanize: true, os: 'windows', window: [1360, 900] }; // 窗口尺寸与 antigravity-rt.mjs 一致：本机显示器宽 1728，默认窗口 2560 起不来（2026-12-13 实测 exit 4）
 let out;
 try {
@@ -162,10 +196,10 @@ for (let i = 0; i < 24; i += 1) {
 if (!landed) landed = 'unknown';
 log('阶段结果: ' + landed + ' | 点过 Try again 次数=' + triedAgain);
 
-// 5) 回读资格并统一回写 Token 记录，避免界面继续显示旧 verification / 0 模型
+// 5) 回读资格并统一回写 Token 记录（强制走账号绑定出口 apiProxy），避免界面继续显示旧 verification / 0 模型
 let finalized = null;
 try {
-    finalized = await AO.finalizeAccountEligibility({ email: EMAIL, version: rec.hub_version || '1.5.31', proxy: '', log: (m) => log(m) });
+    finalized = await AO.finalizeAccountEligibility({ email: EMAIL, version: rec.hub_version || '1.5.31', proxy: apiProxy, requireProxy, log: (m) => log(m), tokenRecord: rec });
 } catch (e) {
     log('资格回读失败: ' + String((e && e.message) || e).slice(0, 140));
 }

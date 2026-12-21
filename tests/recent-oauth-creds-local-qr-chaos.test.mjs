@@ -1094,6 +1094,10 @@ test('recovery-phone.mjs chaos: vnCarrier fuzzing, edgeJson 502/non-JSON budget 
         path.join(REPO_ROOT, 'farm', 'core', 'recovery-phone.mjs'),
         path.join(isolatedRoot, 'farm', 'core', 'recovery-phone.mjs')
     );
+    fs.copyFileSync(
+        path.join(REPO_ROOT, 'farm', 'core', 'phone-dedupe.mjs'),
+        path.join(isolatedRoot, 'farm', 'core', 'phone-dedupe.mjs')
+    );
 
     const prevEdge = process.env.PHONE_EDGE_BASE;
     process.env.PHONE_EDGE_BASE = `http://127.0.0.1:${edgePort}`;
