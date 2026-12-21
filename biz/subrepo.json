@@ -3,7 +3,7 @@
   "role": "sub",
   "name": "通用业务脚本子仓 (Business Scripts)",
   "boundMainRepo": "..",
-  "boundMainVersion": "1.0.177",
+  "boundMainVersion": "1.0.178",
   "agentWorkspaceBoundary": "biz/",
   "owns": [
     "biz/scripts/",

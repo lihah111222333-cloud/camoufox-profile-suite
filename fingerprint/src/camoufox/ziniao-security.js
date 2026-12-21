@@ -509,9 +509,15 @@ export function isTrustedOAuthLoopbackCallback(
     const initHost = initParsed.hostname.toLowerCase().replace(/\.+$/, '');
     if (!TRUSTED_OAUTH_IDP_HOSTS.has(initHost)) return false;
 
+    const trimmedTarget = targetUrl.trim();
+    // Require literal `localhost` or `127.0.0.1` authority in raw URL so WHATWG URL canonicalization
+    // of obfuscated decimal/hex/octal/shorthand IPv4 (e.g. `http://2130706433:54321/...` or
+    // `http://0x7f000001:54321/...`) can never slip through as `127.0.0.1`.
+    if (!/^http:\/\/(?:localhost|127\.0\.0\.1)\.?:(\d+)\//i.test(trimmedTarget)) return false;
+
     let parsed;
     try {
-        parsed = new URL(targetUrl.trim());
+        parsed = new URL(trimmedTarget);
     } catch {
         return false;
     }
