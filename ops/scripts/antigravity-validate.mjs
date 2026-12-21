@@ -132,7 +132,17 @@ for (let i = 0; i < 24; i += 1) {
     if (lowPath.includes('uplevelingstep') || lowPath.includes('/challenge/iap')) {
         log('检测到 Google upleveling，开始 QR 自动验证: ' + u.slice(0, 120));
         try {
-            const gate = await passUplevelingGate(page, { mode: 'qr', log });
+            let gate;
+            if (/challenge\/iap\/qrcode/i.test(lowPath)) {
+                // 票据直接落在二维码页时没有「Scan QR code」按钮，直接等人工扫码
+                log('已在二维码页，直接等你扫码: ' + u.slice(0, 120));
+                const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
+                try { await page.screenshot({ path: '/tmp/antigravity_manual_qr.png' }); } catch { /* ignore */ }
+                const landing = await QR.waitForPhoneScan(page, { log, blockedRe: /uplevelingstep|challenge\/iap|termsofservice/ });
+                gate = { ok: Boolean(landing), landing };
+            } else {
+                gate = await passUplevelingGate(page, { mode: 'qr', log });
+            }
             log('upleveling QR 结果: ' + JSON.stringify({ ok: Boolean(gate && gate.ok), landing: (gate && gate.landing) || '' }));
             if (gate && gate.ok) { await sleep(3000); landed = 'auth_success'; break; }
             landed = 'upleveling-failed'; break;
@@ -197,6 +207,18 @@ if (finalized && finalized.eligibility === 'ready') {
         }, { vaultClient, log: (m) => log(String(m).slice(0, 160)) });
     } catch (e) {
         log('Vault 同步失败: ' + String((e && e.message) || e).slice(0, 160));
+    }
+}
+
+// 人工扫码通过后：把登录态写回账号的指纹 profile（storage-state.json），否则重开可能丢状态
+if (finalized && finalized.eligibility === 'ready') {
+    try {
+        const SD = await import(ROOT + '/farm/core/state-dir.mjs');
+        const profilesDir = SD.resolveAccountProfilesDir();
+        await AP.saveLoginState(session, { page, profilesDir });
+        log('登录态已写回指纹 profile');
+    } catch (e) {
+        log('保存登录态失败: ' + String((e && e.message) || e).slice(0, 160));
     }
 }
 

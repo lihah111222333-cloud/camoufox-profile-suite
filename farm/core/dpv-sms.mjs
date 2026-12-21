@@ -102,7 +102,7 @@ export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false
         try {
             const res = await fetch(url, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json' },
+                headers: { 'content-type': 'application/json', 'accept-encoding': 'identity' },
                 body: JSON.stringify(payload),
                 signal: AbortSignal.timeout(perReqTimeout),
             });
@@ -128,7 +128,7 @@ export async function waitSmsResult(edgeBase, taskId, { timeoutMs = 90000, stepM
         try {
             const res = await fetch(
                 String(edgeBase).replace(/\/+$/, '') + '/api/v1/sms/tasks?limit=' + safeLimit,
-                { signal: AbortSignal.timeout(perReqTimeout) },
+                { headers: { 'accept-encoding': 'identity' }, signal: AbortSignal.timeout(perReqTimeout) },
             );
             const j = await res.json().catch(() => ({}));
             const items = j.items || j.devices || j.tasks || [];
