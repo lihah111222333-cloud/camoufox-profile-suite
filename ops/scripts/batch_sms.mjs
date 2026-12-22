@@ -441,6 +441,32 @@ async function collectRollingExitIpAccountSets({ refreshDeviceUsage = false, now
  *    控制面板里的「设备」列显示「离线」的隧道，状态仍是 running、relay_ok 仍是 true，
  *    但流量出不去（SOCKS5 reply=1）。2026-12-11 实测：按 running 挑 8 条只 0 条通，
  *    按 device_online 挑 8 条有 7 条通。这是今晚反复「中继挂了」的真正原因。 */
+const EXIT_MIN_SPEED_KBPS = Number(process.env.EXIT_MIN_SPEED_KBPS || 50) || 50;
+const EXIT_MAX_TTFB_S = Number(process.env.EXIT_MAX_TTFB_S || 3) || 3;
+const EXIT_SPEED_BYTES = Math.max(65536, Number(process.env.EXIT_SPEED_BYTES || 300000) || 300000);
+
+/** 出口测速：经隧道下载一段固定大小，看 KB/s 与 TTFB；不达标就换下一条隧道（2026-12-23 用户定） */
+function probeExitSpeed(proxyEntry) {
+  const curlDownload = (bytes, maxTime) => new Promise((resolve) => {
+    const url = 'https://speed.cloudflare.com/__down?bytes=' + bytes;
+    const c = spawn('curl', ['-s', '-o', '/dev/null', '--max-time', String(maxTime), '-x', String(proxyEntry), '-w', '%{time_starttransfer} %{time_total} %{speed_download} %{size_download}', url]);
+    let out = ''; c.stdout.on('data', (d) => { out += d; }); c.on('exit', () => resolve(out.trim())); c.on('error', () => resolve(''));
+  });
+  return (async () => {
+    await curlDownload(1000, 6); // 热身（建立 TLS/隧道）
+    let best = { kbps: 0, ttfb: 99, total: 99, size: 0 };
+    for (let i = 0; i < 2; i += 1) {
+      const parts = String(await curlDownload(EXIT_SPEED_BYTES, 12)).split(/\s+/).map(Number);
+      if (parts.length < 4 || !Number.isFinite(parts[2]) || !Number.isFinite(parts[3])) continue;
+      const [ttfb, total, speed, size] = parts;
+      if (size < EXIT_SPEED_BYTES * 0.9) continue; // 没下完不算
+      const kbps = speed / 1024;
+      if (kbps > best.kbps) best = { kbps, ttfb, total, size };
+    }
+    return { ...best, ok: best.kbps >= EXIT_MIN_SPEED_KBPS && best.ttfb <= EXIT_MAX_TTFB_S };
+  })();
+}
+
 async function provisionExits(want = 3) {
   if (!(await ensureEdge())) return [];  // 入口没恢复就不探活、不开浏览器
   const list = await curlJson(EDGE + '/api/v1/frontend/tunnels?limit=400', 40);
@@ -485,6 +511,12 @@ async function provisionExits(want = 3) {
       continue;
     }
     if (ipCount > 0) log('出口 ' + t.sn + ' → ' + ip + '：' + ipWindowHours + 'h 内已有 ' + ipCount + ' 个账号，本次可使用');
+    const sp = await probeExitSpeed(t.scanner_entry);
+    if (!sp.ok) {
+      log('出口 ' + t.sn + ' → ' + ip + ' 测速不达标 ' + sp.kbps.toFixed(1) + 'KB/s TTFB ' + sp.ttfb.toFixed(2) + 's（要求 ≥' + EXIT_MIN_SPEED_KBPS + 'KB/s、TTFB≤' + EXIT_MAX_TTFB_S + 's），换下一条');
+      continue;
+    }
+    log('出口 ' + t.sn + ' → ' + ip + ' 测速 ' + sp.kbps.toFixed(1) + 'KB/s TTFB ' + sp.ttfb.toFixed(2) + 's 通过');
     // PREFER_VN_EXIT：实测越南出口 + 越南卡是唯一成功过 crossflow 的组合，
     // 所以越南优先；其他国家只作为兜底候选。
     let ctry = '', org = '', city = '', region = '';
