@@ -9266,7 +9266,6 @@ function withTranslateStepTimeout(promise, ms, label = 'evaluate') {
                 err.code = 'translate_page_timeout';
                 reject(err);
             }, ms);
-            timer.unref?.();
         })
     ]).finally(() => {
         if (timer) clearTimeout(timer);
@@ -9291,7 +9290,72 @@ function classifyTranslateError(err) {
     return { code: 'translate_upstream_failed', message: `谷歌翻译失败：${msg || '未知错误'}` };
 }
 
-async function translateProfileActivePage(state, { profileId, targetLang = 'zh-CN' } = {}) {
+// Camoufox can mark every tab visible and focused. Playwright's pages() is in
+// creation order, independent of tab order. Use the front window's title when
+// available and require an explicit choice whenever it cannot identify one tab.
+async function selectTranslationPage(session, { windowTitleHashes, tabChoice } = {}) {
+    const pages = session.pwContext.pages().filter((page) => {
+        try { return !page.isClosed?.() && /^https?:\/\//i.test(page.url()); }
+        catch { return false; }
+    });
+    const choice = tabChoice ? session.translationChoices?.get(tabChoice) : null;
+    session.translationChoices = null;
+    const probes = await Promise.all(pages.map(async (page) => {
+        if (tabChoice && choice?.page !== page) return null;
+        try {
+            const url = page.url();
+            const info = await withTranslateStepTimeout(
+                page.evaluate(() => ({
+                    // Firefox can keep an HTTPS URL for an about:neterror document.
+                    visible: document.visibilityState === 'visible' && /^https?:\/\//i.test(document.documentURI),
+                    focused: document.hasFocus(),
+                    title: document.title.slice(0, 1024)
+                })), 1500, 'probe-visibility'
+            );
+            if (!info?.visible || page.url() !== url) return null;
+            return { page, url, focused: info.focused, title: String(info.title || '').trim() };
+        } catch {
+            return null;
+        }
+    }));
+    const visible = probes.filter(Boolean);
+    if (tabChoice) {
+        const tab = visible.find(item => item.url === choice?.url);
+        if (!tab || choice.expiresAt < Date.now()) {
+            throw new RpcError(409, '标签页已关闭或跳转，请重新选择', 'translate_tab_changed');
+        }
+        return { page: tab.page };
+    }
+    if (!visible.length) return { page: null };
+    const hashes = Array.isArray(windowTitleHashes) ? windowTitleHashes.slice(0, 3) : [];
+    for (const digest of hashes) {
+        const matches = visible.filter(({ title }) =>
+            title && crypto.createHash('sha256').update(title).digest('hex') === digest);
+        if (matches.length === 1) return { page: matches[0].page };
+        if (matches.length > 1) break;
+    }
+    if (!hashes.length) {
+        const focused = visible.filter(tab => tab.focused);
+        if (focused.length === 1) return { page: focused[0].page };
+        if (visible.length === 1) return { page: visible[0].page };
+    }
+
+    // The HUD menu receives short labels and one-use IDs, never URLs with query
+    // parameters. Bind each choice to the original Page, not a mutable array index.
+    const choices = new Map();
+    const expiresAt = Date.now() + 60_000;
+    const tabs = visible.map(({ page, url, title }) => {
+        const id = crypto.randomUUID();
+        choices.set(id, { page, url, expiresAt });
+        const host = new URL(url).hostname;
+        const label = title.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 60);
+        return { id, label: label && !/^https?:/i.test(label) ? `${host}  ·  ${label}` : host };
+    });
+    session.translationChoices = choices;
+    return { tabs };
+}
+
+async function translateProfileActivePage(state, { profileId, targetLang = 'zh-CN', windowTitleHashes, tabChoice } = {}) {
     const id = String(profileId || '').trim();
     if (!id) throw new RpcError(400, '缺少环境 ID');
     const session = activeLocalProcesses.get(id);
@@ -9302,41 +9366,8 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         throw new RpcError(409, '当前窗口处于降级直启模式，不支持页内无痕翻译', 'direct_launch_unsupported');
     }
 
-    // Camoufox can report visible + focused for several tabs at once, including Studio's
-    // local start.html. Never send the dashboard, local files or browser UI to Translate.
-    const pages = session.pwContext.pages().filter((p) => {
-        try {
-            return !p.isClosed?.() && /^https?:\/\//i.test(p.url());
-        } catch {
-            return false;
-        }
-    }).reverse();
-    // Start probes together so stalled tabs share one deadline. Resolve ties in newest-first order.
-    const probes = pages.map(async (candidate) => {
-        try {
-            return await withTranslateStepTimeout(
-                candidate.evaluate(() => ({
-                    // Firefox may keep the requested HTTPS URL for an about:neterror document.
-                    visible: document.visibilityState === 'visible' && /^https?:\/\//i.test(document.documentURI),
-                    focused: document.hasFocus()
-                })),
-                1500,
-                'probe-visibility'
-            );
-        } catch {
-            return null;
-        }
-    });
-    let targetPage = null;
-    for (const [i, probe] of probes.entries()) {
-        const info = await probe;
-        if (!info?.visible) continue;
-        targetPage ??= pages[i];
-        if (info.focused) {
-            targetPage = pages[i];
-            break;
-        }
-    }
+    const { page: targetPage, tabs } = await selectTranslationPage(session, { windowTitleHashes, tabChoice });
+    if (tabs) return { ok: true, mode: 'choose_tab', tabs, translatedCount: 0 };
     if (!targetPage) {
         return { ok: true, mode: 'empty', translatedCount: 0 };
     }
@@ -9469,16 +9500,27 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     let totalAlreadyTranslatedHits = 0;
     let hasChinese = false;
     const activeFrames = [];
+    const scanFrame = async (frame, isMain) => {
+        if (!isMain && typeof frame.frameElement === 'function') {
+            const host = await frame.frameElement();
+            try {
+                if (!await host.isVisible()) return null;
+            } finally {
+                await host.dispose();
+            }
+        }
+        return frame.evaluate(domScanEval, activeReversePairs);
+    };
     const scanResults = await Promise.all(
         liveFrames.map(async (frame) => {
             const isMain = frame === mainFrameRef || frame === targetPage;
             try {
                 const scan = await withTranslateStepTimeout(
-                    frame.evaluate(domScanEval, activeReversePairs),
+                    scanFrame(frame, isMain),
                     isMain ? 3500 : 1500,
                     'dom-scan'
                 );
-                return { frame, scan };
+                return scan ? { frame, scan } : null;
             } catch (err) {
                 if (isMain) {
                     if (err?.code === 'translate_page_timeout') throw new RpcError(504, err.message, err.code);
@@ -9640,10 +9682,15 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         throw new RpcError(409, '页面已跳转，请在新页面重新翻译', 'translate_apply_failed');
     }
 
-    const applyEval = (pairs) => {
+    const applyEval = async (pairs) => {
         const fwd = new Map(pairs);
         const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'OPTION']);
-        let count = 0;
+        const changes = [];
+        const visible = (el) => {
+            if (!el?.isConnected || el.closest('[contenteditable="true"], [translate="no"], .notranslate')) return false;
+            while (el && getComputedStyle(el).display === 'contents') el = el.parentElement;
+            return el?.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ?? Boolean(el?.getClientRects().length);
+        };
         const walkApply = (root) => {
             if (!root || fwd.size === 0) return;
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -9655,29 +9702,39 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
                 }
                 const parent = node.parentElement;
                 if (!parent || SKIP_TAGS.has(parent.tagName)) continue;
-                if (parent.closest?.('[contenteditable="true"], [translate="no"], .notranslate')) continue;
                 const raw = node.nodeValue || '';
                 const core = raw.trim();
-                if (core && fwd.has(core)) {
+                if (core && fwd.has(core) && visible(parent)) {
                     const lead = raw.match(/^\s*/)?.[0] || '';
                     const trail = raw.match(/\s*$/)?.[0] || '';
                     node.nodeValue = `${lead}${fwd.get(core)}${trail}`;
-                    count += 1;
+                    changes.push({ node, expected: fwd.get(core) });
                 }
             }
             if (typeof root.querySelectorAll === 'function') {
                 for (const el of root.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
                     const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
                     const core = (el.getAttribute(attrName) || '').trim();
-                    if (core && fwd.has(core)) {
+                    if (core && fwd.has(core) && visible(el)) {
                         el.setAttribute(attrName, fwd.get(core));
-                        count += 1;
+                        changes.push({ node: el, attrName, expected: fwd.get(core) });
                     }
                 }
             }
         };
-        if (document.body && fwd.size > 0) walkApply(document.body);
-        return count;
+        // A SPA can replace the just-written nodes on its next render. Retry a
+        // single redraw and report only changes that survive on visible nodes.
+        for (let attempt = 0; attempt < 2; attempt++) {
+            changes.length = 0;
+            if (document.body && fwd.size > 0) walkApply(document.body);
+            if (!changes.length) return 0;
+            await new Promise(resolve => setTimeout(resolve, 250));
+            const kept = changes.filter(({ node, attrName, expected }) =>
+                visible(attrName ? node : node.parentElement) &&
+                (attrName ? node.getAttribute(attrName) : node.nodeValue)?.trim() === expected);
+            if (kept.length) return kept.length;
+        }
+        return 0;
     };
 
     const applyCounts = await Promise.all(
@@ -28767,6 +28824,7 @@ const server = http.createServer(async (req, res) => {
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress' && err?.code !== 'admin_gate_locked') {
+                if (rpcMethod === 'translate_profile_page') rpcParams = { targetLang: rpcParams?.targetLang, redacted: true };
                 try {
                     const isSensitiveRpc = isSensitiveAccountOrVaultRpc(rpcMethod);
                     const telemetryParams = sanitizeRpcParamsForTelemetry(rpcMethod, rpcParams);

@@ -194,6 +194,44 @@ assert moves[-1] == (2602, 2398), "fallback uses pointer display when no window 
     assert.equal(result.status, 0, result.stderr);
 });
 
+test('HUD translation picker sends the selected opaque tab ID and stops on cancellation', () => {
+    const probe = `
+import sys, time
+from types import SimpleNamespace as Obj
+items, selections = [], []
+class Item:
+    def setRepresentedObject_(self, val): self.val = val
+    def representedObject(self): return self.val
+    def setTarget_(self, owner): self.owner = owner
+class Menu:
+    def initWithTitle_(self, title): return self
+    def addItemWithTitle_action_keyEquivalent_(self, label, action, key):
+        assert action == "onChooseTranslateTab:"
+        item = Item()
+        items.append(item)
+        return item
+    def popUpMenuPositioningItem_atLocation_inView_(self, item, point, btn):
+        assert point == (0, 0) and btn is hud.translate_btn
+src = open(sys.argv[1], encoding="utf-8").read()
+ns = dict(AppKit=Obj(NSView=object, NSMenu=Obj(alloc=Menu)),
+          Foundation=Obj(NSObject=object, NSMakePoint=lambda x, y: (x, y)),
+          objc=Obj(python_method=lambda fn: fn), time=time)
+exec(src[src.index("def extract_finish_payload("):src.index("def main():")], ns)
+hud = ns["HudController"]()
+hud.translate_btn = Obj(setToolTip_=lambda tip: None)
+hud._refresh_translate_btn = lambda: None
+hud._start_translation = selections.append
+hud.translate_busy = True
+hud.onFinishTranslate_({"label": "请选择网页", "tabs": [
+    {"id": "one", "label": "Account"}, {"id": "two", "label": "Google Gemini"}]})
+assert not hud.translate_busy and len(items) == 2 and selections == []
+items[1].owner.onChooseTranslateTab_(items[1])
+assert selections == ["two"]
+`;
+    const result = spawnSync('python3', ['-c', probe, HUD_PATH], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+});
+
 test('ops/cloud-server/public/index.html includes all 6 new telemetry categories, badges, and valid JS', () => {
     const html = fs.readFileSync(CLOUD_INDEX_PATH, 'utf8');
 

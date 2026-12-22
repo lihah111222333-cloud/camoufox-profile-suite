@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import Foundation
@@ -258,6 +259,7 @@ def translate_result_label(res_json: dict) -> str:
             "translate_no_text": "⚠ 无可译文字",
             "translate_unchanged": "⚠ 译文未变",
             "translate_apply_failed": "⚠ 写入失败",
+            "translate_tab_changed": "⚠ 请重选",
         }
         if code in by_code:
             return by_code[code]
@@ -273,6 +275,8 @@ def translate_result_label(res_json: dict) -> str:
         return "✓ 谷歌翻译"
     if mode == "empty":
         return "⚠ 无网页"
+    if mode == "choose_tab":
+        return "请选择网页"
     if mode == "already_zh":
         return "✓ 已是中文"
     if count <= 0:
@@ -357,6 +361,26 @@ def qr_failure_label(res_json: dict) -> str:
     if detail:
         return f"⚠ {shorten_label(detail, 12)}"
     return "⚠ 转换失败"
+
+
+def browser_title_hashes(target_pid, windows):
+    """Use only the front browser window. Never pass a raw window title to RPC."""
+    for window in windows:
+        if window.get("kCGWindowOwnerPID") != target_pid or window.get("kCGWindowLayer") != 0:
+            continue
+        bounds = window.get("kCGWindowBounds") or {}
+        if bounds.get("Height", 0) < 100 or bounds.get("Width", 0) < 120:
+            continue
+        title = str(window.get("kCGWindowName") or "").strip()
+        if not title:
+            return []
+        names = [title]
+        for suffix in (" — Camoufox", " — Mozilla Firefox", " - Camoufox", " - Mozilla Firefox"):
+            if title.endswith(suffix):
+                names.append(title[:-len(suffix)].strip())
+                break
+        return [hashlib.sha256(name.encode("utf-8")).hexdigest() for name in names if name]
+    return []
 
 
 def browser_screen_index(target_pid, windows, screens):
@@ -685,7 +709,7 @@ class HudController(Foundation.NSObject):
         return urllib.request.Request(url, data=body, headers=headers, method="POST")
 
     def onFinishTranslate_(self, payload):
-        label, detail = extract_finish_payload(payload, "✓ 已译中文")
+        label, detail = extract_finish_payload(payload, "⚠ 翻译失败")
         self.translate_busy = False
         self.translate_started_at = 0.0
         self.translate_flash_text = label
@@ -697,26 +721,57 @@ class HudController(Foundation.NSObject):
             except Exception:
                 pass
         self._refresh_translate_btn()
+        tabs = payload.get("tabs") if hasattr(payload, "get") else None
+        if not tabs and hasattr(payload, "objectForKey_"):
+            tabs = payload.objectForKey_("tabs")
+        if tabs and self.translate_btn:
+            menu = AppKit.NSMenu.alloc().initWithTitle_("选择要翻译的网页")
+            for index, tab in enumerate(tabs, 1):
+                item = menu.addItemWithTitle_action_keyEquivalent_(
+                    f"{index}. {tab['label']}", "onChooseTranslateTab:", ""
+                )
+                item.setRepresentedObject_(tab["id"])
+                item.setTarget_(self)
+            menu.popUpMenuPositioningItem_atLocation_inView_(
+                None, Foundation.NSMakePoint(0, 0), self.translate_btn
+            )
 
     def onTranslateZh_(self, _sender):
+        self._start_translation()
+
+    def onChooseTranslateTab_(self, sender):
+        self._start_translation(str(sender.representedObject()))
+
+    @objc.python_method
+    def _start_translation(self, tab_choice=None):
         if self.translate_busy or self.rpc_port <= 0 or not self.profile_id:
             return
+        params = {"profileId": self.profile_id, "targetLang": "zh-CN"}
+        if tab_choice:
+            params["tabChoice"] = tab_choice
+        else:
+            try:
+                windows = _window_api["CGWindowListCopyWindowInfo"](1 | 16, 0)
+                params["windowTitleHashes"] = browser_title_hashes(self.target_pid, windows or [])
+            except Exception:
+                # Window titles may be unavailable on macOS. No extra permission is required.
+                pass
         self.translate_busy = True
         self.translate_started_at = time.time()
         self._refresh_translate_btn()
         port = self.rpc_port
-        prof_id = self.profile_id
         t_timeout = self.translate_rpc_timeout
         opener = self._loopback_opener
 
         def worker():
             label = "⚠ 翻译失败"
             detail = ""
+            tabs = []
             try:
                 req = self._build_rpc_request(
                     port,
                     "translate_profile_page",
-                    {"profileId": prof_id, "targetLang": "zh-CN"},
+                    params,
                 )
                 with opener.open(req, timeout=t_timeout) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
@@ -725,8 +780,14 @@ class HudController(Foundation.NSObject):
                 result_obj = result_obj if isinstance(result_obj, dict) else {}
                 if res_json.get("ok") is False:
                     detail = str(res_json.get("message") or res_json.get("error") or label)
-                elif result_obj.get("partial"):
-                    detail = f"已翻译 {int(result_obj.get('translatedCount') or 0)} 处（部分片段请求失败）"
+                elif result_obj.get("mode") == "choose_tab":
+                    tabs = result_obj.get("tabs") or []
+                    detail = "多个标签页同时可见，请选择要翻译的网页"
+                elif result_obj.get("mode") == "translated":
+                    host = urllib.parse.urlsplit(result_obj.get("url") or "").hostname or ""
+                    detail = f"{host} 已翻译 {int(result_obj.get('translatedCount') or 0)} 处"
+                    if result_obj.get("partial"):
+                        detail += "（部分片段请求失败）"
                 else:
                     detail = label
             except urllib.error.HTTPError as err:
@@ -768,7 +829,7 @@ class HudController(Foundation.NSObject):
                 try:
                     self.performSelectorOnMainThread_withObject_waitUntilDone_(
                         "onFinishTranslate:",
-                        {"label": label, "detail": detail},
+                        {"label": label, "detail": detail, "tabs": tabs},
                         False,
                     )
                 except Exception:

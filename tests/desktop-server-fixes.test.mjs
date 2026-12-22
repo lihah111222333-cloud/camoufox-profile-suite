@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -723,10 +724,18 @@ import json, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 start = src.index("DEFAULT_QR_RPC_TIMEOUT")
 end = src.index("class DraggableHudView")
-ns = {"json": json, "os": __import__("os"), "sys": sys}
+ns = {"json": json, "os": __import__("os"), "sys": sys, "hashlib": __import__("hashlib")}
 exec(src[start:end], ns)
 fn = ns["extract_finish_payload"]
 translate_label = ns["translate_result_label"]
+title_hashes = ns["browser_title_hashes"]
+window = {"kCGWindowOwnerPID": 7, "kCGWindowLayer": 0, "kCGWindowBounds": {"Width": 1400, "Height": 800}}
+named = dict(window, kCGWindowName="Google Gemini — Camoufox")
+assert title_hashes(7, [window, named]) == []  # never take a background window's title
+assert title_hashes(7, [dict(named, kCGWindowOwnerPID=8)]) == []
+assert title_hashes(7, [dict(named, kCGWindowLayer=3), named])[-1] == ns["hashlib"].sha256(b"Google Gemini").hexdigest()
+assert translate_label({"ok": True, "result": {"mode": "choose_tab"}}) == "请选择网页"
+assert translate_label({"ok": False, "code": "translate_tab_changed"}) == "⚠ 请重选"
 assert translate_label({"ok": True, "result": {"mode": "already_zh", "translatedCount": 0}}) == "✓ 已是中文"
 assert translate_label({"ok": True, "result": {"mode": "translated", "translatedCount": 0}}).startswith("⚠")
 assert translate_label({"ok": False, "code": "translate_no_text"}) == "⚠ 无可译文字"
@@ -880,7 +889,7 @@ function translationFixture(t, pages) {
     const session = { pwContext: { pages: () => pages } };
     H.activeLocalProcesses.set(profileId, session);
     t.after(() => H.activeLocalProcesses.delete(profileId));
-    return { session, translate: () => H.translateProfileActivePage({}, { profileId }) };
+    return { session, translate: (options = {}) => H.translateProfileActivePage({}, { profileId, ...options }) };
 }
 
 function mockTranslationEndpoint(t, translate) {
@@ -905,23 +914,42 @@ function mockTranslationEndpoint(t, translate) {
     });
 }
 
-test('Translate ignores the local dashboard even if every tab reports visible and focused', async (t) => {
+test('Translate resolves the front window title instead of the last opened tab and never guesses a tie', async (t) => {
     const scanned = [];
-    const tab = (url, focused = true, visible = true) => ({
+    const tab = (url, title, focused = true, visible = true) => ({
         url: () => url,
         async evaluate(fn) {
-            if (fn.toString().includes('visibilityState')) return { visible, focused };
+            if (fn.toString().includes('visibilityState')) return { visible, focused, title };
             scanned.push(url);
             return { uniqueForeign: [], alreadyTranslatedHits: 0, hasChinese: true };
         }
     });
     const dashboard = tab('file:///fixture/start.html');
-    const gemini = tab('https://gemini.google.com/app');
-    const pages = [dashboard, tab('about:neterror'), tab('https://older.example/'), gemini];
-    const { translate } = translationFixture(t, pages);
-    assert.equal((await translate()).url, gemini.url());
-    pages.push(tab('https://hidden.example/', false, false), tab('https://unfocused.example/', false));
-    assert.equal((await translate()).url, gemini.url());
+    const gemini = tab('https://gemini.google.com/app?private=123', 'Google Gemini');
+    const account = tab('https://account.example/', 'Account');
+    const pages = [dashboard, tab('about:neterror'), gemini, account, tab('https://second.example/', 'Account'),
+        tab('https://hidden.example/', 'Google Gemini', false, false)];
+    const { translate, session } = translationFixture(t, pages);
+    const hint = title => ({ windowTitleHashes: [createHash('sha256').update(title).digest('hex')] });
+    assert.equal((await translate(hint('Google Gemini'))).url, gemini.url());
+    for (const opts of [{}, hint('Account'), hint('Title unavailable')]) {
+        const menu = await translate(opts);
+        assert.equal(menu.mode, 'choose_tab');
+        assert.equal(menu.tabs.length, 3);
+        assert.doesNotMatch(JSON.stringify(menu), /private|start\.html|hidden\.example/);
+    }
+    assert.deepEqual(scanned, [gemini.url()], 'no background DOM scans while waiting for a choice');
+    const choice = { tabChoice: (await translate()).tabs[0].id };
+    pages.reverse();
+    assert.equal((await translate(choice)).url, gemini.url());
+    await assert.rejects(translate(choice), { code: 'translate_tab_changed' });
+    const expired = (await translate()).tabs[0].id;
+    session.translationChoices.get(expired).expiresAt = Date.now() - 1;
+    await assert.rejects(translate({ tabChoice: expired }), { code: 'translate_tab_changed' });
+    const stale = (await translate()).tabs.find(t => t.label.startsWith('account.example'));
+    account.url = () => 'https://account.example/other';
+    await assert.rejects(translate({ tabChoice: stale.id }), { code: 'translate_tab_changed' });
+    pages.reverse();
     pages.splice(1);
     assert.equal((await translate()).mode, 'empty');
     assert.deepEqual(scanned, [gemini.url(), gemini.url()]);
@@ -966,10 +994,13 @@ test('Camoufox translates and restores the English page alongside a Chinese star
     const page = await context.newPage();
     await page.route('**/*', route => route.fulfill({
         contentType: 'text/html; charset=utf-8',
-        body: '<meta name="google" content="notranslate"><h1>Let’s get started</h1><button>Use Gemini</button>' +
+        body: '<title>Google Gemini</title><meta name="google" content="notranslate"><h1>Let’s get started</h1><button>Use Gemini</button>' +
             '<div contenteditable="true">Private draft</div><span class="notranslate">Keep this</span>'
     }));
     await page.goto('https://gemini.google.com/app');
+    const other = await context.newPage();
+    await other.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<title>Account</title><h1>Account settings</h1>' }));
+    await other.goto('https://account.example/');
     await page.bringToFront();
     const requested = [];
     mockTranslationEndpoint(t, texts => {
@@ -977,17 +1008,32 @@ test('Camoufox translates and restores the English page alongside a Chinese star
         return texts.map(text => [text === 'Use Gemini' ? '使用 Gemini' : '开始使用', 'en']);
     });
     const { translate } = translationFixture(t, context.pages());
-    const result = await translate();
+    const hint = { windowTitleHashes: [createHash('sha256').update('Google Gemini').digest('hex')] };
+    const result = await translate(hint);
     assert.equal(result.mode, 'translated');
     assert.equal(result.translatedCount, 2);
     assert.equal(await page.locator('h1').innerText(), '开始使用');
     assert.equal(await page.locator('button').innerText(), '使用 Gemini');
     assert.equal(await start.locator('h1').innerText(), '环境信息');
-    assert.equal((await translate()).mode, 'restored');
+    assert.equal(await other.locator('h1').innerText(), 'Account settings');
+    const menu = await translate();
+    assert.equal(menu.mode, 'choose_tab');
+    const tabChoice = menu.tabs.find(tab => tab.label.startsWith('gemini.google.com')).id;
+    assert.equal((await translate({ tabChoice })).mode, 'restored');
     assert.equal(await page.locator('h1').innerText(), 'Let’s get started');
-    await page.setContent('<h1>这里已经是中文</h1>');
-    assert.equal((await translate()).mode, 'already_zh');
-    await page.setContent('<div contenteditable="true">Private draft</div>');
-    await assert.rejects(translate, { code: 'translate_no_text' });
+    await page.setContent('<title>Google Gemini</title><h1>这里已经是中文</h1>');
+    assert.equal((await translate(hint)).mode, 'already_zh');
+    await page.setContent('<title>Google Gemini</title><div contenteditable="true">Private draft</div>');
+    await assert.rejects(translate(hint), { code: 'translate_no_text' });
     assert.deepEqual(requested, ['Let’s get started', 'Use Gemini']);
+    await page.setContent('<title>Google Gemini</title><h1>Use Gemini</h1><span hidden>Use Gemini</span>');
+    await page.evaluate(() => {
+        const el = document.querySelector('h1');
+        const observer = new MutationObserver(() => {
+            if (el.innerText !== 'Use Gemini') el.textContent = 'Use Gemini';
+        });
+        observer.observe(el, { subtree: true, characterData: true });
+    });
+    await assert.rejects(translate(hint), { code: 'translate_apply_failed' });
+    assert.equal(await page.locator('span').textContent(), 'Use Gemini');
 });
