@@ -128,6 +128,72 @@ print("OK")
     assert.equal(compileRes.status, 0, `py_compile failed: ${compileRes.stderr}`);
 });
 
+test('HUD follows the owning browser across displays and preserves manual placement on the same screen', () => {
+    const probe = `
+import sys
+from types import SimpleNamespace as Obj
+
+def rect(x, y, w, h):
+    return Obj(origin=Obj(x=x, y=y), size=Obj(width=w, height=h))
+
+def screen(frame):
+    return Obj(frame=lambda: frame, visibleFrame=lambda: frame)
+
+def window(x, y, w, h, pid=7, layer=0):
+    return dict(kCGWindowOwnerPID=pid, kCGWindowLayer=layer,
+                kCGWindowBounds=dict(X=x, Y=y, Width=w, Height=h))
+
+# Cocoa screen coordinates vs. the WindowServer's top-left coordinates.
+main = rect(0, 0, 1728, 1117)
+upper = rect(1728, 654, 1600, 1800)
+left = rect(-1440, 0, 1440, 900)
+frames = [main, upper, left]
+screens = list(map(screen, frames))
+browser = window(125, 127, 1400, 812)
+external = window(1830, -1250, 1300, 900)
+windows = [window(1800, -1230, 800, 600, pid=9), window(1900, -1150, 420, 60, layer=3), browser]
+api = {"CGWindowListCopyWindowInfo": lambda options, wid: windows}
+ns = dict(AppKit=Obj(NSView=object, NSScreen=Obj(screens=lambda: screens),
+                      NSEvent=Obj(mouseLocation=lambda: (1900, 1500))),
+          Foundation=Obj(NSObject=object, NSMakePoint=lambda x, y: (x, y),
+                         NSPointInRect=lambda point, frame: frame == upper),
+          objc=Obj(python_method=lambda fn: fn), _window_api=api)
+src = open(sys.argv[1], encoding="utf-8").read()
+exec(src[src.index("def browser_screen_index("):src.index("def main():")], ns)
+pick = ns["browser_screen_index"]
+assert pick(7, windows, frames) == 0
+assert pick(7, [external, browser], frames) == 1
+assert pick(7, [window(-1300, 250, 1250, 740)], frames) == 2
+assert pick(7, [window(1490, 80, 710, 300)], frames) == 1
+assert pick(7, [window(0, 0, 0, 0)], frames) is None
+
+hud = ns["HudController"]()
+hud.target_pid = 7
+hud.panel_screen = None
+moves = []
+hud.panel = Obj(frame=lambda: rect(0, 0, 698, 38), setFrameOrigin_=moves.append)
+hud._place_on_browser_screen()
+assert moves == [(1002, 1061)], moves
+hud._place_on_browser_screen()
+assert len(moves) == 1, "same screen must not undo drag"
+windows[:] = [external]
+hud._place_on_browser_screen()
+assert moves[-1] == (2602, 2398), moves
+api.clear()
+hud._place_on_browser_screen()
+assert len(moves) == 2, "temporarily unavailable browser bounds should retain position"
+screens[:] = [screen(main)]
+hud._place_on_browser_screen()
+assert moves[-1] == (1002, 1061), "disconnecting the external screen should recover the HUD"
+screens.append(screen(upper))
+hud.panel_screen = None
+hud._place_on_browser_screen()
+assert moves[-1] == (2602, 2398), "fallback uses pointer display when no window API is available"
+`;
+    const result = spawnSync('python3', ['-c', probe, HUD_PATH], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+});
+
 test('ops/cloud-server/public/index.html includes all 6 new telemetry categories, badges, and valid JS', () => {
     const html = fs.readFileSync(CLOUD_INDEX_PATH, 'utf8');
 

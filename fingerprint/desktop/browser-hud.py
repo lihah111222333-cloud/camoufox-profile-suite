@@ -28,6 +28,17 @@ if _bundle_info is not None:
 import AppKit
 import objc
 
+# The bundled PyObjC runtime includes Cocoa but may not have the Quartz package.
+# Read only window ownership and geometry. No screen images or accessibility access.
+_window_api = {}
+try:
+    objc.loadBundleFunctions(None, _window_api, [
+        ("CGWindowListCopyWindowInfo", b"^{__CFArray=}II", "", {"retval": {"already_cfretained": True}}),
+    ])
+except Exception:
+    # Keep the HUD usable even if this version of PyObjC cannot bind CoreGraphics.
+    _window_api.clear()
+
 # The QR→SMS downgrade performs 4 sequential Google round-trips through the residential proxy;
 # 22s used to abort legitimate slow exits and collapse every failure into "转换失败".
 DEFAULT_QR_RPC_TIMEOUT = 45.0
@@ -348,6 +359,32 @@ def qr_failure_label(res_json: dict) -> str:
     return "⚠ 转换失败"
 
 
+def browser_screen_index(target_pid, windows, screens):
+    """Match the frontmost normal browser window to the display with the most overlap."""
+    if not screens:
+        return None
+    # CoreGraphics uses a top-left origin. AppKit uses the primary display's bottom left.
+    primary_top = screens[0].origin.y + screens[0].size.height
+    for window in windows:
+        if window.get("kCGWindowOwnerPID") != target_pid or window.get("kCGWindowLayer") != 0:
+            continue
+        bounds = window.get("kCGWindowBounds") or {}
+        width, height = bounds.get("Width", 0), bounds.get("Height", 0)
+        if width <= 0 or height <= 0:
+            continue
+        left, top = bounds["X"], primary_top - bounds["Y"]
+        best, area = None, 0
+        for index, screen in enumerate(screens):
+            x, y = screen.origin.x, screen.origin.y
+            overlap_x = min(left + width, x + screen.size.width) - max(left, x)
+            overlap_y = min(top, y + screen.size.height) - max(top - height, y)
+            if overlap_x > 0 and overlap_y > 0 and overlap_x * overlap_y > area:
+                best, area = index, overlap_x * overlap_y
+        if best is not None:
+            return best
+    return None
+
+
 class DraggableHudView(AppKit.NSView):
     def mouseDown_(self, event):
         win = self.window()
@@ -393,6 +430,8 @@ class HudController(Foundation.NSObject):
         # Never detour loopback 127.0.0.1 RPCs through macOS system HTTP/VPN proxies (e.g. 127.0.0.1:1082).
         self._loopback_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.panel = None
+        self.panel_screen = None
+        self.next_screen_check = 0.0
         self.translate_btn = None
         self.qr_btn = None
         self.diag_btn = None
@@ -503,18 +542,13 @@ class HudController(Foundation.NSObject):
         x += 32
 
         total_w = x
-        screen = AppKit.NSScreen.mainScreen()
-        sf = screen.visibleFrame() if screen else Foundation.NSMakeRect(0, 0, 1440, 900)
-        px = sf.origin.x + sf.size.width - total_w - 28
-        py = sf.origin.y + sf.size.height - h - 18
-
         style = (
             AppKit.NSWindowStyleMaskBorderless
             | AppKit.NSWindowStyleMaskNonactivatingPanel
             | AppKit.NSWindowStyleMaskUtilityWindow
         )
         panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-            Foundation.NSMakeRect(px, py, total_w, h),
+            Foundation.NSMakeRect(0, 0, total_w, h),
             style,
             AppKit.NSBackingStoreBuffered,
             False,
@@ -544,6 +578,35 @@ class HudController(Foundation.NSObject):
         panel.setContentView_(root)
         self.panel = panel
         self._refresh_totp()
+
+    @objc.python_method
+    def _place_on_browser_screen(self):
+        screens = AppKit.NSScreen.screens()
+        if not screens:
+            return
+        frames = [screen.frame() for screen in screens]
+        index = 0 if len(screens) == 1 else None
+        if len(screens) > 1:
+            try:
+                # On-screen only (1) and exclude desktop elements (16), front to back.
+                windows = _window_api["CGWindowListCopyWindowInfo"](1 | 16, 0)
+                index = browser_screen_index(self.target_pid, windows or [], frames)
+            except Exception:
+                # WindowServer can be unavailable during login or a display change.
+                index = None
+        if index is None:
+            if self.panel_screen in frames:
+                return
+            mouse = AppKit.NSEvent.mouseLocation()
+            index = next((i for i, frame in enumerate(frames) if Foundation.NSPointInRect(mouse, frame)), 0)
+        if self.panel_screen == frames[index]:
+            return  # Keep the user's drag position until the browser changes displays.
+        sf = screens[index].visibleFrame()
+        size = self.panel.frame().size
+        x = sf.origin.x + max(0, sf.size.width - size.width - 28)
+        y = sf.origin.y + max(0, sf.size.height - size.height - 18)
+        self.panel.setFrameOrigin_(Foundation.NSMakePoint(x, y))
+        self.panel_screen = frames[index]
 
     @objc.python_method
     def _flash(self, msg: str):
@@ -1000,6 +1063,9 @@ class HudController(Foundation.NSObject):
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
         front_pid = front.processIdentifier() if front else -1
         if front_pid == self.target_pid:
+            if not self.panel.isVisible() or now >= self.next_screen_check:
+                self.next_screen_check = now + 1.2
+                self._place_on_browser_screen()
             if not self.panel.isVisible():
                 self.panel.orderFrontRegardless()
         else:
