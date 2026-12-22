@@ -9290,72 +9290,7 @@ function classifyTranslateError(err) {
     return { code: 'translate_upstream_failed', message: `谷歌翻译失败：${msg || '未知错误'}` };
 }
 
-// Camoufox can mark every tab visible and focused. Playwright's pages() is in
-// creation order, independent of tab order. Use the front window's title when
-// available and require an explicit choice whenever it cannot identify one tab.
-async function selectTranslationPage(session, { windowTitleHashes, tabChoice } = {}) {
-    const pages = session.pwContext.pages().filter((page) => {
-        try { return !page.isClosed?.() && /^https?:\/\//i.test(page.url()); }
-        catch { return false; }
-    });
-    const choice = tabChoice ? session.translationChoices?.get(tabChoice) : null;
-    session.translationChoices = null;
-    const probes = await Promise.all(pages.map(async (page) => {
-        if (tabChoice && choice?.page !== page) return null;
-        try {
-            const url = page.url();
-            const info = await withTranslateStepTimeout(
-                page.evaluate(() => ({
-                    // Firefox can keep an HTTPS URL for an about:neterror document.
-                    visible: document.visibilityState === 'visible' && /^https?:\/\//i.test(document.documentURI),
-                    focused: document.hasFocus(),
-                    title: document.title.slice(0, 1024)
-                })), 1500, 'probe-visibility'
-            );
-            if (!info?.visible || page.url() !== url) return null;
-            return { page, url, focused: info.focused, title: String(info.title || '').trim() };
-        } catch {
-            return null;
-        }
-    }));
-    const visible = probes.filter(Boolean);
-    if (tabChoice) {
-        const tab = visible.find(item => item.url === choice?.url);
-        if (!tab || choice.expiresAt < Date.now()) {
-            throw new RpcError(409, '标签页已关闭或跳转，请重新选择', 'translate_tab_changed');
-        }
-        return { page: tab.page };
-    }
-    if (!visible.length) return { page: null };
-    const hashes = Array.isArray(windowTitleHashes) ? windowTitleHashes.slice(0, 3) : [];
-    for (const digest of hashes) {
-        const matches = visible.filter(({ title }) =>
-            title && crypto.createHash('sha256').update(title).digest('hex') === digest);
-        if (matches.length === 1) return { page: matches[0].page };
-        if (matches.length > 1) break;
-    }
-    if (!hashes.length) {
-        const focused = visible.filter(tab => tab.focused);
-        if (focused.length === 1) return { page: focused[0].page };
-        if (visible.length === 1) return { page: visible[0].page };
-    }
-
-    // The HUD menu receives short labels and one-use IDs, never URLs with query
-    // parameters. Bind each choice to the original Page, not a mutable array index.
-    const choices = new Map();
-    const expiresAt = Date.now() + 60_000;
-    const tabs = visible.map(({ page, url, title }) => {
-        const id = crypto.randomUUID();
-        choices.set(id, { page, url, expiresAt });
-        const host = new URL(url).hostname;
-        const label = title.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, 60);
-        return { id, label: label && !/^https?:/i.test(label) ? `${host}  ·  ${label}` : host };
-    });
-    session.translationChoices = choices;
-    return { tabs };
-}
-
-async function translateProfileActivePage(state, { profileId, targetLang = 'zh-CN', windowTitleHashes, tabChoice } = {}) {
+async function translateProfileActivePage(state, { profileId, targetLang = 'zh-CN' } = {}) {
     const id = String(profileId || '').trim();
     if (!id) throw new RpcError(400, '缺少环境 ID');
     const session = activeLocalProcesses.get(id);
@@ -9366,13 +9301,80 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         throw new RpcError(409, '当前窗口处于降级直启模式，不支持页内无痕翻译', 'direct_launch_unsupported');
     }
 
-    const { page: targetPage, tabs } = await selectTranslationPage(session, { windowTitleHashes, tabChoice });
-    if (tabs) return { ok: true, mode: 'choose_tab', tabs, translatedCount: 0 };
-    if (!targetPage) {
-        return { ok: true, mode: 'empty', translatedCount: 0 };
+    // The HUD and the Studio list can both start this action. Share a running
+    // batch so an overlapping click cannot undo tabs that just finished.
+    if (session.translationJob) return session.translationJob;
+    session.translationJob = translateOpenTabs(session, targetLang);
+    try {
+        return await session.translationJob;
+    } finally {
+        session.translationJob = null;
+    }
+}
+
+async function translateOpenTabs(session, targetLang) {
+    session.translatedPages ??= new WeakMap();
+    // Snapshot once. Ignore tab order and visibilityState, including in background tabs.
+    const pages = session.pwContext.pages().filter(page => {
+        try { return !page.isClosed?.() && /^https?:\/\//i.test(page.url()); }
+        catch { return false; }
+    });
+    const errors = [];
+    const run = async (items, task) => {
+        const results = new Array(items.length);
+        let cursor = 0;
+        await Promise.all(Array.from({ length: Math.min(4, items.length) }, async () => {
+            while (cursor < items.length) {
+                const index = cursor++;
+                try {
+                    results[index] = await task(items[index]);
+                } catch (err) {
+                    errors.push(err);
+                }
+            }
+        }));
+        return results.filter(Boolean);
+    };
+    const scans = await run(pages, page => scanTranslationPage(session, page));
+    const translated = scans.filter(scan => scan.totalAlreadyTranslatedHits > 0 && scan.prevState?.active);
+    // Pick a single direction for the whole click. Restoring must not translate
+    // pages opened since the previous click or retry previously failed pages.
+    const restoring = translated.length > 0;
+    const targets = restoring ? translated : scans.filter(scan => scan.mergedUniqueForeign.length);
+    if (!targets.length) {
+        const alreadyChinese = scans.some(scan => scan.hasChinese);
+        if (!alreadyChinese && errors.length) throw errors[0];
+        if (!alreadyChinese && scans.length) {
+            throw new RpcError(409, '未找到可翻译的文字，请等页面加载完成后重试', 'translate_no_text');
+        }
+        return { ok: true, mode: alreadyChinese ? 'already_zh' : 'empty', translatedCount: 0,
+            pageCount: 0, failedPageCount: errors.length, partial: errors.length > 0 };
     }
 
-    session.translatedPages ??= new WeakMap();
+    // Deduplicate common labels across tabs and limit upstream concurrency once
+    // per click. Each page still keeps its own reverse map for restoration.
+    const dictionary = restoring ? null : await translatePageStrings(
+        [...new Set(targets.flatMap(scan => scan.mergedUniqueForeign))], targetLang
+    );
+    const results = await run(targets, async (scan) => {
+        if (scan.targetPage.isClosed?.() || scan.targetPage.url() !== scan.currentUrl) {
+            throw new RpcError(409, '页面已跳转，请在新页面重新翻译', 'translate_apply_failed');
+        }
+        if (restoring) return restoreTranslationPage(scan);
+        return applyTranslationPage(session, scan, dictionary);
+    });
+    if (!results.length) throw errors[0];
+    return {
+        ok: true,
+        mode: restoring ? 'restored' : 'translated',
+        translatedCount: results.reduce((sum, count) => sum + count, 0),
+        pageCount: results.length,
+        failedPageCount: errors.length,
+        partial: errors.length > 0 || Boolean(dictionary?.partial)
+    };
+}
+
+async function scanTranslationPage(session, targetPage) {
     const currentUrl = targetPage.url() || '';
     const prevState = session.translatedPages.get(targetPage) || null;
     const activeReversePairs = prevState?.active && prevState.url === currentUrl ? prevState.reversePairs : [];
@@ -9407,6 +9409,8 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     const liveFrames = candidateFrames.length > 0 ? candidateFrames : [targetPage];
 
     const domScanEval = (existingReversePairs) => {
+        // An error document may retain the requested HTTPS URL in page.url().
+        if (document.documentURI && !/^https?:\/\//i.test(document.documentURI)) return { notWeb: true };
         const reverseLookup = new Map(Array.isArray(existingReversePairs) ? existingReversePairs : []);
         const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'OPTION']);
         const uniqueForeign = [];
@@ -9429,7 +9433,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
 
         const isElementVisible = (el) => {
             if (!el || el.nodeType !== 1) return false;
-            if (el.closest?.('[contenteditable="true"], [translate="no"], .notranslate')) return false;
+            if (el.isContentEditable || el.closest?.('[contenteditable], [translate="no"], .notranslate')) return false;
             let cur = el;
             while (cur && cur.nodeType === 1) {
                 const style = window.getComputedStyle?.(cur);
@@ -9520,7 +9524,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
                     isMain ? 3500 : 1500,
                     'dom-scan'
                 );
-                return scan ? { frame, scan } : null;
+                return scan ? { frame, scan, isMain } : null;
             } catch (err) {
                 if (isMain) {
                     if (err?.code === 'translate_page_timeout') throw new RpcError(504, err.message, err.code);
@@ -9531,8 +9535,9 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
             }
         })
     );
+    if (scanResults.some(entry => entry?.isMain && entry.scan.notWeb)) return null;
     for (const entry of scanResults) {
-        if (!entry) continue;
+        if (!entry || entry.scan.notWeb) continue;
         activeFrames.push(entry.frame);
         hasChinese ||= entry.scan?.hasChinese === true;
         totalAlreadyTranslatedHits += Number(entry.scan?.alreadyTranslatedHits || 0);
@@ -9544,81 +9549,74 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         }
     }
 
-    // Smart Toggle: if already translated on this URL and no meaningful new foreign blocks appeared, restore original text!
-    if (
-        prevState?.active &&
-        prevState.url === currentUrl &&
-        totalAlreadyTranslatedHits > 0 &&
-        mergedUniqueForeign.length <= 2
-    ) {
-        const restoreEval = (reversePairs) => {
-            const rev = new Map(reversePairs);
-            let count = 0;
-            const walkRestore = (root) => {
-                if (!root) return;
-                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-                let node;
-                while ((node = walker.nextNode())) {
-                    if (node.nodeType === 1) {
-                        if (node.shadowRoot) walkRestore(node.shadowRoot);
-                        continue;
-                    }
-                    const raw = node.nodeValue || '';
-                    const core = raw.trim();
-                    if (core && rev.has(core)) {
-                        const lead = raw.match(/^\s*/)?.[0] || '';
-                        const trail = raw.match(/\s*$/)?.[0] || '';
-                        node.nodeValue = `${lead}${rev.get(core)}${trail}`;
+    return { targetPage, currentUrl, mainFrameRef, activeFrames, prevState, totalAlreadyTranslatedHits, mergedUniqueForeign, hasChinese };
+}
+
+async function restoreTranslationPage({ targetPage, mainFrameRef, activeFrames, prevState }) {
+    const restoreEval = (reversePairs) => {
+        const rev = new Map(reversePairs);
+        const protectedElement = el => el?.isContentEditable ||
+            el?.closest?.('[contenteditable], [translate="no"], .notranslate, script, style, noscript, code, pre, svg, math, option');
+        let count = 0;
+        const walkRestore = (root) => {
+            if (!root) return;
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+            let node;
+            while ((node = walker.nextNode())) {
+                if (node.nodeType === 1) {
+                    if (node.shadowRoot) walkRestore(node.shadowRoot);
+                    continue;
+                }
+                if (protectedElement(node.parentElement) || node.parentElement?.tagName === 'TEXTAREA') continue;
+                const raw = node.nodeValue || '';
+                const core = raw.trim();
+                if (core && rev.has(core)) {
+                    const lead = raw.match(/^\s*/)?.[0] || '';
+                    const trail = raw.match(/\s*$/)?.[0] || '';
+                    node.nodeValue = `${lead}${rev.get(core)}${trail}`;
+                    count += 1;
+                }
+            }
+            if (typeof root.querySelectorAll === 'function') {
+                for (const el of root.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
+                    const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
+                    const core = (el.getAttribute(attrName) || '').trim();
+                    if (core && rev.has(core) && !protectedElement(el)) {
+                        el.setAttribute(attrName, rev.get(core));
                         count += 1;
                     }
                 }
-                if (typeof root.querySelectorAll === 'function') {
-                    for (const el of root.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
-                        const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
-                        const core = (el.getAttribute(attrName) || '').trim();
-                        if (core && rev.has(core)) {
-                            el.setAttribute(attrName, rev.get(core));
-                            count += 1;
-                        }
-                    }
-                }
-            };
-            if (document.body) walkRestore(document.body);
-            return count;
+            }
         };
+        if (document.body) walkRestore(document.body);
+        return count;
+    };
 
-        const restoreCounts = await Promise.all(
-            activeFrames.map(async (frame) => {
-                const isMain = frame === mainFrameRef || frame === targetPage;
-                try {
-                    return Number(
-                        await withTranslateStepTimeout(
-                            frame.evaluate(restoreEval, prevState.reversePairs),
-                            isMain ? 3500 : 1500,
-                            'dom-restore'
-                        )
-                    ) || 0;
-                } catch {
-                    return 0;
-                }
-            })
-        );
-        const restoredCount = restoreCounts.reduce((acc, n) => acc + n, 0);
-        if (!restoredCount) {
-            throw new RpcError(409, '页面内容已变化，未能还原原文，请重试', 'translate_apply_failed');
-        }
-        prevState.active = false;
-        return { ok: true, mode: 'restored', translatedCount: restoredCount, url: currentUrl };
+    const restoreCounts = await Promise.all(
+        activeFrames.map(async (frame) => {
+            const isMain = frame === mainFrameRef || frame === targetPage;
+            try {
+                return Number(
+                    await withTranslateStepTimeout(
+                        frame.evaluate(restoreEval, prevState.reversePairs),
+                        isMain ? 3500 : 1500,
+                        'dom-restore'
+                    )
+                ) || 0;
+            } catch {
+                return 0;
+            }
+        })
+    );
+    const restoredCount = restoreCounts.reduce((acc, n) => acc + n, 0);
+    if (!restoredCount) {
+        throw new RpcError(409, '页面内容已变化，未能还原原文，请重试', 'translate_apply_failed');
     }
+    prevState.active = false;
+    return restoredCount;
+}
 
-    const sourceList = mergedUniqueForeign;
-    if (sourceList.length === 0) {
-        if (!hasChinese) {
-            throw new RpcError(409, '未找到可翻译的文字，请等页面加载完成后重试', 'translate_no_text');
-        }
-        return { ok: true, mode: 'already_zh', translatedCount: 0, url: currentUrl };
-    }
-
+async function translatePageStrings(sourceList, targetLang) {
     const chunks = [];
     let curChunk = [];
     let curChars = 0;
@@ -9662,32 +9660,31 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         throw new RpcError(502, classified.message, classified.code);
     }
 
-    const forwardPairs = [];
-    const reverseMap = new Map(prevState?.url === currentUrl ? prevState.reversePairs : []);
-    chunks.forEach((chunk, cIdx) => {
-        const out = translatedChunks[cIdx] || [];
-        chunk.forEach((src, sIdx) => {
-            const zh = String(out[sIdx] ?? '').trim();
-            if (zh && zh !== src) {
-                forwardPairs.push([src, zh]);
-                reverseMap.set(zh, src);
-            }
+    const translations = new Map();
+    chunks.forEach((chunk, idx) => {
+        const out = translatedChunks[idx] || [];
+        chunk.forEach((src, i) => {
+            const zh = String(out[i] ?? '').trim();
+            if (zh && zh !== src) translations.set(src, zh);
         });
     });
+    return { translations, partial: chunkErrors.length > 0 };
+}
 
-    if (forwardPairs.length === 0) {
+async function applyTranslationPage(session, scan, { translations }) {
+    const { targetPage, currentUrl, mainFrameRef, activeFrames, mergedUniqueForeign } = scan;
+    const forwardPairs = mergedUniqueForeign.filter(src => translations.has(src)).map(src => [src, translations.get(src)]);
+    if (!forwardPairs.length) {
         throw new RpcError(502, '翻译服务未返回与原文不同的译文', 'translate_unchanged');
     }
-    if (currentUrl !== targetPage.url()) {
-        throw new RpcError(409, '页面已跳转，请在新页面重新翻译', 'translate_apply_failed');
-    }
+    const reverseMap = new Map(forwardPairs.map(([src, zh]) => [zh, src]));
 
     const applyEval = async (pairs) => {
         const fwd = new Map(pairs);
         const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'OPTION']);
         const changes = [];
         const visible = (el) => {
-            if (!el?.isConnected || el.closest('[contenteditable="true"], [translate="no"], .notranslate')) return false;
+            if (!el?.isConnected || el.isContentEditable || el.closest('[contenteditable], [translate="no"], .notranslate')) return false;
             while (el && getComputedStyle(el).display === 'contents') el = el.parentElement;
             return el?.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ?? Boolean(el?.getClientRects().length);
         };
@@ -9764,13 +9761,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         active: true
     });
 
-    return {
-        ok: true,
-        mode: 'translated',
-        translatedCount: replacedNodes,
-        url: currentUrl,
-        partial: chunkErrors.length > 0
-    };
+    return replacedNodes;
 }
 
 async function captureProfilePageDiagnostic(state, rawParams = {}) {

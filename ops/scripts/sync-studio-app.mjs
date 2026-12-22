@@ -83,7 +83,7 @@ function syncFileAtomic(src, dst, mode = null) {
     return true;
 }
 
-function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false, skipRelPaths = null } = {}) {
+function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false, skipRelPaths = null, prune = true } = {}) {
     if (!fs.existsSync(srcDir)) return 0;
     let updated = 0;
     fs.mkdirSync(dstDir, { recursive: true });
@@ -96,7 +96,7 @@ function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false, skipRe
         const rel = `${relPrefix}/${entry.name}`;
         if (skipRelPaths && skipRelPaths.has(rel)) continue;
         if (entry.isDirectory()) {
-            updated += syncTreeRecursive(s, d, rel, { execMode, skipRelPaths });
+            updated += syncTreeRecursive(s, d, rel, { execMode, skipRelPaths, prune });
         } else if (entry.isFile()) {
             const isBin = execMode && (
                 entry.name === 'netd'
@@ -111,7 +111,7 @@ function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false, skipRe
         }
     }
     // Remove stale assets in desktop/dist and removed extension files (e.g. ua_spoof.js) in desktop/vendor/extensions
-    if ((relPrefix.startsWith('desktop/dist') || relPrefix.startsWith('desktop/vendor/extensions')) && fs.existsSync(dstDir)) {
+    if (prune && (relPrefix.startsWith('desktop/dist') || relPrefix.startsWith('desktop/vendor/extensions')) && fs.existsSync(dstDir)) {
         for (const existing of fs.readdirSync(dstDir)) {
             if (!srcNames.has(existing)) {
                 try {
@@ -223,7 +223,7 @@ export function syncCameraSourcesFile(srcPath, dstPath, { resetSources = false }
     };
 }
 
-function copyBackendFiles(files) {
+function copyStudioFiles(files) {
     let copied = 0;
     for (const rel of files) {
         const src = path.join(REPO_ROOT, rel);
@@ -244,17 +244,22 @@ if (!fs.existsSync(APP_SUITE_ROOT)) {
     process.exit(1);
 }
 
-// A scoped hotfix (e.g. --only=desktop/server.mjs --only=desktop/browser-hud.py)
-// must leave extensions, native assets, UI, camera bindings and live profiles untouched.
+// Scoped hotfixes leave native assets, extensions, camera bindings and live profiles alone.
+// Only --only=desktop/dist includes the UI already built on tp5.
 const only = process.argv.slice(2).filter(arg => arg.startsWith('--only=')).map(arg => arg.slice(7));
 const allFiles = collectSyncRelPaths();
-if (process.argv.includes('--only') || only.some(rel => !allFiles.includes(rel))) {
+const includeDist = only.includes('desktop/dist');
+if (process.argv.includes('--only') || only.some(rel => rel !== 'desktop/dist' && !allFiles.includes(rel))) {
     throw new Error('Use --only=<relative path> for each file in the Studio runtime manifest');
 }
 if (only.length && (resetSources || process.argv.includes('--build-ui'))) {
     throw new Error('A scoped runtime sync cannot rebuild UI or reset camera sources');
 }
-const syncFiles = only.length ? [...new Set(only)] : allFiles;
+const syncFiles = only.length ? [...new Set(only.filter(rel => rel !== 'desktop/dist'))] : allFiles;
+const distDir = path.join(REPO_ROOT, 'desktop', 'dist');
+if (includeDist && (!fs.existsSync(path.join(distDir, 'index.html')) || !fs.existsSync(path.join(distDir, 'assets')))) {
+    throw new Error('Missing Studio UI. Run npm run ui:build on tp5 before syncing desktop/dist.');
+}
 const remoteOps = path.join(REPO_ROOT, 'ops', 'scripts', 'remote-ops.mjs');
 
 // Optional: trigger remote incremental UI build on TP5 and pull desktop/dist/ before syncing
@@ -290,8 +295,17 @@ if (checks.length) {
         { cwd: REPO_ROOT, stdio: 'inherit' });
 }
 if (only.length) {
-    const copied = copyBackendFiles(syncFiles);
-    await triggerRunningBridgeReload(copied > 0, 0);
+    // Keep existing hashed assets available to open windows until they reload.
+    let uiCopied = 0;
+    if (includeDist) {
+        const assets = path.join(distDir, 'assets');
+        if (!fs.readdirSync(assets).length) throw new Error('Empty Studio UI assets directory');
+        uiCopied = syncTreeRecursive(assets, path.join(APP_SUITE_ROOT, 'desktop/dist/assets'),
+            'desktop/dist/assets', { prune: false });
+        uiCopied += copyStudioFiles(['desktop/dist/index.html']);
+    }
+    const copied = copyStudioFiles(syncFiles);
+    await triggerRunningBridgeReload(copied > 0, uiCopied);
     return;
 }
 
@@ -491,7 +505,7 @@ function syncProfileExtensions() {
 const profileExtCount = syncProfileExtensions();
 
 // 4. Copy backend JS/MJS/PY atomically via temp file + rename so watchers trigger clean restart
-const copiedCount = copyBackendFiles(syncFiles);
+const copiedCount = copyStudioFiles(syncFiles);
 
 console.log(
     `Sync complete (${copiedCount}/${syncFiles.length} backend file(s), ${assetCopiedCount} native/dist asset(s), ${profileExtCount} profile(s) updated in ${APP_SUITE_ROOT}).`

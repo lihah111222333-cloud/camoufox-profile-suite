@@ -194,39 +194,35 @@ assert moves[-1] == (2602, 2398), "fallback uses pointer display when no window 
     assert.equal(result.status, 0, result.stderr);
 });
 
-test('HUD translation picker sends the selected opaque tab ID and stops on cancellation', () => {
+test('HUD translates all web tabs with one RPC and no tab chooser', () => {
     const probe = `
-import sys, time
+import sys, time, json, io
 from types import SimpleNamespace as Obj
-items, selections = [], []
-class Item:
-    def setRepresentedObject_(self, val): self.val = val
-    def representedObject(self): return self.val
-    def setTarget_(self, owner): self.owner = owner
-class Menu:
-    def initWithTitle_(self, title): return self
-    def addItemWithTitle_action_keyEquivalent_(self, label, action, key):
-        assert action == "onChooseTranslateTab:"
-        item = Item()
-        items.append(item)
-        return item
-    def popUpMenuPositioningItem_atLocation_inView_(self, item, point, btn):
-        assert point == (0, 0) and btn is hud.translate_btn
 src = open(sys.argv[1], encoding="utf-8").read()
-ns = dict(AppKit=Obj(NSView=object, NSMenu=Obj(alloc=Menu)),
-          Foundation=Obj(NSObject=object, NSMakePoint=lambda x, y: (x, y)),
-          objc=Obj(python_method=lambda fn: fn), time=time)
-exec(src[src.index("def extract_finish_payload("):src.index("def main():")], ns)
+ns = dict(AppKit=Obj(NSView=object), Foundation=Obj(NSObject=object), json=json,
+          objc=Obj(python_method=lambda fn: fn), time=time,
+          threading=Obj(Thread=lambda target, daemon: Obj(start=target)))
+exec(src[src.index("def translate_result_label("):src.index("def main():")], ns)
 hud = ns["HudController"]()
-hud.translate_btn = Obj(setToolTip_=lambda tip: None)
+requests, tips = [], []
+hud.translate_btn = Obj(setToolTip_=tips.append)
 hud._refresh_translate_btn = lambda: None
-hud._start_translation = selections.append
-hud.translate_busy = True
-hud.onFinishTranslate_({"label": "请选择网页", "tabs": [
-    {"id": "one", "label": "Account"}, {"id": "two", "label": "Google Gemini"}]})
-assert not hud.translate_busy and len(items) == 2 and selections == []
-items[1].owner.onChooseTranslateTab_(items[1])
-assert selections == ["two"]
+hud.translate_busy = False
+hud.rpc_port, hud.profile_id, hud.translate_rpc_timeout = 1234, "fixture", 120
+hud._build_rpc_request = lambda *args: args
+def respond(req, timeout):
+    assert timeout == 120 and hud.translate_busy
+    requests.append(req)
+    hud.onTranslateZh_(None)  # ignore another click while busy
+    result = {"mode": "translated", "pageCount": 3, "translatedCount": 8}
+    return io.BytesIO(json.dumps({"ok": True, "result": result}).encode())
+hud._loopback_opener = Obj(open=respond)
+hud.performSelectorOnMainThread_withObject_waitUntilDone_ = lambda name, data, wait: hud.onFinishTranslate_(data)
+hud.onTranslateZh_(None)
+assert requests == [(1234, "translate_profile_page", {"profileId": "fixture", "targetLang": "zh-CN"})]
+assert not hud.translate_busy and hud.translate_flash_text == "✓ 已译3页"
+assert tips == ["已翻译 3 页，共 8 处"], tips
+assert not hasattr(hud, "onChooseTranslateTab_")
 `;
     const result = spawnSync('python3', ['-c', probe, HUD_PATH], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);

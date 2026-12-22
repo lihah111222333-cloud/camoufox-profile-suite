@@ -1257,7 +1257,7 @@ test('Chaos #6: openHttpsSocketViaLocalRelay fast-fails corrupt/dropped SOCKS5 &
     const detachedIframe = makeSimulatedFrame('https://accounts.example.com/gone', { detached: true });
     const brokenCrossOriginFrame = makeSimulatedFrame('https://thirdparty.example.com/', { throwOnEval: true });
 
-    // Stalled background tab that never resolves evaluate() -> must time out in ~1.5s and be skipped!
+    // Stalled background tabs must time out independently of healthy ones.
     const stalledBgPage = {
         url: () => 'https://stalled.example.com/',
         evaluate: () => new Promise(() => {})
@@ -1284,7 +1284,6 @@ test('Chaos #6: openHttpsSocketViaLocalRelay fast-fails corrupt/dropped SOCKS5 &
         ]
     });
 
-    // Put activePage last so reverse probeOrder checks focused activePage first without waiting on stalledBgPage!
     H.activeLocalProcesses.set(transProfId, {
         pid: process.pid,
         closing: false,
@@ -1300,6 +1299,9 @@ test('Chaos #6: openHttpsSocketViaLocalRelay fast-fails corrupt/dropped SOCKS5 &
         assert.equal(toggleRestore.ok, true);
         assert.equal(toggleRestore.mode, 'restored');
         assert.equal(toggleRestore.translatedCount, 4);
+        assert.equal(toggleRestore.pageCount, 1);
+        assert.equal(toggleRestore.failedPageCount, 1);
+        assert.equal(toggleRestore.partial, true);
         assert.equal(mainTexts[0].value, '  Welcome to Fingerprint Studio  ', 'leading/trailing whitespace must be preserved on restore');
         assert.equal(mainTexts[1].value, 'const secret = "Untouched JS";', '<script> text must never be mutated');
         assert.equal(mainTexts[2].value, 'Keep Locked Brand', '.notranslate text must never be mutated');
@@ -1317,6 +1319,7 @@ test('Chaos #6: openHttpsSocketViaLocalRelay fast-fails corrupt/dropped SOCKS5 &
         assert.equal(alreadyZh.ok, true);
         assert.equal(alreadyZh.mode, 'already_zh');
         assert.equal(alreadyZh.translatedCount, 0);
+        assert.equal(alreadyZh.partial, true, 'a failed tab must not be reported as already Chinese');
     } finally {
         H.activeLocalProcesses.delete(transProfId);
     }

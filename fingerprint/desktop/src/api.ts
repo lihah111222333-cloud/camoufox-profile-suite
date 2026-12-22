@@ -867,6 +867,7 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
     name === "cloud_sync_push" ||
     name === "cloud_sync_pull";
   const longRunning =
+    name === "translate_profile_page" ||
     name === "launch" ||
     name === "launch_many" ||
     name === "check_proxy" ||
@@ -1801,7 +1802,7 @@ export const api = {
   translateProfilePage: (
     profileId: string,
     targetLang = "zh-CN",
-  ): Promise<{ ok: boolean; mode: string; translatedCount: number; url?: string }> =>
+  ): Promise<{ ok: boolean; mode: string; translatedCount: number; pageCount?: number; failedPageCount?: number; partial?: boolean }> =>
     cmd("translate_profile_page", { profileId, targetLang }),
   importAccountsBatch: (payload: {
     items: { email: string; password: string; totp: string; proxyLine?: string; name?: string }[];

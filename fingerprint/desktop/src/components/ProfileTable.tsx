@@ -223,13 +223,15 @@ export function ProfileTable({
     setTranslateBadge((prev) => ({ ...prev, [profileId]: isZh ? "⏳ 翻译中" : "⏳ Translating" }));
     try {
       const res = await api.translateProfilePage(profileId, "zh-CN");
-      const doneText = res.mode === "restored"
-        ? (isZh ? "↩ 已还原" : "↩ Restored")
-        : res.mode === "empty"
-          ? (isZh ? "⚠ 无网页" : "⚠ Empty")
-          : res.translatedCount === 0
-            ? (isZh ? "✓ 已是中文" : "✓ Chinese")
-            : (isZh ? "✓ 已译中文" : "✓ Translated");
+      const pages = res.pageCount ?? 1;
+      let doneText = isZh ? "⚠ 未更改" : "⚠ Unchanged";
+      if (res.partial) doneText = isZh ? "⚠ 部分失败" : "⚠ Partial";
+      else if (res.mode === "empty") doneText = isZh ? "⚠ 无网页" : "⚠ Empty";
+      else if (res.mode === "already_zh") doneText = isZh ? "✓ 已是中文" : "✓ Chinese";
+      else if (res.mode === "restored" && res.translatedCount > 0)
+        doneText = isZh ? `↩ 还原${pages}页` : `↩ Restored ${pages}`;
+      else if (res.mode === "translated" && res.translatedCount > 0)
+        doneText = isZh ? `✓ 已译${pages}页` : `✓ Translated ${pages}`;
       setTranslateBadge((prev) => ({ ...prev, [profileId]: doneText }));
     } catch {
       setTranslateBadge((prev) => ({ ...prev, [profileId]: isZh ? "⚠ 失败" : "⚠ Failed" }));
@@ -908,7 +910,7 @@ export function ProfileTable({
                       type="button"
                       className="ghost"
                       disabled={autofillingKey === `${p.id}:translate`}
-                      title={isZh ? "谷歌翻译当前活动标签页为简体中文（再次点击还原原文）" : "Translate active tab to Simplified Chinese via Google Translate (click again to restore)"}
+                      title={isZh ? "使用 Google 翻译本环境所有已打开的网页为简体中文（再点一次还原）" : "Translate all open web tabs in this profile to Simplified Chinese via Google Translate (click again to restore)"}
                       onClick={() => void triggerTranslate(p.id)}
                     >
                       {translateBadge[p.id] || (isZh ? "🌐 译中文" : "🌐 Translate")}

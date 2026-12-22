@@ -38,6 +38,20 @@ test('scoped Studio sync installs only selected runtime files and rejects paths 
         for (const file of ['desktop/server.mjs', 'desktop/browser-hud.py']) {
             assert.deepEqual(fs.readFileSync(path.join(target, file)), fs.readFileSync(file));
         }
+        assert.throws(() => sync('--only=desktop/dist/../vendor'), /runtime manifest/);
+        if (fs.existsSync('desktop/dist/index.html') && fs.existsSync('desktop/dist/assets')) {
+            const previous = path.join(target, 'desktop/dist/assets/previous.js');
+            fs.mkdirSync(path.dirname(previous), { recursive: true });
+            fs.writeFileSync(previous, 'open window');
+            sync('--only=desktop/dist', '--only=desktop/package.json');
+            assert.equal(fs.readFileSync(previous, 'utf8'), 'open window');
+            assert.deepEqual(fs.readdirSync(path.join(target, 'desktop')).sort(), ['browser-hud.py', 'dist', 'package.json', 'server.mjs']);
+            for (const file of ['desktop/dist/index.html', ...fs.readdirSync('desktop/dist/assets').map(f => 'desktop/dist/assets/' + f)]) {
+                if (fs.statSync(file).isFile()) assert.deepEqual(fs.readFileSync(path.join(target, file)), fs.readFileSync(file));
+            }
+        } else {
+            assert.throws(() => sync('--only=desktop/dist'), /Missing Studio UI/);
+        }
     } finally {
         fs.rmSync(target, { recursive: true, force: true });
     }
