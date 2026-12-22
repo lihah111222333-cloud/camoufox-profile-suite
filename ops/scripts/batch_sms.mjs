@@ -631,7 +631,8 @@ function profileOptsForExit(exit) {
   const cc = String((exit && exit.country) || '').trim().toUpperCase();
   const m = cc ? COUNTRY_MATRIX[cc] : null;
   if (!m) return { ...PROFILE_OPTS, ...(cc ? { country: cc } : {}) };
-  return { ...PROFILE_OPTS, country: cc, timezoneId: m.timezone, locale: (Array.isArray(m.languages) && m.languages[0]) ? m.languages[0] : PROFILE_OPTS.locale };
+  // locale 保持 en-US：切 vi-VN 会让 Google 页面变越南语，表单 Next 选择器全部失效
+  return { ...PROFILE_OPTS, country: cc, timezoneId: m.timezone };
 }
 
 /** 用 DPV 机制过一道验证：打开 url → 点 Send SMS → 抓号码正文 → 发短信 */
