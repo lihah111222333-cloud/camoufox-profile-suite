@@ -224,7 +224,7 @@ async function syncDeviceSnapshotToVault(email, deviceId) {
 const N = Number(process.env.BATCH_N || 1);
 const PROXY_PORT = Number(process.env.BATCH_PROXY_PORT || 8888);
 const PROBE_PORT = Number(process.env.BATCH_PROBE_PORT || 8899);
-const { resolveDefaultHeadless, parseHeadlessMode } = await import(ROOT + '/farm/core/env-matrix.js');
+const { resolveDefaultHeadless, parseHeadlessMode, COUNTRY_MATRIX } = await import(ROOT + '/farm/core/env-matrix.js');
 const B_HEADLESS = parseHeadlessMode(process.env.BATCH_B_HEADLESS) ?? resolveDefaultHeadless();
 const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 150000);
 const DELIVERED_CONFIRM_MS = Number(process.env.DELIVERED_CONFIRM_MS || 120000);
@@ -626,6 +626,13 @@ async function gate(name, info = {}) {
 const SIGNUP_WINDOW_W = Number(process.env.SIGNUP_WINDOW_W || 1360);
 const SIGNUP_WINDOW_H = Number(process.env.SIGNUP_WINDOW_H || 900);
 const PROFILE_OPTS = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [SIGNUP_WINDOW_W, SIGNUP_WINDOW_H], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+/** 新 profile 按出口国家给 country/timezoneId/locale，避免 geoip:false 回退 US/纽约（2026-12-23 用户定） */
+function profileOptsForExit(exit) {
+  const cc = String((exit && exit.country) || '').trim().toUpperCase();
+  const m = cc ? COUNTRY_MATRIX[cc] : null;
+  if (!m) return { ...PROFILE_OPTS, ...(cc ? { country: cc } : {}) };
+  return { ...PROFILE_OPTS, country: cc, timezoneId: m.timezone, locale: (Array.isArray(m.languages) && m.languages[0]) ? m.languages[0] : PROFILE_OPTS.locale };
+}
 
 /** 用 DPV 机制过一道验证：打开 url → 点 Send SMS → 抓号码正文 → 发短信 */
 async function pagePath(pa) {
@@ -1347,7 +1354,7 @@ async function runOne(idx, exit) {
       batchId: process.env.SIGNUP_BATCH_ID || '',
     });
     // 新号直接用「按账号推导的稳定 id」建 profile：从建号这一刻起就是固定设备，之后每次打开都复用，不需要再导出 cookie
-    A = (await AP.openAccountBrowser({ email: presetEmail, proxy: proxyOf(exit.entry), options: PROFILE_OPTS, profilesDir: ACCT_STATE_DIR, log: (m) => log('#' + idx + ' ' + m) })).session;
+    A = (await AP.openAccountBrowser({ email: presetEmail, proxy: proxyOf(exit.entry), options: profileOptsForExit(exit), profilesDir: ACCT_STATE_DIR, log: (m) => log('#' + idx + ' ' + m) })).session;
     const pa = await A.getPage();
     await S.assertFingerprintCoherent(pa, { log });
     await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
@@ -1422,7 +1429,7 @@ async function runOne(idx, exit) {
         break;
       }
       if (B) { try { await B.stop(); } catch { /* ignore */ } B = null; }
-      B = await createAndStartProfile('bsmsB' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...PROFILE_OPTS, headless: B_HEADLESS });
+      B = await createAndStartProfile('bsmsB' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...profileOptsForExit(exit), headless: B_HEADLESS });
       const pb = await B.getPage();
       g1 = await passGateBySms(pb, url, { label: cAttempt === 1 ? 'crossflow' : 'crossflow-' + cAttempt, exitIp: ip, pageA: pa, advanceRe: /crossflowverification/, account: presetEmail });
       if (g1.ok) break;

@@ -14,7 +14,27 @@ import { isPhoneBlocked, readPhoneUsage } from './phone-dedupe.mjs';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
-const POOL_COUNTRY = process.env.POOL_COUNTRY || 'VN';
+const POOL_COUNTRY = process.env.POOL_COUNTRY || 'ANY';
+let cachedPoolCountries = null;
+/** 多国家取号（2026-12-23 用户定）：POOL_COUNTRY=ANY 时按可用量取各国；也可写逗号列表 */
+async function resolvePoolCountries() {
+    const raw = String(process.env.POOL_COUNTRY || 'ANY').trim();
+    if (!/^(ANY|ALL|\*)$/i.test(raw)) {
+        const list = raw.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+        if (list.length) return list;
+    }
+    if (cachedPoolCountries) return cachedPoolCountries;
+    try {
+        const j = await edgeJson('GET', '/api/v1/sms/pool/countries', null, 20000);
+        const list = (j && Array.isArray(j.countries) ? j.countries : [])
+            .filter((x) => Number(x.available || 0) > 0)
+            .sort((a, b) => Number(b.available || 0) - Number(a.available || 0))
+            .map((x) => String(x.country || '').toUpperCase())
+            .filter(Boolean);
+        cachedPoolCountries = list.length ? list : ['VN'];
+    } catch { cachedPoolCountries = ['VN']; }
+    return cachedPoolCountries;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let _resolveFarmStateFile = null;
@@ -114,9 +134,10 @@ export async function allocateFreshNumber(log = () => {}) {
     const freshHours = Number(process.env.RECEIVE_FRESH_H || 48) || 48;
     const maxAttempts = Number(process.env.RECEIVE_ALLOC_MAX_ATTEMPTS || 20) || 20;
     const excludePhones = [...new Set([...recoveryPhones(), ...blockedPhoneNumbers()])];
+    const poolCountries = await resolvePoolCountries();
     for (let i = 1; i <= tries; i += 1) {
         const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', {
-            country: POOL_COUNTRY,
+            country: poolCountries[(i - 1) % poolCountries.length],
             ttl_seconds: 900,
             fresh_hours: freshHours,
             exclude_phones: excludePhones,
