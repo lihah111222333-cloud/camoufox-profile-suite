@@ -227,6 +227,7 @@ const PROBE_PORT = Number(process.env.BATCH_PROBE_PORT || 8899);
 const { resolveDefaultHeadless, parseHeadlessMode } = await import(ROOT + '/farm/core/env-matrix.js');
 const B_HEADLESS = parseHeadlessMode(process.env.BATCH_B_HEADLESS) ?? resolveDefaultHeadless();
 const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 150000);
+const DELIVERED_CONFIRM_MS = Number(process.env.DELIVERED_CONFIRM_MS || 120000);
 const MAX_SMS_DEVICES = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2));
 const MAX_QR_ROUNDS = Math.max(1, Number(process.env.VERIFY_MAX_QR_ROUNDS || 5));
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
@@ -774,8 +775,10 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         if (Date.now() >= gateEnd) log('短信暂停等待超时，继续执行');
       }
       // 短信 delivered 只代表 carrier 送达，不等于 Google 接受验证；
-      // 只有页面推进（page-advanced）才算成功。窗口 150 秒，页面未推进就换设备。
-      const deadline = Date.now() + SEND_CONFIRM_MS;
+      // 只有页面推进（page-advanced）才算成功。基础窗口 150 秒；一旦看到 delivered，
+      // 截止时间延长到 delivered 之后 DELIVERED_CONFIRM_MS（默认 120 秒）。
+      let deadline = Date.now() + SEND_CONFIRM_MS;
+      let deliveredExtended = false;
       let st = 'pending';
       let deliveredLogged = false;
       let failMsg = '';
@@ -809,6 +812,14 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         if (t) { st = t.status; failMsg = String(t.result_message || ''); }
         if (st === 'delivered' && !deliveredLogged) {
           deliveredLogged = true;
+          if (!deliveredExtended && DELIVERED_CONFIRM_MS > 0) {
+            deliveredExtended = true;
+            const extended = Date.now() + DELIVERED_CONFIRM_MS;
+            if (extended > deadline) {
+              deadline = extended;
+              log('[' + label + '] ' + sn + ' delivered → 截止延长到 ' + new Date(deadline).toISOString().slice(11, 19) + '（delivered 后再等 ' + Math.round(DELIVERED_CONFIRM_MS / 1000) + ' 秒）');
+            }
+          }
           log('[' + label + '] ' + sn + ' delivered（仅短信送达，继续等 Google 页面推进）');
           recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: 'delivered' });
           // 不在这里增加设备的 verified 成功次数；是否成功只看页面是否推进。

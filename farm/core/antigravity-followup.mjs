@@ -471,6 +471,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       if (!ordered.length) throw new Error('AF 没有可用发信设备');
       const maxDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2) || 2);
       const perDeviceMs = Math.max(10000, Number(process.env.SEND_CONFIRM_MS || 90000) || 90000);
+      const deliveredWaitMs = Math.max(1000, Number(process.env.DELIVERED_CONFIRM_MS || 120000) || 120000);
       let sendDev = null, sentTaskId = '', landed = '', stop = '';
       let sawDelivered = false;
       let quotaRetryUsed = false;
@@ -485,7 +486,8 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
         sendDev = dev;
         sentTaskId = String(rr.data?.task_id || rr.data?.id || '');
         log('AF 短信任务已建 ' + (sentTaskId || '') + '，等待页面推进');
-        const deadline = Date.now() + perDeviceMs;
+        let deadline = Date.now() + perDeviceMs;
+        let deliveredExtended = false;
         let taskStatus = 'pending', delivered = false;
         while (Date.now() < deadline) {
           await page.waitForTimeout(4000);
@@ -498,7 +500,17 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             const t = await D.waitSmsResult(EDGE, sentTaskId, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
             if (t) taskStatus = String(t.status || taskStatus);
             if (taskStatus === 'failed') { log('AF 短信任务失败，换下一台设备'); break; }
-            if (taskStatus === 'delivered') delivered = true;
+            if (taskStatus === 'delivered') {
+              delivered = true;
+              if (!deliveredExtended) {
+                deliveredExtended = true;
+                const extended = Date.now() + deliveredWaitMs;
+                if (extended > deadline) {
+                  deadline = extended;
+                  log('AF 短信 delivered → 截止延长到 ' + new Date(deadline).toISOString().slice(11, 19) + '（delivered 后再等 ' + Math.round(deliveredWaitMs / 1000) + ' 秒）');
+                }
+              }
+            }
           }
         }
           if (landed) break;

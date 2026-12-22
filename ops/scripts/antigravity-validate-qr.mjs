@@ -603,6 +603,7 @@ try {
                 };
                 const maxVerifyDevices = Math.max(1, Number(process.env.SMS_MAX_DEVICES || 2) || 2);
                 const perDeviceMs = Math.max(10000, Number(process.env.SEND_CONFIRM_MS || 90000) || 90000);
+                const deliveredWaitMs = Math.max(1000, Number(process.env.DELIVERED_CONFIRM_MS || 120000) || 120000);
                 let quotaRetryUsed = false;
                 for (let devIdx = 0; devIdx < ordered.length && devIdx < maxVerifyDevices + (quotaRetryUsed ? 1 : 0); devIdx += 1) {
                     const dev = ordered[devIdx];
@@ -620,7 +621,8 @@ try {
                         tracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: tid, phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
                     }
                     log('短信任务已建 ' + tid + '，等待页面推进（同一浏览器，不重开）');
-                    const deadline = Date.now() + perDeviceMs;
+                    let deadline = Date.now() + perDeviceMs;
+                    let deliveredExtended = false;
                     for (let i = 1; Date.now() < deadline && !leaseRevoked; i += 1) {
                         await pa.waitForTimeout(4000);
                         info = await readPage();
@@ -631,6 +633,14 @@ try {
                         if (tid) {
                             const ts = await D.waitSmsResult(EDGE, tid, { timeoutMs: 2000, stepMs: 1000 }).catch(() => null);
                             if (ts && ts.status) taskStatus = String(ts.status);
+                            if (taskStatus === 'delivered' && !deliveredExtended) {
+                                deliveredExtended = true;
+                                const extended = Date.now() + deliveredWaitMs;
+                                if (extended > deadline) {
+                                    deadline = extended;
+                                    log('短信 delivered → 截止延长到 ' + new Date(deadline).toISOString().slice(11, 19) + '（delivered 后再等 ' + Math.round(deliveredWaitMs / 1000) + ' 秒）');
+                                }
+                            }
                             if (taskStatus === 'failed') break;
                         }
                         if (i % 5 === 0) log('等待页面推进... ' + info.path);
