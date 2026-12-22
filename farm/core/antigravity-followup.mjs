@@ -369,13 +369,14 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       }
       const maxUsesAll = Math.max(1, Number(process.env.SMS_MAX_USES || 3) || 3);
       // phone-usage 里 result=device-quota / used-too-many 的设备整体排除（与 validate-qr 的 selectAntigravitySmsDevices 对齐）。
-      const quotaCooldownH = Math.max(1, Number(process.env.SMS_QUOTA_COOLDOWN_H || 24) || 24);
+      const quotaCooldownH = Math.max(1, Number(process.env.SMS_QUOTA_COOLDOWN_H || 72) || 72);
+      const successWindowMs = Math.max(1, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 24) || 24) * 3600 * 1000;
       const quotaCooldownMs = quotaCooldownH * 3600 * 1000;
       const phoneSuccessCount = new Map();
       for (const r of (Array.isArray(phoneRows) ? phoneRows : [])) {
         if (String(r.result || '').toLowerCase() !== 'page-advanced') continue;
         const tsS = Date.parse(r.ts || '');
-        if (Number.isFinite(tsS) && Date.now() - tsS >= quotaCooldownMs) continue;
+        if (Number.isFinite(tsS) && Date.now() - tsS >= successWindowMs) continue;
         for (const k of [r.device, r.device_id, r.deviceId, r.sys_device_uid]) if (k) phoneSuccessCount.set(String(k), (phoneSuccessCount.get(String(k)) || 0) + 1);
       }
       const usageBlockedKeys = new Set();
@@ -406,6 +407,16 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
           if (Number(item.verified || item.page_advanced || 0) >= 2) verifiedKeys.add(k);
         }
       }
+      // 配额冷却 72h：额外拉 72h 窗口的 device-usage，补上 24h 窗口看不到的旧 quota
+      try {
+        const duQ = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + quotaCooldownH + '&limit=1000');
+        for (const item of ((duQ && duQ.items) || [])) {
+          for (const k of [item.device_number, item.sys_device_uid, item.device_id, item.sn].map((v) => String(v || '')).filter(Boolean)) {
+            const lqRaw = Date.parse(String(item.last_quota_at || ''));
+            if (Number(item.quota || 0) > 0 && (!Number.isFinite(lqRaw) || Date.now() - lqRaw < quotaCooldownMs)) quotaKeys.add(k);
+          }
+        }
+      } catch { /* ignore */ }
       for (const x of ((recent && (recent.items || recent.tasks)) || [])) {
         if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badKeys.add(String(x.device_number || x.sys_device_uid || ''));
       }
@@ -435,7 +446,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             if (id && seenEv.has(id)) continue;
             if (id) seenEv.add(id);
             const ts = Date.parse(String(ev.occurred_at || ev.occurredAt || ev.ts || ''));
-            if (Number.isFinite(ts) && ts < Date.now() - quotaCooldownMs) continue;
+            if (Number.isFinite(ts) && ts < Date.now() - successWindowMs) continue;
             const ks = [...new Set([ev.device_id, ev.deviceId, ev.sender_device_id, ev.senderDeviceId, ev.scan_device_sn, ev.scanDeviceSn].map((v) => String(v || '').trim()).filter(Boolean))];
             for (const k of ks) localVerifiedCounts.set(k, (localVerifiedCounts.get(k) || 0) + 1);
           } catch { /* 坏行跳过 */ }

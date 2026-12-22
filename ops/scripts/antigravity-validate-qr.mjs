@@ -138,7 +138,7 @@ function selectAntigravitySmsDevices({
         }
     } catch { /* ignore */ }
 
-    const quotaCooldownH = Math.max(1, Number(env.SMS_QUOTA_COOLDOWN_H || 24) || 24);
+    const quotaCooldownH = Math.max(1, Number(env.SMS_QUOTA_COOLDOWN_H || 72) || 72);
     const quotaCooldownMs = quotaCooldownH * 3600 * 1000;
     const quota7d = new Set();
     const spoolEventsByKey = new Map();
@@ -238,7 +238,7 @@ function selectAntigravitySmsDevices({
     const verifiedCountOf = (x) => {
         const distinctLocal = new Set();
         let maxSrv = 0;
-        const cut = nowMs - Math.max(1, Number(env.SMS_QUOTA_COOLDOWN_H || 24) || 24) * 3600 * 1000;
+        const cut = nowMs - Math.max(1, Number(env.SMS_QUOTA_COOLDOWN_H || 72) || 72) * 3600 * 1000;
         for (const k of devKeysOf(x)) {
             for (const ev of (spoolEventsByKey.get(k) || [])) { if (!(Number.isFinite(ev.tsMs) && ev.tsMs < cut)) distinctLocal.add(ev); }
             for (const ev of (usageEventsByKey.get(k) || [])) { if (!(Number.isFinite(ev.tsMs) && ev.tsMs < cut)) distinctLocal.add(ev); }

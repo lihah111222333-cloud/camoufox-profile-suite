@@ -364,6 +364,23 @@ async function collectRollingExitIpAccountSets({ refreshDeviceUsage = false, now
             }
           }
           log('服务端设备验证用量: ' + serverSmsDeviceUsage.size + ' 个键（窗口 ' + hours + 'h）');
+          const quotaH = Math.max(1, Number(process.env.SMS_QUOTA_COOLDOWN_H || 72) || 72);
+          if (quotaH !== hours) {
+            try {
+              const dq = await curlJson(EDGE + '/api/v1/frontend/device-usage?hours=' + quotaH + '&limit=1000', 20);
+              let qn = 0;
+              for (const item of ((dq && Array.isArray(dq.items)) ? dq.items : [])) {
+                if (Number(item.quota || 0) <= 0) continue;
+                for (const k of [item.device_number, item.sys_device_uid, item.device_id]) {
+                  const kk = String(k || '').trim(); if (!kk) continue;
+                  const prev = serverSmsDeviceUsage.get(kk) || { sent: 0, received: 0, quota: 0, verified: 0, by_flow: [] };
+                  serverSmsDeviceUsage.set(kk, { ...prev, quota: Math.max(Number(prev.quota || 0), Number(item.quota || 0)) });
+                  qn += 1;
+                }
+              }
+              if (qn) log('服务端配额设备（' + quotaH + 'h 窗口）: ' + qn + ' 个键');
+            } catch { /* ignore */ }
+          }
         }
       }
     } catch { /* 追踪接口不可用不阻塞选路 */ }
@@ -404,12 +421,15 @@ async function collectRollingExitIpAccountSets({ refreshDeviceUsage = false, now
               cur[field] = Number(cur[field] || 0) + 1;
               vaultSmsDeviceUsage.set(k, cur);
             };
+            const quotaWinH = Math.max(1, Number(process.env.SMS_QUOTA_COOLDOWN_H || 72) || 72);
+            const quotaCut = nowMs - quotaWinH * 3600 * 1000;
             for (const row of puItems) {
               const ts = Date.parse(row?.occurredAt || row?.occurred_at || row?.ingestedAt || '');
-              if (Number.isFinite(ts) && ts < devCutoff) continue;
               const detail = row?.detail && typeof row.detail === 'object' ? row.detail : {};
               const kind = String(row?.kind || '').trim();
               const resStr = String(detail.result || '').trim();
+              const isQuotaRow = kind === 'quota' || resStr === 'device-quota';
+              if (Number.isFinite(ts) && ts < (isQuotaRow ? quotaCut : devCutoff)) continue;
               const keys = new Set(
                 [row?.deviceId, row?.device_id, detail.device, detail.sn, detail.device_number]
                   .map((v) => String(v || '').trim())
@@ -667,6 +687,8 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   const devWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 24) || 24));
   const devVerifyLimit = Math.max(1, Number(process.env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
   const devCutoff = Date.now() - devWindowHours * 3600 * 1000;
+  const quotaCooldownH = Math.max(1, Number(process.env.SMS_QUOTA_COOLDOWN_H || 72) || 72);
+  const quotaCutoff = Date.now() - quotaCooldownH * 3600 * 1000;
   const badDevs = new Set(), sentDevs = new Set();
   const usageCount = new Map();
   for (const t of (recent?.items || recent?.tasks || [])) {
@@ -690,10 +712,12 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         const inWin = !Number.isFinite(ts) || ts >= devCutoff;
         if (dKey && inWin) {
           if (j.kind === 'send') usageCount.set(dKey, (usageCount.get(dKey) || 0) + 1);
-          if (j.result === 'device-quota' || j.kind === 'quota') quota7d.add(dKey);
           if (j.result === 'page-advanced' || j.result === 'delivered' || j.kind === 'page_advanced') {
             verified7d.set(dKey, (verified7d.get(dKey) || 0) + 1);
           }
+        }
+        if (dKey && (j.result === 'device-quota' || j.kind === 'quota')) {
+          if (!Number.isFinite(ts) || ts >= quotaCutoff) quota7d.add(dKey);
         }
         if (dKey && /smc_unreachable|device_no_sim|not_transmitted/i.test(String(j.result || ''))) {
           const cdH = Number(process.env.SMS_SMC_COOLDOWN_H || 72) || 72;
