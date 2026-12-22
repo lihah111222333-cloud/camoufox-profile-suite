@@ -9109,7 +9109,8 @@ async function sendGoogleTranslateHttpsPost(targetHost, targetPath, bodyBuf, { p
                 path: targetPath,
                 method: 'POST',
                 timeout: timeoutMs,
-                ...(preopenedTls ? { createConnection: () => preopenedTls, agent: false } : {}),
+                // agent:false creates a new Agent that ignores createConnection and dials directly.
+                ...(preopenedTls ? { createConnection: () => preopenedTls } : {}),
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
                     'Content-Length': bodyBuf.length,
@@ -9301,60 +9302,43 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         throw new RpcError(409, '当前窗口处于降级直启模式，不支持页内无痕翻译', 'direct_launch_unsupported');
     }
 
+    // Camoufox can report visible + focused for several tabs at once, including Studio's
+    // local start.html. Never send the dashboard, local files or browser UI to Translate.
     const pages = session.pwContext.pages().filter((p) => {
         try {
-            const u = p.url() || '';
-            return u && !u.startsWith('about:') && !u.startsWith('moz-extension:');
+            return !p.isClosed?.() && /^https?:\/\//i.test(p.url());
         } catch {
             return false;
         }
-    });
-    if (pages.length === 0) {
-        return { ok: true, mode: 'empty', translatedCount: 0 };
-    }
-
-    const webPages = pages.filter((p) => {
+    }).reverse();
+    // Start probes together so stalled tabs share one deadline. Resolve ties in newest-first order.
+    const probes = pages.map(async (candidate) => {
         try {
-            const u = p.url() || '';
-            return !u.startsWith('file:');
-        } catch {
-            return true;
-        }
-    });
-    const probeOrder = webPages.length > 0 ? [...webPages, ...pages.filter((p) => !webPages.includes(p))] : pages;
-    let targetPage = webPages.length > 0 ? webPages[webPages.length - 1] : pages[pages.length - 1];
-    let firstVisibleWebPage = null;
-    let firstVisibleAnyPage = null;
-    for (let i = probeOrder.length - 1; i >= 0; i -= 1) {
-        const candidate = probeOrder[i];
-        try {
-            const stateInfo = await withTranslateStepTimeout(
+            return await withTranslateStepTimeout(
                 candidate.evaluate(() => ({
-                    visible: document.visibilityState === 'visible',
-                    focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false
+                    // Firefox may keep the requested HTTPS URL for an about:neterror document.
+                    visible: document.visibilityState === 'visible' && /^https?:\/\//i.test(document.documentURI),
+                    focused: document.hasFocus()
                 })),
                 1500,
                 'probe-visibility'
             );
-            const isWeb = !(candidate.url() || '').startsWith('file:');
-            if (stateInfo?.visible && stateInfo?.focused) {
-                targetPage = candidate;
-                firstVisibleWebPage = isWeb ? candidate : firstVisibleWebPage;
-                firstVisibleAnyPage = candidate;
-                break;
-            }
-            if (stateInfo?.visible) {
-                if (isWeb && !firstVisibleWebPage) firstVisibleWebPage = candidate;
-                if (!firstVisibleAnyPage) firstVisibleAnyPage = candidate;
-            }
         } catch {
-            // Skip stalled or navigating tabs instead of hanging the entire translation
+            return null;
+        }
+    });
+    let targetPage = null;
+    for (const [i, probe] of probes.entries()) {
+        const info = await probe;
+        if (!info?.visible) continue;
+        targetPage ??= pages[i];
+        if (info.focused) {
+            targetPage = pages[i];
+            break;
         }
     }
-    if (firstVisibleWebPage) {
-        targetPage = firstVisibleWebPage;
-    } else if (firstVisibleAnyPage) {
-        targetPage = firstVisibleAnyPage;
+    if (!targetPage) {
+        return { ok: true, mode: 'empty', translatedCount: 0 };
     }
 
     session.translatedPages ??= new WeakMap();
@@ -9379,17 +9363,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
                     try {
                         if (!f || (typeof f.isDetached === 'function' && f.isDetached())) return false;
                         const u = f.url() || '';
-                        if (f === mainFrameRef) {
-                            return !u.startsWith('about:') && !u.startsWith('moz-extension:');
-                        }
-                        if (!u) return false;
-                        return (
-                            !u.startsWith('about:') &&
-                            !u.startsWith('moz-extension:') &&
-                            !u.startsWith('javascript:') &&
-                            !u.startsWith('data:') &&
-                            !u.startsWith('blob:')
-                        );
+                        return /^https?:\/\//i.test(u);
                     } catch {
                         return false;
                     }
@@ -9407,6 +9381,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         const uniqueForeign = [];
         const seen = new Set();
         let alreadyTranslatedHits = 0;
+        let hasChinese = false;
 
         const isMostlyCjkOrNonTranslatable = (core) => {
             if (!core || core.length < 2 || core.length > 1600) return true;
@@ -9416,7 +9391,9 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
             const letters = core.match(/[\p{L}]/gu) || [];
             if (letters.length === 0) return true;
             const cjk = core.match(/[\p{Script=Han}]/gu) || [];
-            return cjk.length / letters.length >= 0.65;
+            if (cjk.length / letters.length < 0.65) return false;
+            hasChinese = true;
+            return true;
         };
 
         const isElementVisible = (el) => {
@@ -9484,12 +9461,13 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         if (document.body) {
             walkRoot(document.body);
         }
-        return { uniqueForeign, alreadyTranslatedHits };
+        return { uniqueForeign, alreadyTranslatedHits, hasChinese };
     };
 
     const mergedUniqueForeign = [];
     const mergedSeen = new Set();
     let totalAlreadyTranslatedHits = 0;
+    let hasChinese = false;
     const activeFrames = [];
     const scanResults = await Promise.all(
         liveFrames.map(async (frame) => {
@@ -9501,8 +9479,12 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
                     'dom-scan'
                 );
                 return { frame, scan };
-            } catch {
-                // Skip cross-origin / stalled / detached frame
+            } catch (err) {
+                if (isMain) {
+                    if (err?.code === 'translate_page_timeout') throw new RpcError(504, err.message, err.code);
+                    throw new RpcError(409, '未能读取当前网页，请等页面加载完成后重试', 'translate_scan_failed');
+                }
+                // A stalled or detached child frame need not block the main document.
                 return null;
             }
         })
@@ -9510,6 +9492,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     for (const entry of scanResults) {
         if (!entry) continue;
         activeFrames.push(entry.frame);
+        hasChinese ||= entry.scan?.hasChinese === true;
         totalAlreadyTranslatedHits += Number(entry.scan?.alreadyTranslatedHits || 0);
         for (const s of entry.scan?.uniqueForeign || []) {
             if (!mergedSeen.has(s) && mergedUniqueForeign.length < 320) {
@@ -9579,12 +9562,18 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
             })
         );
         const restoredCount = restoreCounts.reduce((acc, n) => acc + n, 0);
+        if (!restoredCount) {
+            throw new RpcError(409, '页面内容已变化，未能还原原文，请重试', 'translate_apply_failed');
+        }
         prevState.active = false;
         return { ok: true, mode: 'restored', translatedCount: restoredCount, url: currentUrl };
     }
 
     const sourceList = mergedUniqueForeign;
     if (sourceList.length === 0) {
+        if (!hasChinese) {
+            throw new RpcError(409, '未找到可翻译的文字，请等页面加载完成后重试', 'translate_no_text');
+        }
         return { ok: true, mode: 'already_zh', translatedCount: 0, url: currentUrl };
     }
 
@@ -9644,6 +9633,13 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         });
     });
 
+    if (forwardPairs.length === 0) {
+        throw new RpcError(502, '翻译服务未返回与原文不同的译文', 'translate_unchanged');
+    }
+    if (currentUrl !== targetPage.url()) {
+        throw new RpcError(409, '页面已跳转，请在新页面重新翻译', 'translate_apply_failed');
+    }
+
     const applyEval = (pairs) => {
         const fwd = new Map(pairs);
         const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'OPTION']);
@@ -9701,6 +9697,9 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         })
     );
     const replacedNodes = applyCounts.reduce((acc, n) => acc + n, 0);
+    if (!replacedNodes) {
+        throw new RpcError(409, '未能将译文写入当前网页，请重试', 'translate_apply_failed');
+    }
 
     session.translatedPages.set(targetPage, {
         url: currentUrl,
@@ -9711,7 +9710,7 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     return {
         ok: true,
         mode: 'translated',
-        translatedCount: replacedNodes || forwardPairs.length,
+        translatedCount: replacedNodes,
         url: currentUrl,
         partial: chunkErrors.length > 0
     };
@@ -29430,6 +29429,7 @@ export const __serverTestHooks = {
     parseMacOsScutilProxyOutput,
     resolveNeutralSystemProxy,
     invalidateNeutralSystemProxyCache,
+    sendGoogleTranslateHttpsPost,
     googleTranslateBatch,
     translateProfileActivePage,
     captureProfilePageDiagnostic,

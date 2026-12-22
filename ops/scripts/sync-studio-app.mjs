@@ -7,6 +7,7 @@ import { linkXfrpcNetd } from '../../fingerprint/desktop/scripts/link-xfrpc-netd
 import { packageAllExtensions } from '../../fingerprint/desktop/scripts/package-extensions.mjs';
 import { ensureStateDirectory } from '../../fingerprint/src/utils/state-paths.js';
 import { installKernelCamera } from '../../camera/kernel/install.mjs';
+import { shellQuote } from './remote-ops.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const _oneUp = path.resolve(__dirname, '..');
@@ -222,6 +223,19 @@ export function syncCameraSourcesFile(srcPath, dstPath, { resetSources = false }
     };
 }
 
+function copyBackendFiles(files) {
+    let copied = 0;
+    for (const rel of files) {
+        const src = path.join(REPO_ROOT, rel);
+        const dst = path.join(APP_SUITE_ROOT, rel);
+        if (syncFileAtomic(src, dst, rel.endsWith('.py') ? 0o755 : null)) {
+            copied += 1;
+            console.log(`Synced: ${rel}`);
+        }
+    }
+    return copied;
+}
+
 async function main() {
 const resetSources = process.argv.includes('--reset-sources');
 
@@ -230,35 +244,55 @@ if (!fs.existsSync(APP_SUITE_ROOT)) {
     process.exit(1);
 }
 
+// A scoped hotfix (e.g. --only=desktop/server.mjs --only=desktop/browser-hud.py)
+// must leave extensions, native assets, UI, camera bindings and live profiles untouched.
+const only = process.argv.slice(2).filter(arg => arg.startsWith('--only=')).map(arg => arg.slice(7));
+const allFiles = collectSyncRelPaths();
+if (process.argv.includes('--only') || only.some(rel => !allFiles.includes(rel))) {
+    throw new Error('Use --only=<relative path> for each file in the Studio runtime manifest');
+}
+if (only.length && (resetSources || process.argv.includes('--build-ui'))) {
+    throw new Error('A scoped runtime sync cannot rebuild UI or reset camera sources');
+}
+const syncFiles = only.length ? [...new Set(only)] : allFiles;
+const remoteOps = path.join(REPO_ROOT, 'ops', 'scripts', 'remote-ops.mjs');
+
 // Optional: trigger remote incremental UI build on TP5 and pull desktop/dist/ before syncing
 if (process.argv.includes('--build-ui')) {
-    const remoteOps = path.join(REPO_ROOT, 'ops', 'scripts', 'remote-ops.mjs');
     execFileSync(process.execPath, [remoteOps, 'build:ui'], { cwd: REPO_ROOT, stdio: 'inherit' });
 }
 
 // 0. Automatically link & compile fresh xfrpc-ios native artifacts & package extensions before syncing
-const skipPrebuild = process.argv.includes('--skip-prebuild') || process.env.CAMOUFOX_SYNC_SKIP_PREBUILD === '1';
+const skipPrebuild = only.length > 0 || process.argv.includes('--skip-prebuild') || process.env.CAMOUFOX_SYNC_SKIP_PREBUILD === '1';
 if (!skipPrebuild) {
     linkXfrpcNetd({ repoRoot: REPO_ROOT });
 }
 const packagedExtensions = skipPrebuild ? [] : packageAllExtensions({ repoRoot: REPO_ROOT });
 
-const syncFiles = collectSyncRelPaths();
-const syncFileSet = new Set(syncFiles);
+const syncFileSet = new Set(allFiles);
 const missingDesktopModules = REQUIRED_DESKTOP_MODULES.filter((rel) => !syncFileSet.has(rel));
 if (missingDesktopModules.length > 0) {
     console.error(`Missing required desktop runtime module(s) for Studio sync: ${missingDesktopModules.join(', ')}`);
     process.exit(1);
 }
 
-// 1. Validate syntax in source workspace first so broken code never gets synced
+// 1. Run the syntax gate in the incremental TP5 workspace before any writes to the app.
+const checks = [];
 for (const rel of syncFiles) {
-    const src = path.join(REPO_ROOT, rel);
     if (/\.(?:m?js|cjs)$/i.test(rel)) {
-        execFileSync(process.execPath, ['--check', src], { stdio: 'inherit' });
+        checks.push(`node --check ${shellQuote(rel)}`);
     } else if (/\.py$/i.test(rel)) {
-        execFileSync('python3', ['-m', 'py_compile', src], { stdio: 'inherit' });
+        checks.push(`python3 -m py_compile ${shellQuote(rel)}`);
     }
+}
+if (checks.length) {
+    execFileSync(process.execPath, [remoteOps, 'exec', '--ensure-deps', 'none', '--', checks.join(' && ')],
+        { cwd: REPO_ROOT, stdio: 'inherit' });
+}
+if (only.length) {
+    const copied = copyBackendFiles(syncFiles);
+    await triggerRunningBridgeReload(copied > 0, 0);
+    return;
 }
 
 // 2. Sync native xfrpc-ios vendor artifacts, extensions & built frontend dist first (before triggering JS watcher)
@@ -457,16 +491,7 @@ function syncProfileExtensions() {
 const profileExtCount = syncProfileExtensions();
 
 // 4. Copy backend JS/MJS/PY atomically via temp file + rename so watchers trigger clean restart
-let copiedCount = 0;
-for (const rel of syncFiles) {
-    const src = path.join(REPO_ROOT, rel);
-    const dst = path.join(APP_SUITE_ROOT, rel);
-    const mode = rel.endsWith('.py') ? 0o755 : null;
-    if (syncFileAtomic(src, dst, mode)) {
-        copiedCount += 1;
-        console.log(`Synced: ${rel}`);
-    }
-}
+const copiedCount = copyBackendFiles(syncFiles);
 
 console.log(
     `Sync complete (${copiedCount}/${syncFiles.length} backend file(s), ${assetCopiedCount} native/dist asset(s), ${profileExtCount} profile(s) updated in ${APP_SUITE_ROOT}).`
@@ -597,14 +622,13 @@ async function waitForBridgeRestart(port, oldPid, timeoutMs = 15_000) {
     return { ok: false };
 }
 
-async function triggerRunningBridgeReload() {
+async function triggerRunningBridgeReload(runtimeChanged, distCopiedCount) {
     const skipRestart = process.argv.includes('--no-restart') || process.env.CAMOUFOX_SYNC_NO_RESTART === '1';
     if (skipRestart) return;
 
     const wantHotReload = process.argv.includes('--hot-reload');
     const wantForceRestart = process.argv.includes('--force-restart');
     const wantExplicitRestart = process.argv.includes('--restart') || wantHotReload || wantForceRestart;
-    const runtimeChanged = copiedCount > 0 || runtimeAssetCopiedCount > 0;
 
     const bridges = await discoverRunningStudioBridges(APP_SUITE_ROOT);
     if (bridges.length === 0) {
@@ -691,7 +715,7 @@ if (!sourcesSyncRes.preserved) {
     process.exit(1);
 }
 
-await triggerRunningBridgeReload();
+await triggerRunningBridgeReload(copiedCount > 0 || runtimeAssetCopiedCount > 0, distCopiedCount);
 }
 
 const isDirectEntry = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

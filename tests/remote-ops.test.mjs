@@ -24,6 +24,25 @@ test('shouldExecuteDirectly delegates on local macOS and executes locally on Lin
     assert.equal(shouldExecuteDirectly({}, 'linux'), true);
 });
 
+test('scoped Studio sync installs only selected runtime files and rejects paths outside the manifest', () => {
+    const target = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-scoped-sync-'));
+    const sync = (...args) => execFileSync(process.execPath, [
+        'ops/scripts/sync-studio-app.mjs', '--no-restart', ...args
+    ], { env: { ...process.env, CAMOUFOX_STUDIO_APP_SUITE: target }, stdio: 'pipe' });
+    try {
+        assert.throws(() => sync('--only=desktop/server.mjs', '--only=../outside.mjs'), /runtime manifest/);
+        assert.deepEqual(fs.readdirSync(target), []);
+        sync('--only=desktop/server.mjs', '--only=desktop/browser-hud.py');
+        assert.deepEqual(fs.readdirSync(target), ['desktop']);
+        assert.deepEqual(fs.readdirSync(path.join(target, 'desktop')).sort(), ['browser-hud.py', 'server.mjs']);
+        for (const file of ['desktop/server.mjs', 'desktop/browser-hud.py']) {
+            assert.deepEqual(fs.readFileSync(path.join(target, file)), fs.readFileSync(file));
+        }
+    } finally {
+        fs.rmSync(target, { recursive: true, force: true });
+    }
+});
+
 test('buildRsyncPushArgs excludes local artifacts/secrets and includes .env.example before .env.*', () => {
     const args = buildRsyncPushArgs({
         repoRoot: '/tmp/fake-repo',

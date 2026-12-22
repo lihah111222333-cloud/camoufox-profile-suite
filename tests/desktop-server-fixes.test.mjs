@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 
 // Isolate state/profile directories to a temporary workspace before importing desktop/server.mjs
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-server-fixes-'));
@@ -723,6 +726,12 @@ end = src.index("class DraggableHudView")
 ns = {"json": json, "os": __import__("os"), "sys": sys}
 exec(src[start:end], ns)
 fn = ns["extract_finish_payload"]
+translate_label = ns["translate_result_label"]
+assert translate_label({"ok": True, "result": {"mode": "already_zh", "translatedCount": 0}}) == "✓ 已是中文"
+assert translate_label({"ok": True, "result": {"mode": "translated", "translatedCount": 0}}).startswith("⚠")
+assert translate_label({"ok": False, "code": "translate_no_text"}) == "⚠ 无可译文字"
+assert translate_label({"ok": False, "code": "translate_scan_failed"}) == "⚠ 读取失败"
+assert translate_label({"ok": False, "code": "translate_apply_failed"}) == "⚠ 写入失败"
 class FakeNSDict:
     def __init__(self, d): self._d = d
     def objectForKey_(self, k): return self._d.get(k)
@@ -813,7 +822,7 @@ test('P0 #18: Neutral system proxy parsing (scutil --proxy + env) and empty/sand
         async evaluate(fn) {
             const src = Function.prototype.toString.call(fn);
             if (src.includes('visibilityState')) return { visible: true, focused: true };
-            return { uniqueForeign: [], alreadyTranslatedHits: 0 };
+            return { uniqueForeign: [], alreadyTranslatedHits: 0, hasChinese: true };
         }
     };
     const fakePage = {
@@ -845,4 +854,140 @@ test('P0 #18: Neutral system proxy parsing (scutil --proxy + env) and empty/sand
     } finally {
         H.activeLocalProcesses.delete(profId);
     }
+});
+
+test('Translate uses the preconnected socket for the actual POST', async (t) => {
+    const endpoint = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => res.end(JSON.stringify([req.method, req.url, body])));
+    });
+    await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+    // Stand in for the stream after CONNECT + TLS. A new HTTPS agent must never dial out.
+    const socket = net.connect(endpoint.address().port, '127.0.0.1');
+    t.after(() => { socket.destroy(); endpoint.close(); });
+    t.mock.method(https.Agent.prototype, 'createConnection', () => {
+        throw new Error('Translation opened a second socket instead of using the tunnel');
+    });
+    const raw = await H.sendGoogleTranslateHttpsPost('example.invalid', '/translate', Buffer.from('q=Hello'), {
+        preopenedTls: socket, timeoutMs: 1500
+    });
+    assert.deepEqual(JSON.parse(raw), ['POST', '/translate', 'q=Hello']);
+});
+
+function translationFixture(t, pages) {
+    const profileId = 'translation-fixture';
+    const session = { pwContext: { pages: () => pages } };
+    H.activeLocalProcesses.set(profileId, session);
+    t.after(() => H.activeLocalProcesses.delete(profileId));
+    return { session, translate: () => H.translateProfileActivePage({}, { profileId }) };
+}
+
+function mockTranslationEndpoint(t, translate) {
+    const oldProxy = process.env.CAMOUFOX_TRANSLATE_PROXY;
+    process.env.CAMOUFOX_TRANSLATE_PROXY = 'direct';
+    t.after(() => {
+        if (oldProxy === undefined) delete process.env.CAMOUFOX_TRANSLATE_PROXY;
+        else process.env.CAMOUFOX_TRANSLATE_PROXY = oldProxy;
+    });
+    t.mock.method(https, 'request', (opts, onResponse) => {
+        assert.equal(opts.hostname, 'translate.googleapis.com');
+        return {
+            on() {},
+            end(body) {
+                const texts = new URLSearchParams(body.toString()).getAll('q');
+                const result = translate(texts);
+                const response = Readable.from([Buffer.from(JSON.stringify(result))]);
+                response.statusCode = 200;
+                onResponse(response);
+            }
+        };
+    });
+}
+
+test('Translate ignores the local dashboard even if every tab reports visible and focused', async (t) => {
+    const scanned = [];
+    const tab = (url, focused = true, visible = true) => ({
+        url: () => url,
+        async evaluate(fn) {
+            if (fn.toString().includes('visibilityState')) return { visible, focused };
+            scanned.push(url);
+            return { uniqueForeign: [], alreadyTranslatedHits: 0, hasChinese: true };
+        }
+    });
+    const dashboard = tab('file:///fixture/start.html');
+    const gemini = tab('https://gemini.google.com/app');
+    const pages = [dashboard, tab('about:neterror'), tab('https://older.example/'), gemini];
+    const { translate } = translationFixture(t, pages);
+    assert.equal((await translate()).url, gemini.url());
+    pages.push(tab('https://hidden.example/', false, false), tab('https://unfocused.example/', false));
+    assert.equal((await translate()).url, gemini.url());
+    pages.splice(1);
+    assert.equal((await translate()).mode, 'empty');
+    assert.deepEqual(scanned, [gemini.url(), gemini.url()]);
+});
+
+test('Translate distinguishes failed scans, no text, no translation and zero DOM replacements', async (t) => {
+    let scan;
+    const page = {
+        url: () => 'https://example.test/',
+        async evaluate(fn, pairs) {
+            if (fn.toString().includes('visibilityState')) return { visible: true, focused: true };
+            if (pairs.length) return 0;
+            if (!scan) throw new Error('Execution context destroyed');
+            return scan;
+        }
+    };
+    const { session, translate } = translationFixture(t, [page]);
+    let response = 'Hello';
+    mockTranslationEndpoint(t, () => [[response, 'en']]);
+    await assert.rejects(translate, { code: 'translate_scan_failed' });
+    scan = { uniqueForeign: [], hasChinese: false };
+    await assert.rejects(translate, { code: 'translate_no_text' });
+    scan.uniqueForeign = ['Hello'];
+    await assert.rejects(translate, { code: 'translate_unchanged' });
+    response = '你好';
+    await assert.rejects(translate, { code: 'translate_apply_failed' });
+    assert.equal(session.translatedPages.get(page), undefined);
+});
+
+test('Camoufox translates and restores the English page alongside a Chinese start tab', {
+    skip: !process.env.CAMOUFOX_UI_TEST_EXECUTABLE && 'Set CAMOUFOX_UI_TEST_EXECUTABLE on tp5'
+}, async (t) => {
+    const { firefox } = await import('playwright-core');
+    const browser = await firefox.launch({ executablePath: process.env.CAMOUFOX_UI_TEST_EXECUTABLE, headless: true });
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const start = await context.newPage();
+    const startFile = path.join(tmpRoot, 'start.html');
+    fs.writeFileSync(startFile, '<meta charset="utf-8"><h1>环境信息</h1>');
+    await start.goto(pathToFileURL(startFile).href);
+    await context.newPage();
+    const page = await context.newPage();
+    await page.route('**/*', route => route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: '<meta name="google" content="notranslate"><h1>Let’s get started</h1><button>Use Gemini</button>' +
+            '<div contenteditable="true">Private draft</div><span class="notranslate">Keep this</span>'
+    }));
+    await page.goto('https://gemini.google.com/app');
+    await page.bringToFront();
+    const requested = [];
+    mockTranslationEndpoint(t, texts => {
+        requested.push(...texts);
+        return texts.map(text => [text === 'Use Gemini' ? '使用 Gemini' : '开始使用', 'en']);
+    });
+    const { translate } = translationFixture(t, context.pages());
+    const result = await translate();
+    assert.equal(result.mode, 'translated');
+    assert.equal(result.translatedCount, 2);
+    assert.equal(await page.locator('h1').innerText(), '开始使用');
+    assert.equal(await page.locator('button').innerText(), '使用 Gemini');
+    assert.equal(await start.locator('h1').innerText(), '环境信息');
+    assert.equal((await translate()).mode, 'restored');
+    assert.equal(await page.locator('h1').innerText(), 'Let’s get started');
+    await page.setContent('<h1>这里已经是中文</h1>');
+    assert.equal((await translate()).mode, 'already_zh');
+    await page.setContent('<div contenteditable="true">Private draft</div>');
+    await assert.rejects(translate, { code: 'translate_no_text' });
+    assert.deepEqual(requested, ['Let’s get started', 'Use Gemini']);
 });

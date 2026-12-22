@@ -243,6 +243,10 @@ def translate_result_label(res_json: dict) -> str:
             "translate_timeout": "⚠ 翻译超时",
             "translate_proxy_error": "⚠ 代理异常",
             "translate_page_timeout": "⚠ 页面无响应",
+            "translate_scan_failed": "⚠ 读取失败",
+            "translate_no_text": "⚠ 无可译文字",
+            "translate_unchanged": "⚠ 译文未变",
+            "translate_apply_failed": "⚠ 写入失败",
         }
         if code in by_code:
             return by_code[code]
@@ -254,14 +258,16 @@ def translate_result_label(res_json: dict) -> str:
     result = result if isinstance(result, dict) else {}
     mode = str(result.get("mode") or "")
     count = int(result.get("translatedCount") or 0)
-    if mode == "restored":
-        return "↩ 已还原"
     if mode == "opened_tab":
         return "✓ 谷歌翻译"
     if mode == "empty":
         return "⚠ 无网页"
-    if mode == "already_zh" or count == 0:
+    if mode == "already_zh":
         return "✓ 已是中文"
+    if count <= 0:
+        return "⚠ 未更改"
+    if mode == "restored":
+        return "↩ 已还原"
     return "✓ 已译中文"
 
 
