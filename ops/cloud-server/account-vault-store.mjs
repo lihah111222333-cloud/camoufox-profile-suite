@@ -3,7 +3,9 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -202,7 +204,150 @@ function parseProxyUsernameCountryHint(rawUsername) {
     return null;
 }
 
-function inferGeoHintForAutoDevice(acctRow, grantRow = null, proxyGeoHint = null) {
+const VAULT_TZ_OWNING_COUNTRY = Object.freeze({
+    'America/New_York': 'US', 'America/Chicago': 'US', 'America/Denver': 'US', 'America/Los_Angeles': 'US',
+    'America/Phoenix': 'US', 'America/Anchorage': 'US', 'Pacific/Honolulu': 'US',
+    'America/Toronto': 'CA', 'America/Vancouver': 'CA', 'America/Sao_Paulo': 'BR', 'America/Mexico_City': 'MX',
+    'Asia/Tokyo': 'JP', 'Asia/Seoul': 'KR', 'Asia/Shanghai': 'CN', 'Asia/Taipei': 'TW', 'Asia/Hong_Kong': 'HK',
+    'Asia/Singapore': 'SG', 'Asia/Kuala_Lumpur': 'MY', 'Asia/Bangkok': 'TH',
+    'Asia/Ho_Chi_Minh': 'VN', 'Asia/Saigon': 'VN', 'Asia/Phnom_Penh': 'KH', 'Asia/Vientiane': 'LA',
+    'Asia/Yangon': 'MM', 'Asia/Jakarta': 'ID', 'Asia/Manila': 'PH', 'Asia/Kolkata': 'IN', 'Asia/Calcutta': 'IN',
+    'Asia/Dubai': 'AE', 'Asia/Riyadh': 'SA', 'Asia/Jerusalem': 'IL',
+    'Europe/London': 'GB', 'Europe/Dublin': 'IE', 'Europe/Berlin': 'DE', 'Europe/Vienna': 'AT',
+    'Europe/Zurich': 'CH', 'Europe/Paris': 'FR', 'Europe/Brussels': 'BE', 'Europe/Amsterdam': 'NL',
+    'Europe/Madrid': 'ES', 'Europe/Lisbon': 'PT', 'Europe/Rome': 'IT', 'Europe/Warsaw': 'PL',
+    'Europe/Moscow': 'RU', 'Europe/Istanbul': 'TR', 'Europe/Kyiv': 'UA', 'Europe/Kiev': 'UA',
+    'Australia/Sydney': 'AU', 'Australia/Melbourne': 'AU', 'Pacific/Auckland': 'NZ'
+});
+
+function isPublicRoutableIpv4(ipStr) {
+    const clean = String(ipStr || '').trim();
+    if (net.isIP(clean) !== 4) return false;
+    const parts = clean.split('.').map((n) => Number(n));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // RFC 6598 CGNAT
+    if (a === 169 && b === 254) return false; // link-local
+    if (a === 172 && b >= 16 && b <= 31) return false; // RFC 1918
+    if (a === 192 && b === 168) return false; // RFC 1918
+    if (a === 192 && b === 0 && c === 2) return false; // TEST-NET-1
+    if (a === 198 && (b === 18 || b === 19)) return false; // benchmark
+    if (a === 198 && b === 51 && c === 100) return false; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return false; // TEST-NET-3
+    return true;
+}
+
+export function extractIpv4FromExitHint(...candidates) {
+    for (const raw of candidates) {
+        if (!raw) continue;
+        const s = String(raw).trim();
+        if (!s) continue;
+        if (isPublicRoutableIpv4(s)) return s;
+        // Extract embedded IPv4 from exit_sn such as "socks-103.156.4.101" or proxy URLs
+        const m = /(?:^|[^0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?:$|[^0-9.])/.exec(s);
+        if (m && m[1] && isPublicRoutableIpv4(m[1])) {
+            return m[1];
+        }
+    }
+    return null;
+}
+
+let _cachedVaultMmdbReaderPromise = null;
+async function getVaultOfflineMmdbReader() {
+    if (_cachedVaultMmdbReaderPromise) return _cachedVaultMmdbReaderPromise;
+    _cachedVaultMmdbReaderPromise = (async () => {
+        try {
+            const candidatePaths = [];
+            if (process.env.CAMOUFOX_GEOIP_MMDB_PATH && fs.existsSync(process.env.CAMOUFOX_GEOIP_MMDB_PATH)) {
+                candidatePaths.push(path.resolve(process.env.CAMOUFOX_GEOIP_MMDB_PATH));
+            }
+            const home = os.homedir();
+            const candidateDirs = [
+                process.env.CAMOUFOX_GEOIP_MMDB_DIR ? path.resolve(process.env.CAMOUFOX_GEOIP_MMDB_DIR) : null,
+                home ? path.join(home, '.cache', 'camoufox', 'geoip', 'mmdb') : null,
+                home ? path.join(home, 'Library', 'Caches', 'camoufox', 'geoip', 'mmdb') : null,
+                path.resolve(__storeDirname, '../.cache/camoufox/geoip/mmdb'),
+                path.resolve(__storeDirname, '../browser-home/.cache/camoufox/geoip/mmdb'),
+                path.resolve(__storeDirname, '../../runtime/camoufox/geoip/mmdb'),
+                '/root/.cache/camoufox/geoip/mmdb'
+            ].filter(Boolean);
+            for (const dir of candidateDirs) {
+                try {
+                    if (!fs.existsSync(dir)) continue;
+                    for (const f of fs.readdirSync(dir)) {
+                        if (f.endsWith('.mmdb')) candidatePaths.push(path.join(dir, f));
+                    }
+                } catch {
+                    // ignore inaccessible directory (e.g. non-root systemd service)
+                }
+            }
+            if (candidatePaths.length === 0) return null;
+            let maxmindMod = null;
+            try {
+                maxmindMod = await import('maxmind');
+            } catch {
+                try {
+                    const req = createRequire(import.meta.url);
+                    const searchBases = [
+                        __storeDirname,
+                        path.resolve(__storeDirname, '../../fingerprint/desktop'),
+                        path.resolve(__storeDirname, '../desktop')
+                    ];
+                    for (const base of searchBases) {
+                        try {
+                            const resolved = req.resolve('maxmind', { paths: [base] });
+                            maxmindMod = await import(pathToFileURL(resolved).href);
+                            if (maxmindMod) break;
+                        } catch {
+                            // try next base
+                        }
+                    }
+                } catch {
+                    return null;
+                }
+            }
+            const ReaderCtor = maxmindMod?.Reader || maxmindMod?.default?.Reader;
+            if (!ReaderCtor) return null;
+            for (const mmdbPath of candidatePaths) {
+                try {
+                    const buf = fs.readFileSync(mmdbPath);
+                    if (buf && buf.length > 0) {
+                        return new ReaderCtor(buf);
+                    }
+                } catch {
+                    // try next candidate
+                }
+            }
+            return null;
+        } catch {
+            return null;
+        }
+    })();
+    return _cachedVaultMmdbReaderPromise;
+}
+
+export async function lookupIpGeoInVaultMmdb(ip) {
+    const cleanIp = String(ip || '').trim();
+    if (!isPublicRoutableIpv4(cleanIp)) return null;
+    try {
+        const reader = await getVaultOfflineMmdbReader();
+        if (!reader) return null;
+        const rec = reader.get(cleanIp);
+        if (!rec) return null;
+        const rawCountry = rec?.country?.iso_code || rec?.registered_country?.iso_code || null;
+        const country = rawCountry && /^[A-Za-z]{2}$/.test(String(rawCountry).trim())
+            ? String(rawCountry).trim().toUpperCase()
+            : null;
+        const timezone = rec?.location?.time_zone ? String(rec.location.time_zone).trim() : null;
+        const city = rec?.city?.names?.en ? String(rec.city.names.en).trim() : null;
+        return { ip: cleanIp, country, timezone, city };
+    } catch {
+        return null;
+    }
+}
+
+export function inferGeoHintForAutoDevice(acctRow, grantRow = null, proxyGeoHint = null, mmdbGeo = null) {
     const normCc = (raw) => {
         const c = String(raw || '').trim().toUpperCase();
         return /^[A-Z]{2}$/.test(c) ? c : null;
@@ -215,13 +360,22 @@ function inferGeoHintForAutoDevice(acctRow, grantRow = null, proxyGeoHint = null
         || normCc(probe?.country)
         || parseProxyUsernameCountryHint(proxyGeoHint?.username || meta?.usernamePreview)
         || normCc(acctRow?.exit_country)
+        || normCc(mmdbGeo?.country)
         || 'US';
-    const timezone = pickNonEmptyString(
-        proxyGeoHint?.timezone ?? proxyGeoHint?.timeZone ?? probe?.timezone,
+    let timezone = pickNonEmptyString(
+        proxyGeoHint?.timezone ?? proxyGeoHint?.timeZone ?? probe?.timezone ?? mmdbGeo?.timezone,
         null
     );
+    if (
+        timezone
+        && country
+        && VAULT_TZ_OWNING_COUNTRY[timezone]
+        && VAULT_TZ_OWNING_COUNTRY[timezone] !== country
+    ) {
+        timezone = FALLBACK_COUNTRY_TIMEZONES[country]?.timezone || null;
+    }
     const city = pickNonEmptyString(
-        proxyGeoHint?.city ?? probe?.city ?? acctRow?.exit_city,
+        proxyGeoHint?.city ?? probe?.city ?? acctRow?.exit_city ?? mmdbGeo?.city,
         null
     );
     return { country, timezone, city };
@@ -6239,7 +6393,18 @@ export function createAccountVaultStore({
             );
             effectiveGrantRow = gRows[0] || null;
         }
-        const geoHint = inferGeoHintForAutoDevice(acctRow, effectiveGrantRow, proxyGeoHint);
+        const grantMeta = (effectiveGrantRow?.proxy_override_meta_json && typeof effectiveGrantRow.proxy_override_meta_json === 'object')
+            ? effectiveGrantRow.proxy_override_meta_json
+            : null;
+        const candidateExitIp = extractIpv4FromExitHint(
+            proxyGeoHint?.ip,
+            grantMeta?.lastProbe?.ip,
+            acctRow?.exit_ip,
+            acctRow?.exit_sn,
+            grantMeta?.host
+        );
+        const mmdbGeo = candidateExitIp ? await lookupIpGeoInVaultMmdb(candidateExitIp) : null;
+        const geoHint = inferGeoHintForAutoDevice(acctRow, effectiveGrantRow, proxyGeoHint, mmdbGeo);
 
         const rawSpec = await buildAutoProvisionedVaultProfileSpec({
             deviceId: candidateDeviceId,

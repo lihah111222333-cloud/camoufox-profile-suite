@@ -75,6 +75,29 @@ test('Studio admin home lists user-created profiles without enabling local actio
         const { method, params } = req.postDataJSON();
         calls.push(method);
         if (method === 'cloud_sync_list_cloud' && !params.adminWorkspace) errors.push('Wrong workspace');
+        if (method === 'cloud_sync_pull') {
+            if (!params.adminWorkspace || params.mode !== 'upsert' || params.profileIds?.[0] !== 'p2') {
+                errors.push(`Unexpected pull params: ${JSON.stringify(params)}`);
+            }
+            profiles.push({ ...local, id: 'p2', name: 'Synced copy' });
+            return route.fulfill({
+                json: {
+                    ok: true,
+                    result: {
+                        ok: true,
+                        results: [{
+                            profileId: 'p2',
+                            profileName: 'Synced copy',
+                            ok: true,
+                            action: 'created',
+                            wireBytes: 2048,
+                            rawBytes: 8192,
+                            savedPct: 75
+                        }]
+                    }
+                }
+            });
+        }
         if (method === 'cloud_sync_list_cloud' && unavailable) {
             return route.fulfill({ status: 403, json: { ok: false, message: 'Forbidden' } });
         }
@@ -96,7 +119,7 @@ test('Studio admin home lists user-created profiles without enabling local actio
     assert.match(await remote.innerText(), /设备占用中/);
     assert.match(await page.locator('.head').innerText(), /2 个环境/);
     assert.equal(await remote.locator('input').count(), 0);
-    assert.deepEqual(await remote.locator('button').allTextContents(), ['云端控制台']);
+    assert.deepEqual(await remote.locator('button').allTextContents(), ['⬇ 同步到本地', '云端控制台']);
     const selectAll = page.locator('.grid thead input');
     await selectAll.check();
     assert.equal(await rows.locator('input:checked').count(), 1);
@@ -122,11 +145,12 @@ test('Studio admin home lists user-created profiles without enabling local actio
     unavailable = false;
     await page.getByRole('button', { name: '重试', exact: true }).click();
     await remote.waitFor();
-    profiles.push({ ...local, id: 'p2', name: 'Synced copy' });
-    await page.locator('.toolbar [aria-label="刷新"]').click();
+    assert.ok(!calls.some(m => ['cloud_sync_pull', 'cloud_sync_push', 'cloud_local_pull', 'launch', 'save_profile'].includes(m)));
+    await remote.getByRole('button', { name: '⬇ 同步到本地', exact: true }).click();
     await rows.filter({ hasText: 'Synced copy' }).waitFor();
     assert.equal(await remote.count(), 0);
     assert.equal(await rows.count(), 2);
-    assert.ok(!calls.some(m => ['cloud_sync_pull', 'cloud_sync_push', 'cloud_local_pull', 'launch', 'save_profile'].includes(m)));
+    assert.ok(calls.includes('cloud_sync_pull'));
+    assert.ok(!calls.some(m => ['cloud_sync_push', 'cloud_local_pull', 'launch', 'save_profile'].includes(m)));
     assert.deepEqual(errors, []);
 });

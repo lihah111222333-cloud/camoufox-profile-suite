@@ -13,7 +13,7 @@ import { LocalProfileDisplay } from "./components/LocalProfileDisplay";
 import { canManage, deletionPrompt, latestLocalRefresh, localCommitNotice, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
 import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
-import { adminCloudScope, cloudOnlyProfiles, filterProfiles, isProfileActive } from "./profileList";
+import { adminCloudScope, cloudOnlyProfiles, filterProfiles, isProfileActive, type CloudProfileRow } from "./profileList";
 import { useAdminCloudProfiles } from "./useAdminCloudProfiles";
 import { Sidebar, type View } from "./components/Sidebar";
 import { IconButton } from "./components/Icon";
@@ -111,6 +111,7 @@ export function App() {
   // first), and holding every button in the list for that long read as the
   // application having frozen -- "the Open button does not press", 27.09.2026.
   const [launching, setLaunching] = useState<Set<string>>(new Set());
+  const [pullingCloudIds, setPullingCloudIds] = useState<Set<string>>(new Set());
   // Pending geo-mismatch confirmation before launching a profile whose pinned
   // timezone contradicts the bound proxy exit (convert to follow exit vs open as-is).
   const [geoLaunchConfirm, setGeoLaunchConfirm] = useState<{
@@ -1156,6 +1157,58 @@ export function App() {
       setLaunching((prev) => {
         const next = new Set(prev);
         next.delete(profile.id);
+        return next;
+      });
+    }
+  };
+
+  const pullCloudProfileNow = async (cloudProfile: CloudProfileRow) => {
+    if (pullingCloudIds.has(cloudProfile.id)) return;
+    const label = cloudProfile.name || cloudProfile.id;
+    setPullingCloudIds((prev) => new Set(prev).add(cloudProfile.id));
+    setError(null);
+    setNotice({
+      text: isZh
+        ? `正在将云端环境「${label}」Zstd 压缩下载并同步到本地…`
+        : `Downloading and syncing cloud profile "${label}" to local…`,
+      forProfile: null,
+    });
+    try {
+      const res = await api.cloudSyncPull([cloudProfile.id], "upsert", null, { adminWorkspace: true });
+      const item = res.results?.[0];
+      if (!res.ok || !item?.ok) {
+        throw new Error(item?.error || (isZh ? "下载同步到本地失败" : "Failed to sync cloud profile to local"));
+      }
+      const wire = typeof item.wireBytes === "number" && item.wireBytes > 0
+        ? item.wireBytes
+        : typeof item.compressedBytes === "number" && item.compressedBytes > 0
+          ? item.compressedBytes
+          : (item.dataBytes ?? 0);
+      const sizeLabel = wire > 0
+        ? wire < 1024
+          ? `${wire} B`
+          : wire < 1024 * 1024
+            ? `${(wire / 1024).toFixed(1)} KB`
+            : `${(wire / (1024 * 1024)).toFixed(2)} MB`
+        : (isZh ? "仅配置" : "config only");
+      const savedTag = typeof item.savedPct === "number" && item.savedPct > 0
+        ? (isZh ? `，省 ${Math.round(item.savedPct)}%` : `, -${Math.round(item.savedPct)}%`)
+        : "";
+      await Promise.all([load(), refreshProfiles(undefined, true)]);
+      cloud.refresh();
+      setNotice({
+        text: isZh
+          ? `✅ 已将云端环境「${item.profileName || label}」同步到本地（${sizeLabel}${savedTag}）。`
+          : `✅ Synced cloud profile "${item.profileName || label}" to local (${sizeLabel}${savedTag}).`,
+        forProfile: item.profileId || cloudProfile.id,
+      });
+    } catch (e) {
+      setNotice(null);
+      setError(say(e));
+    } finally {
+      setPullingCloudIds((prev) => {
+        const next = new Set(prev);
+        next.delete(cloudProfile.id);
         return next;
       });
     }
@@ -2872,6 +2925,8 @@ export function App() {
               profiles={shown}
               cloudProfiles={shownCloud}
               onCloudConsole={() => setView("cloudConsole")}
+              onPullCloudProfile={(p) => void pullCloudProfileNow(p)}
+              pullingCloudIds={pullingCloudIds}
               allProfiles={profiles}
               showProject={active === null}
               selected={selected}

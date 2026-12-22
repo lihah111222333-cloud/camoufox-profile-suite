@@ -1567,6 +1567,29 @@ export function buildAcceptLanguageHeader(languages) {
     return header;
 }
 
+const TIMEZONE_OWNING_COUNTRIES = (() => {
+    const map = new Map();
+    const add = (tz, cc) => {
+        if (!tz || !cc) return;
+        let set = map.get(tz);
+        if (!set) {
+            set = new Set();
+            map.set(tz, set);
+        }
+        set.add(cc);
+    };
+    for (const [cc, info] of Object.entries(COUNTRY_GEO_PROFILE_CATALOG)) {
+        if (info?.timeZone) add(info.timeZone, cc);
+        if (Array.isArray(info?.allTimeZones)) {
+            for (const tz of info.allTimeZones) add(tz, cc);
+        }
+    }
+    add('Asia/Saigon', 'VN');
+    add('Asia/Calcutta', 'IN');
+    add('Europe/Kiev', 'UA');
+    return map;
+})();
+
 /**
  * Absorbed AdsPower Country-to-Language & Timezone Resolver (`Module 41056` & `Module 53716`).
  *
@@ -1591,10 +1614,18 @@ export function resolveCountryGeoProfile(countryCode = 'US', preferredTimeZone =
     }
     const languages = expandCompatibleLanguages(entry.primaryLang);
     const acceptLanguage = buildAcceptLanguageHeader(languages);
+    const cleanPreferredTz = typeof preferredTimeZone === 'string' ? preferredTimeZone.trim() : '';
+    const tzOwners = cleanPreferredTz ? TIMEZONE_OWNING_COUNTRIES.get(cleanPreferredTz) : null;
+    const isForeignCountryAliasTz = Boolean(
+        cleanPreferredTz
+        && !entry.allTimeZones.includes(cleanPreferredTz)
+        && tzOwners
+        && !tzOwners.has(entry.country)
+    );
     const timeZone =
-        preferredTimeZone && entry.allTimeZones.includes(preferredTimeZone)
-            ? preferredTimeZone
-            : preferredTimeZone || entry.timeZone;
+        cleanPreferredTz && entry.allTimeZones.includes(cleanPreferredTz)
+            ? cleanPreferredTz
+            : (!isForeignCountryAliasTz && cleanPreferredTz ? cleanPreferredTz : entry.timeZone);
 
     return {
         country: entry.country,

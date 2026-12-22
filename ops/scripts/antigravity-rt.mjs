@@ -158,6 +158,7 @@ try {
                     geoip: false,
                     humanize: false,
                     window: [1360, 900],
+                    ...(acct?.exitCountry ? { country: String(acct.exitCountry).trim().toUpperCase() } : {}),
                     firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
                     ...(managedEgress ? {} : { allowedLocalPorts: [cb.port] }),
                     ...(expectedIdentitySha256 ? { expectedIdentitySha256 } : {}),

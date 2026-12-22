@@ -112,6 +112,8 @@ export function ProfileTable({
   profiles: given,
   cloudProfiles = [],
   onCloudConsole,
+  onPullCloudProfile,
+  pullingCloudIds,
   allProfiles,
   me,
   thisMachine,
@@ -142,6 +144,8 @@ export function ProfileTable({
   profiles: Profile[];
   cloudProfiles?: CloudProfileRow[];
   onCloudConsole?: () => void;
+  onPullCloudProfile?: (p: CloudProfileRow) => void;
+  pullingCloudIds?: Set<string>;
   /** Full unfiltered profiles list for cross-profile consistency checks (e.g. same-account country conflict). */
   allProfiles?: Profile[];
   me: Me | null;
@@ -410,6 +414,7 @@ export function ProfileTable({
         {visible.map((p) => {
           if (p.origin === "cloud") {
             const lastOpened = p.last_opened_at ? when(p.last_opened_at, whenStyle, resolved) : null;
+            const pulling = pullingCloudIds?.has(p.id) ?? false;
             return (
               <tr key={p.id} data-row data-origin="cloud">
                 <td className="checkCol" />
@@ -435,7 +440,29 @@ export function ProfileTable({
                   {lastOpened ? <span title={lastOpened.title}>{lastOpened.text}</span> : "—"}
                 </td>
                 <td className="actions">
-                  {onCloudConsole && <button onClick={onCloudConsole}>{isZh ? "云端控制台" : "Cloud Console"}</button>}
+                  <div className="rowActions">
+                    {onPullCloudProfile && (
+                      <button
+                        type="button"
+                        disabled={pulling}
+                        title={
+                          isZh
+                            ? "将该云端环境的配置、代理与浏览器数据 Zstd 压缩下载并导入本机"
+                            : "Download and import this cloud profile into local Studio"
+                        }
+                        onClick={() => onPullCloudProfile(p)}
+                      >
+                        {pulling
+                          ? (isZh ? "同步中…" : "Syncing…")
+                          : (isZh ? "⬇ 同步到本地" : "⬇ Sync to Local")}
+                      </button>
+                    )}
+                    {onCloudConsole && (
+                      <button type="button" className="ghost" onClick={onCloudConsole}>
+                        {isZh ? "云端控制台" : "Cloud Console"}
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             );

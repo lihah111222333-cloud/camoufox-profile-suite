@@ -6,6 +6,7 @@
 //   2. TLS SHA-256 fingerprint-pinned reverse proxy (/cloud-proxy/* HTTP + WebSocket)
 //   3. Minimal UI preferences & cloud connection settings persisted in 0600 JSON.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -22,6 +23,7 @@ import {
     sendCloudKnockSequence
 } from './cloud-bridge.mjs';
 import { authenticateCloudUpdateCredentials, createDesktopAppUpdater } from './app-updater.mjs';
+import { sanitizeTelemetryText } from './browser-telemetry.mjs';
 import { createDesktopTelemetry } from './telemetry.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -48,6 +50,31 @@ function resolveAppVersion() {
 }
 
 const APP_VERSION = resolveAppVersion();
+
+const CLIENT_TELEMETRY_EMAIL_KEY_RE = /^(?:email|account_?email|user_?email|login_?email)$/i;
+const CLIENT_TELEMETRY_SECRET_KEY_RE = /^(?:password|passwd|pwd|secret|totp|totp_?secret|totp_?code|otpauth(?:_?uri)?|token|lease_?token|access_?token|refresh_?token|id_?token|api_?key|cookie|cookies|storage_?state|good_?storage_?state|authorization)$/i;
+
+function scrubClientRpcTelemetryValue(val, depth = 0) {
+    if (val === null || val === undefined) return val;
+    if (typeof val === 'string') return sanitizeTelemetryText(val);
+    if (typeof val !== 'object') return val;
+    if (depth > 4) return '[truncated]';
+    if (Array.isArray(val)) return val.slice(0, 20).map((v) => scrubClientRpcTelemetryValue(v, depth + 1));
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+        if (CLIENT_TELEMETRY_EMAIL_KEY_RE.test(k)) {
+            const clean = String(v || '').trim().toLowerCase();
+            out.emailHash = clean ? crypto.createHash('sha256').update(clean).digest('hex').slice(0, 12) : null;
+            continue;
+        }
+        if (CLIENT_TELEMETRY_SECRET_KEY_RE.test(k)) {
+            out[k] = v ? '[redacted]' : null;
+            continue;
+        }
+        out[k] = scrubClientRpcTelemetryValue(v, depth + 1);
+    }
+    return out;
+}
 
 const clientSessionCookies = new Map();
 
@@ -905,14 +932,15 @@ export const server = http.createServer(async (req, res) => {
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && err?.code !== 'update_in_progress') {
+                const isSensitive = /^(?:accounts_|cloud_vault_|vault_|antigravity\.)/.test(String(rpcMethod || ''));
                 clientTelemetry.capture({
                     level: status >= 500 ? 'error' : 'warn',
                     category: 'rpc-error',
-                    message: err?.message || 'Internal cloud client error',
-                    error: err instanceof Error ? err : null,
+                    message: sanitizeTelemetryText(err?.message || 'Internal cloud client error'),
+                    error: isSensitive ? null : (err instanceof Error ? err : null),
                     context: {
                         method: rpcMethod,
-                        params: rpcParams,
+                        params: scrubClientRpcTelemetryValue(rpcParams, 0),
                         status,
                         code: err?.code || null
                     }

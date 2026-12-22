@@ -90,6 +90,31 @@ function createMockCloudGateway(cert) {
                 return;
             }
 
+            if (req.url === '/api/admin/sync/pull-profile' && req.method === 'POST') {
+                const allowed = sess?.isAdmin && !state.downgradedUsers.has(sess.username);
+                if (!allowed) {
+                    res.writeHead(403, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
+                    return;
+                }
+                const profileId = String(body.profileId || 'pulled-1');
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    ok: true,
+                    bundle: {
+                        format: 'camoufox-profile-sync-v1',
+                        profile: {
+                            id: `${profileId}-${sess.username}`,
+                            name: `Pulled by ${sess.username}`
+                        },
+                        dataArchiveBase64: null,
+                        dataArchiveBytes: 0,
+                        dataArchiveRawBytes: 0
+                    }
+                }));
+                return;
+            }
+
             if (req.url === '/api/auth/me' && req.method === 'GET') {
                 if (!sess) {
                     res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -290,7 +315,7 @@ test('Admin Gate: validates custom serverUrl, remembers it persistently, and unl
     assert.equal(shell.admin_gate_server_url, gwUrl);
 });
 
-test('admin home and an independently signed-in sync dialog list profiles under their own identities', async () => {
+test('admin home and an independently signed-in sync dialog list and pull profiles under their own identities', async () => {
     await H.handleRpc('admin_gate_login', { username: 'opsadmin', password: 'OpsSecret#2026', serverUrl: gwUrl });
     const other = await H.handleRpc('cloud_sync_login', { username: 'boss', password: 'AdminSecret#2026' });
     assert.equal(other.isAdmin, true);
@@ -298,6 +323,24 @@ test('admin home and an independently signed-in sync dialog list profiles under 
     assert.deepEqual(home.profiles, [{ id: 'opsadmin' }]);
     const dialog = await H.handleRpc('cloud_sync_list_cloud', {});
     assert.deepEqual(dialog.profiles, [{ id: 'boss' }]);
+
+    const homePull = await H.handleRpc('cloud_sync_pull', {
+        profileIds: ['profhome'],
+        mode: 'upsert',
+        adminWorkspace: true
+    });
+    assert.equal(homePull.ok, true);
+    assert.equal(homePull.results?.[0]?.ok, true);
+    assert.equal(homePull.results?.[0]?.profileId, 'profhome-opsadmin');
+    assert.equal(homePull.results?.[0]?.profileName, 'Pulled by opsadmin');
+
+    const dialogPull = await H.handleRpc('cloud_sync_pull', {
+        profileIds: ['profdlg'],
+        mode: 'upsert'
+    });
+    assert.equal(dialogPull.ok, true);
+    assert.equal(dialogPull.results?.[0]?.ok, true);
+    assert.equal(dialogPull.results?.[0]?.profileId, 'profdlg-boss');
 });
 
 test('Admin Gate: rejects tampered HMAC or expired 24h session in persisted state', async () => {

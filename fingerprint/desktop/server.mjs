@@ -3049,9 +3049,16 @@ function resolveProfileGeoAndLocale(profile, preset, proxy, { allowUnverifiedPro
         ? expandedLangs
         : [primaryBcp47, ...expandedLangs.filter((x) => x.toLowerCase() !== primaryBcp47.toLowerCase())];
 
+    const proxyTzIsForeignAlias = Boolean(
+        proxy?.last_country
+        && proxy?.last_timezone
+        && TZ_COUNTRY_MAP[proxy.last_timezone]
+        && TZ_COUNTRY_MAP[proxy.last_timezone] !== String(proxy.last_country).trim().toUpperCase()
+    );
     const timezone = profile?.timezone
-        || proxy?.last_timezone
+        || (!proxyTzIsForeignAlias ? proxy?.last_timezone : null)
         || (isDirect ? (countryGeo?.timeZone || hostTz) : countryGeo?.timeZone)
+        || proxy?.last_timezone
         || (isDirect ? hostTz : 'America/New_York');
     const bcpRegionMatch = primaryBcp47.match(/^[a-z]{2,3}-([A-Za-z]{2})\b/);
     const resolvedCountry = String(
@@ -6899,9 +6906,7 @@ async function buildCamoufoxLaunchBundle({
     const hasVerifiedExitIpv6 = isVerifiedPublicExitIpv6(proxy);
     const hasActiveProxy = Boolean((relay || proxy) && (relay?.host || proxy?.host) && (relay?.port || proxy?.port) && (relay?.kind || proxy?.kind) !== 'wireguard');
     const isDynamicProxy = Boolean(
-        proxy?.rotate_url ||
-        proxy?.rotating ||
-        proxy?.hot_swappable ||
+        isDynamicRotatingProxyConfig(proxy) ||
         isPinnedRelay ||
         relay?.isPinnedRelay ||
         (profile?.id && pinnedRelays.has(profile.id))
@@ -10870,20 +10875,24 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 onProxyRuntimeRecovered: () => {
                     profileRuntimeProxyAlerts.delete(profile.id);
                 },
+                autoRestartNetd: true,
                 onNetdUnexpectedExit: (exitInfo) => {
                     if (effectiveCloudMode) return;
                     try {
+                        const autoRecovered = Boolean(exitInfo?.recovered);
                         const tel = getAdminTelemetry();
                         tel.capture({
-                            level: 'error',
+                            level: autoRecovered ? 'warn' : 'error',
                             category: 'vpn-runtime-crash',
-                            message: `[${profile.name || profile.id}] netd exited unexpectedly mid-session (code=${exitInfo?.exitCode ?? 'null'}, signal=${exitInfo?.signal || 'none'})`,
+                            message: `[${profile.name || profile.id}] netd exited unexpectedly mid-session (code=${exitInfo?.exitCode ?? 'null'}, signal=${exitInfo?.signal || 'none'})${autoRecovered ? ` [auto-recovered #${exitInfo?.restartAttempt || 1}]` : ''}`,
                             context: {
                                 profileId: profile.id,
                                 presetId: preset?.presetId || null,
                                 proxy: sanitizeProxyForTelemetry(proxy),
                                 engine: exitInfo?.engine || 'xfrpc-netd',
-                                pid: exitInfo?.pid || null,
+                                netdPid: exitInfo?.pid || null,
+                                recovered: autoRecovered,
+                                restartAttempt: exitInfo?.restartAttempt ?? 0,
                                 exitCode: exitInfo?.exitCode ?? null,
                                 signal: exitInfo?.signal || null
                             }
@@ -19023,6 +19032,17 @@ async function resolveVaultEffectiveExitGeo({
     if (!country && timezone && TZ_COUNTRY_MAP[timezone]) {
         country = TZ_COUNTRY_MAP[timezone];
     }
+    if (
+        country
+        && timezone
+        && TZ_COUNTRY_MAP[timezone]
+        && TZ_COUNTRY_MAP[timezone] !== String(country).trim().toUpperCase()
+    ) {
+        const canonicalCountryGeo = resolveCountryGeoProfile(country, null);
+        if (canonicalCountryGeo?.timeZone) {
+            timezone = normalizeVaultIanaTimezone(canonicalCountryGeo.timeZone) || canonicalCountryGeo.timeZone;
+        }
+    }
     if (!timezone && country) {
         const countryGeo = resolveCountryGeoProfile(country, null);
         if (countryGeo?.timeZone) timezone = normalizeVaultIanaTimezone(countryGeo.timeZone) || countryGeo.timeZone;
@@ -19120,20 +19140,24 @@ async function startVaultSessionNetworkEngine({
         allowLoopbackCallbacks: !isCloud,
         extraProtectedPorts,
         onNetAnomaly,
+        autoRestartNetd: true,
         onNetdUnexpectedExit: (exitInfo) => {
             if (isCloud) return;
             try {
+                const autoRecovered = Boolean(exitInfo?.recovered);
                 const tel = getAdminTelemetry();
                 tel?.capture?.({
-                    level: 'error',
+                    level: autoRecovered ? 'warn' : 'error',
                     category: 'vpn-runtime-crash',
-                    message: `[vault:${safeLabel || deviceId}] netd exited unexpectedly mid-session (code=${exitInfo?.exitCode ?? 'null'}, signal=${exitInfo?.signal || 'none'})`,
+                    message: `[vault:${safeLabel || deviceId}] netd exited unexpectedly mid-session (code=${exitInfo?.exitCode ?? 'null'}, signal=${exitInfo?.signal || 'none'})${autoRecovered ? ` [auto-recovered #${exitInfo?.restartAttempt || 1}]` : ''}`,
                     context: {
                         mode: 'vault-local',
                         deviceId,
                         proxy: sanitizeProxyForTelemetry(proxyWithGeo),
                         engine: exitInfo?.engine || 'xfrpc-netd',
-                        pid: exitInfo?.pid || null,
+                        netdPid: exitInfo?.pid || null,
+                        recovered: autoRecovered,
+                        restartAttempt: exitInfo?.restartAttempt ?? 0,
                         exitCode: exitInfo?.exitCode ?? null,
                         signal: exitInfo?.signal || null
                     }
@@ -19304,6 +19328,63 @@ function createVaultTelemetryObserverForSession({
     }
 }
 
+const KNOWN_ROTATING_PROXY_GATEWAY_HOST_RE = /(?:^|\.)(?:dataimpulse\.com|lum-superproxy\.io|brd\.superproxy\.io|brightdata\.com|oxylabs\.io|pr\.oxylabs\.io|smartproxy\.com|decodo\.com|iproyal\.com|geo\.iproyal\.com|soax\.com|pyproxy\.(?:com|io)|922proxy\.com|abcproxy\.com|lunaproxy\.com|netnut\.io|geosurf\.io|packetstream\.io|proxydrop\.com|stormproxies\.com|rayobyte\.com)$/i;
+const ROTATING_PROXY_CREDENTIAL_TOKEN_RE = /(?:^|[;._&=-])(?:sessttl|sessid|sessionid|rotat(?:e|ing)|iprotate)(?:$|[;._&=-]|\d)|(?:^|[;._&-])(?:session|sess|sid|ttl|lifetime)[._=-][a-z0-9]{2,}|__cr\.[a-z]{2}(?:$|[;._-])/i;
+
+function isDynamicRotatingProxyConfig(rawProxy) {
+    if (!rawProxy) return false;
+    let host = '';
+    let username = '';
+    let password = '';
+    if (typeof rawProxy === 'string') {
+        try {
+            const u = new URL(rawProxy.trim());
+            host = String(u.hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+            try { username = u.username ? decodeURIComponent(u.username) : ''; } catch { username = u.username || ''; }
+            try { password = u.password ? decodeURIComponent(u.password) : ''; } catch { password = u.password || ''; }
+        } catch {
+            return false;
+        }
+    } else if (typeof rawProxy === 'object') {
+        if (
+            rawProxy.ipRotationUrl
+            || rawProxy.rotate_url
+            || rawProxy.rotationUrl
+            || rawProxy.rotating === true
+            || rawProxy.hot_swappable === true
+        ) {
+            return true;
+        }
+        host = String(rawProxy.host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+        username = rawProxy.username != null ? String(rawProxy.username) : '';
+        password = rawProxy.password != null ? String(rawProxy.password) : '';
+        if (typeof rawProxy.server === 'string' && rawProxy.server.trim()) {
+            try {
+                const u = new URL(rawProxy.server.trim());
+                if (!host) host = String(u.hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+                if (!username && u.username) {
+                    try { username = decodeURIComponent(u.username); } catch { username = u.username; }
+                }
+                if (!password && u.password) {
+                    try { password = decodeURIComponent(u.password); } catch { password = u.password; }
+                }
+            } catch {
+                // ignore malformed URL
+            }
+        }
+    }
+    if (host && net.isIP(host) === 0 && KNOWN_ROTATING_PROXY_GATEWAY_HOST_RE.test(host)) {
+        return true;
+    }
+    if (username && ROTATING_PROXY_CREDENTIAL_TOKEN_RE.test(username)) {
+        return true;
+    }
+    if (password && ROTATING_PROXY_CREDENTIAL_TOKEN_RE.test(password)) {
+        return true;
+    }
+    return false;
+}
+
 function buildVaultEphemeralProfileLaunchConfig({
     deviceId,
     accountId = null,
@@ -19373,25 +19454,41 @@ function buildVaultEphemeralProfileLaunchConfig({
     const effectiveProxy = normalizeVaultCamoufoxProxy(proxy ?? cleanSpec.proxy ?? null);
     const normExitGeo = normalizeVaultProxyGeoHint(proxyGeo);
     const exitCountry = normExitGeo?.country || undefined;
+    const exitCountryUpper = exitCountry ? String(exitCountry).trim().toUpperCase() : undefined;
+    const specCountryUpper = specCountry ? String(specCountry).trim().toUpperCase() : undefined;
+    const exitTzIsForeignAlias = Boolean(
+        exitCountryUpper
+        && normExitGeo?.timezone
+        && TZ_COUNTRY_MAP[normExitGeo.timezone]
+        && TZ_COUNTRY_MAP[normExitGeo.timezone] !== exitCountryUpper
+    );
+    const sanitizedExitTimezone = !exitTzIsForeignAlias ? (normExitGeo?.timezone || null) : null;
     const exitCountryProfile = exitCountry
-        ? resolveCountryGeoProfile(exitCountry, normExitGeo?.timezone || null)
+        ? resolveCountryGeoProfile(exitCountry, sanitizedExitTimezone)
         : null;
-    const exitTimezoneId = normExitGeo?.timezone || exitCountryProfile?.timeZone || undefined;
+    const sameCountrySpecTimezone = (
+        exitTzIsForeignAlias
+        && specCountryUpper === exitCountryUpper
+        && specTimezoneId
+        && (!TZ_COUNTRY_MAP[specTimezoneId] || TZ_COUNTRY_MAP[specTimezoneId] === exitCountryUpper)
+    )
+        ? specTimezoneId
+        : undefined;
+    const exitTimezoneId = sanitizedExitTimezone || sameCountrySpecTimezone || exitCountryProfile?.timeZone || undefined;
 
-    // Follow actual proxy exit IP timezone/country/locale/WebRTC when proxy exit geo is known
+    // Follow actual proxy exit IP timezone/country/WebRTC when proxy exit geo is known,
+    // while strictly preserving frozen signup locale unless the country itself actually changed.
     const timezoneId = exitTimezoneId ?? specTimezoneId;
     const country = exitCountry ?? (timezoneId ? TZ_COUNTRY_MAP[timezoneId] : undefined) ?? specCountry;
-    const countryChanged = Boolean(
-        exitCountry
-        && specCountry
-        && String(exitCountry).toUpperCase() !== String(specCountry).toUpperCase()
-    ) || Boolean(
-        exitTimezoneId
-        && specTimezoneId
-        && TZ_COUNTRY_MAP[exitTimezoneId]
-        && TZ_COUNTRY_MAP[specTimezoneId]
-        && TZ_COUNTRY_MAP[exitTimezoneId] !== TZ_COUNTRY_MAP[specTimezoneId]
-    );
+    const countryChanged = (exitCountryUpper && specCountryUpper)
+        ? (exitCountryUpper !== specCountryUpper)
+        : Boolean(
+            exitTimezoneId
+            && specTimezoneId
+            && TZ_COUNTRY_MAP[exitTimezoneId]
+            && TZ_COUNTRY_MAP[specTimezoneId]
+            && TZ_COUNTRY_MAP[exitTimezoneId] !== TZ_COUNTRY_MAP[specTimezoneId]
+        );
 
     let rawLocale = specRawLocale;
     if (exitCountryProfile?.primaryLang && (countryChanged || !rawLocale)) {
@@ -19437,10 +19534,6 @@ function buildVaultEphemeralProfileLaunchConfig({
     const verifiedExitIpv4 = (normExitGeo?.ip && net.isIP(normExitGeo.ip) === 4)
         ? normExitGeo.ip
         : null;
-    const isDynamicRotatingProxy = Boolean(
-        (typeof proxy === 'object' && proxy?.ipRotationUrl)
-        || (typeof effectiveProxy === 'object' && effectiveProxy?.ipRotationUrl)
-    );
     const hasExplicitProxyOverride = proxy !== null && proxy !== undefined && (() => {
         const normOverride = normalizeVaultCamoufoxProxy(proxy);
         const normSpecProxy = normalizeVaultCamoufoxProxy(cleanSpec.proxy ?? null);
@@ -19450,6 +19543,11 @@ function buildVaultEphemeralProfileLaunchConfig({
         const s2 = typeof normSpecProxy === 'string' ? normSpecProxy : normSpecProxy.server;
         return s1 !== s2;
     })();
+    const isDynamicRotatingProxy = Boolean(
+        isDynamicRotatingProxyConfig(proxy)
+        || isDynamicRotatingProxyConfig(effectiveProxy)
+        || (!hasExplicitProxyOverride && isDynamicRotatingProxyConfig(cleanSpec.proxy))
+    );
     const exitIpChangedFromSpec = Boolean(
         normExitGeo?.ip
         && cleanSpec.webrtc_ip
@@ -25733,8 +25831,9 @@ if res.returncode != 0:
                 throw new RpcError(400, `不支持的同步模式: ${String(params?.mode)}`, 'invalid_sync_mode');
             }
             const targetProjectId = params?.targetProjectId ?? null;
-            const cfg = normalizeCloudConfig(state.cloudConfig || {});
-            const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+            const home = params?.adminWorkspace === true;
+            const cfg = home ? resolveTrustedAdminGateCloudConfig(state) : normalizeCloudConfig(state.cloudConfig || {});
+            const cookie = home ? adminGateSession?.cookie : getCloudSyncSessionCookie(cfg.serverUrl);
             if (!cookie) {
                 throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
             }
@@ -25762,7 +25861,9 @@ if res.returncode != 0:
                     maybeSyncServerDictFromSyncHeaders(pullRes.headers, syncDuplex);
                     noteServerAdvertisedSyncDict(cfg, cookie, pullRes.headers);
                     if (pullRes.status === 401) {
-                        setCloudSyncSessionCookie(cfg.serverUrl, '');
+                        if (!home && getCloudSyncSessionCookie(cfg.serverUrl) === cookie) {
+                            setCloudSyncSessionCookie(cfg.serverUrl, '');
+                        }
                     }
 
                     if (pullRes.status === 200 && pullRes.stream && pullRes.contentType.includes(SYNC_STREAM_CONTENT_TYPE)) {
@@ -28668,61 +28769,20 @@ const server = http.createServer(async (req, res) => {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress' && err?.code !== 'admin_gate_locked') {
                 try {
-                    const isAccountRpc = String(rpcMethod || '').startsWith('accounts_')
-                        || INTERNAL_VAULT_RPC_METHODS.has(rpcMethod);
-                    const telemetryParams = (
-                        rpcMethod === 'cloud_sync_login'
-                        || rpcMethod === 'admin_gate_login'
-                        || rpcMethod === 'check_update'
-                        || rpcMethod === 'install_update'
-                    )
-                        ? {
-                            serverUrl: rpcParams?.serverUrl || null,
-                            username: rpcParams?.username || null,
-                            password: rpcParams?.password ? '[redacted]' : null
-                        }
-                        : INTERNAL_VAULT_RPC_METHODS.has(rpcMethod)
-                            ? {
-                                sessionId: rpcParams?.sessionId || null,
-                                accountId: rpcParams?.accountId || null,
-                                deviceId: rpcParams?.deviceId || null,
-                                proxyType: rpcParams?.proxy?.type || rpcParams?.proxy?.kind || null,
-                                proxyHost: rpcParams?.proxy?.host ? sanitizeTelemetryHost(rpcParams.proxy.host) : null,
-                                proxyPort: rpcParams?.proxy?.port ?? null,
-                                redacted: true
-                            }
-                            : isAccountRpc
-                            ? {
-                                action: rpcParams?.action || null,
-                                field: rpcParams?.field || null,
-                                emailHash: rpcParams?.email
-                                    ? crypto.createHash('sha256').update(String(rpcParams.email).trim().toLowerCase()).digest('hex').slice(0, 12)
-                                    : null,
-                                redacted: true
-                            }
-                            : rpcMethod === 'import_profile_sync_bundle'
-                                ? {
-                                    mode: rpcParams?.mode || 'upsert',
-                                    targetProjectId: rpcParams?.targetProjectId ?? null,
-                                    profileId: rpcParams?.bundle?.profile?.id || null,
-                                    dataArchiveBytes: rpcParams?.bundle?.dataArchiveBytes ?? null
-                                }
-                                : (rpcParams && typeof rpcParams === 'object' && !Array.isArray(rpcParams) && typeof rpcParams.profileName === 'string')
-                                    ? { ...rpcParams, profileName: sanitizeTelemetryProfileName(rpcParams.profileName) }
-                                    : rpcParams;
+                    const isSensitiveRpc = isSensitiveAccountOrVaultRpc(rpcMethod);
+                    const telemetryParams = sanitizeRpcParamsForTelemetry(rpcMethod, rpcParams);
+                    const safeMessage = sanitizeTelemetryText(redactLogLine(err?.message || 'Internal bridge error'));
                     getAdminTelemetry().capture({
                         level: status >= 500 ? 'error' : 'warn',
                         category: 'rpc-error',
-                        message: isAccountRpc
-                            ? redactLogLine(err?.message || 'Internal bridge error')
-                            : (err?.message || 'Internal bridge error'),
-                        error: isAccountRpc ? null : (err instanceof Error ? err : null),
+                        message: safeMessage,
+                        error: isSensitiveRpc ? null : (err instanceof Error ? err : null),
                         context: {
                             method: rpcMethod,
                             params: telemetryParams,
                             status,
                             code: err?.code || null,
-                            body: isAccountRpc ? null : (err?.body || null)
+                            body: isSensitiveRpc ? null : scrubTelemetryRpcValue(err?.body || null, 0)
                         }
                     });
                 } catch {}
@@ -29382,6 +29442,8 @@ export const __serverTestHooks = {
     VAULT_PROXY_HARDENING_PREFS,
     captureVaultContextFallbackState,
     scrubStaleManagedFirefoxPrefsInDir,
+    isDynamicRotatingProxyConfig,
+    sanitizeRpcParamsForTelemetry,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,
     normalizeVaultIanaTimezone,
@@ -29412,6 +29474,116 @@ export const __serverTestHooks = {
     flushPendingStateSync,
     server
 };
+
+const TELEMETRY_EMAIL_PARAM_KEY_RE = /^(?:email|account_?email|user_?email|login_?email)$/i;
+const TELEMETRY_SECRET_PARAM_KEY_RE = /^(?:password|passwd|pwd|secret|totp|totp_?secret|totp_?code|otpauth(?:_?uri)?|token|lease_?token|access_?token|refresh_?token|id_?token|api_?key|cookie|cookies|storage_?state|good_?storage_?state|authorization|private_?key|master_?key)$/i;
+
+function hashTelemetryEmailIdentifier(rawEmail) {
+    const clean = String(rawEmail || '').trim().toLowerCase();
+    if (!clean) return null;
+    return crypto.createHash('sha256').update(clean).digest('hex').slice(0, 12);
+}
+
+function isSensitiveAccountOrVaultRpc(rpcMethod) {
+    const m = String(rpcMethod || '').trim();
+    return (
+        m.startsWith('accounts_')
+        || m.startsWith('cloud_vault_')
+        || m.startsWith('vault_')
+        || m.startsWith('antigravity.')
+        || m === 'profile.verifyAccount'
+        || INTERNAL_VAULT_RPC_METHODS.has(m)
+    );
+}
+
+function scrubTelemetryRpcValue(val, depth = 0) {
+    if (val === null || val === undefined) return val;
+    if (typeof val === 'string') return sanitizeTelemetryText(redactLogLine(val));
+    if (typeof val !== 'object') return val;
+    if (depth > 4) return '[truncated]';
+    if (Array.isArray(val)) {
+        return val.slice(0, 20).map((item) => scrubTelemetryRpcValue(item, depth + 1));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+        if (TELEMETRY_EMAIL_PARAM_KEY_RE.test(k)) {
+            out.emailHash = v ? hashTelemetryEmailIdentifier(v) : null;
+            continue;
+        }
+        if (TELEMETRY_SECRET_PARAM_KEY_RE.test(k)) {
+            out[k] = v ? '[redacted]' : null;
+            continue;
+        }
+        if (k === 'proxy' && v && typeof v === 'object') {
+            out.proxy = sanitizeProxyForTelemetry(v);
+            continue;
+        }
+        if (k === 'profileName' && typeof v === 'string') {
+            out.profileName = sanitizeTelemetryProfileName(v);
+            continue;
+        }
+        out[k] = scrubTelemetryRpcValue(v, depth + 1);
+    }
+    return out;
+}
+
+function sanitizeRpcParamsForTelemetry(rpcMethod, rpcParams) {
+    const m = String(rpcMethod || '').trim();
+    if (
+        m === 'cloud_sync_login'
+        || m === 'admin_gate_login'
+        || m === 'check_update'
+        || m === 'install_update'
+    ) {
+        return {
+            serverUrl: rpcParams?.serverUrl || null,
+            username: rpcParams?.username ? sanitizeTelemetryText(String(rpcParams.username)) : null,
+            password: rpcParams?.password ? '[redacted]' : null
+        };
+    }
+    if (INTERNAL_VAULT_RPC_METHODS.has(m)) {
+        return {
+            sessionId: rpcParams?.sessionId || null,
+            accountId: rpcParams?.accountId || null,
+            deviceId: rpcParams?.deviceId || null,
+            emailHash: rpcParams?.email ? hashTelemetryEmailIdentifier(rpcParams.email) : null,
+            proxyType: rpcParams?.proxy?.type || rpcParams?.proxy?.kind || null,
+            proxyHost: rpcParams?.proxy?.host ? sanitizeTelemetryHost(rpcParams.proxy.host) : null,
+            proxyPort: rpcParams?.proxy?.port ?? null,
+            redacted: true
+        };
+    }
+    if (m.startsWith('cloud_vault_') || m.startsWith('vault_')) {
+        return {
+            accountId: rpcParams?.accountId || null,
+            deviceId: rpcParams?.deviceId || null,
+            sessionId: rpcParams?.sessionId || null,
+            emailHash: rpcParams?.email ? hashTelemetryEmailIdentifier(rpcParams.email) : null,
+            forceStopCloud: rpcParams?.forceStopCloud !== undefined ? Boolean(rpcParams.forceStopCloud) : undefined,
+            forceOverwrite: rpcParams?.forceOverwrite !== undefined ? Boolean(rpcParams.forceOverwrite) : undefined,
+            forceDiscardLocal: rpcParams?.forceDiscardLocal !== undefined ? Boolean(rpcParams.forceDiscardLocal) : undefined,
+            redacted: true
+        };
+    }
+    if (m.startsWith('accounts_') || m.startsWith('antigravity.') || m === 'profile.verifyAccount') {
+        return {
+            action: rpcParams?.action || null,
+            field: rpcParams?.field || null,
+            accountId: rpcParams?.accountId || null,
+            emailHash: rpcParams?.email ? hashTelemetryEmailIdentifier(rpcParams.email) : null,
+            redacted: true
+        };
+    }
+    if (m === 'import_profile_sync_bundle') {
+        return {
+            mode: rpcParams?.mode || 'upsert',
+            targetProjectId: rpcParams?.targetProjectId ?? null,
+            profileId: rpcParams?.bundle?.profile?.id || null,
+            dataArchiveBytes: rpcParams?.bundle?.dataArchiveBytes ?? null
+        };
+    }
+    return scrubTelemetryRpcValue(rpcParams, 0);
+}
 
 const isDirectEntry =
     Boolean(process.argv[1]) &&

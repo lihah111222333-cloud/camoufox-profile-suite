@@ -1390,6 +1390,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         }
     }
 
+    let probedExitIp = null;
     if (proxy && !skipProbe) {
         // 探活保持 socks5h://（probeExitOnce 内部强制远端 DNS）
         const pr = await probeExit(proxy, { log });
@@ -1400,7 +1401,10 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
                 { code: 'EXIT_DEAD', exitProbe: pr, ownerExit },
             );
         }
-        if (pr.state === 'ALIVE') log('出口探活 ALIVE ' + (pr.ip || ''));
+        if (pr.state === 'ALIVE') {
+            probedExitIp = pr.ip || null;
+            log('出口探活 ALIVE ' + (pr.ip || ''));
+        }
     }
 
     // Camoufox socks5Auth 仅认 socks5://；代理存在时强制合并防直连/防 DNS 泄漏 prefs
@@ -1469,9 +1473,47 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         : null;
 
     if (!preExistingSpec) {
+        let createOptions = { ...baseLaunchOptions, profileId };
+        if (!createOptions.country && !createOptions.timezoneId && effectiveProxy) {
+            const parsedForGeo = parseProxyForNetdBridge(effectiveProxy);
+            const hintCcMatch = parsedForGeo?.username
+                ? /(?:^|[;._-])(?:cr\.|country[._-]|cc[._-]|region[._-])([a-z]{2})(?:$|[;._-])/i.exec(parsedForGeo.username)
+                : null;
+            let inferredCc = hintCcMatch ? hintCcMatch[1].toUpperCase() : null;
+            let inferredTz = null;
+            if (!inferredCc) {
+                const candidateIp = [probedExitIp, parsedForGeo?.host, resolvedExitGroup]
+                    .map((v) => {
+                        const m = /(?:^|[^0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?:$|[^0-9.])/.exec(String(v || ''));
+                        return m ? m[1] : null;
+                    })
+                    .find((ip) => ip && isIP(ip) === 4 && !/^(?:10\.|127\.|0\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|198\.51\.100\.|203\.0\.113\.|192\.0\.2\.)/.test(ip));
+                if (candidateIp) {
+                    try {
+                        const { lookupIpGeoInVaultMmdb, inferGeoHintForAutoDevice } = await import('../../ops/cloud-server/account-vault-store.mjs');
+                        const mmdbGeo = await lookupIpGeoInVaultMmdb(candidateIp);
+                        if (mmdbGeo?.country) {
+                            const canon = inferGeoHintForAutoDevice(null, null, null, mmdbGeo);
+                            inferredCc = canon.country || mmdbGeo.country;
+                            inferredTz = canon.timezone || null;
+                        }
+                    } catch {
+                        // Offline MMDB optional when creating new profile
+                    }
+                }
+            }
+            if (inferredCc) {
+                createOptions = {
+                    ...createOptions,
+                    country: inferredCc,
+                    ...(inferredTz ? { timezoneId: inferredTz } : {})
+                };
+                log('新 profile 按代理出口推断地域: country=' + inferredCc + (inferredTz ? ' tz=' + inferredTz : ''));
+            }
+        }
         if (!wantNetdOnCreate) {
             try {
-                const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
+                const session = await createAndStartProfile(safeName, camoufoxProxy, createOptions);
                 log('新 profile ' + profileId);
                 return { session, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine: null };
             } catch (err) {
@@ -1483,7 +1525,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             // 再在运行期把本地 netd 加密 DNS 回环端口传给 CamoufoxProfile。
             let profileData = null;
             try {
-                profileData = await client.createProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
+                profileData = await client.createProfile(safeName, camoufoxProxy, createOptions);
             } catch (err) {
                 const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
                 if (!isExist) throw err;

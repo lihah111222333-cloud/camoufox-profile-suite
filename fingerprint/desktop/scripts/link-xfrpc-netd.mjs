@@ -266,6 +266,21 @@ function buildCoreHostIfNeeded(xfrpcDir, { rebuild = false, quiet = false } = {}
         ...process.env,
         OUT_DIR: distHost
     };
+    if (!buildEnv.NETD_AMICE_PLUGIN) {
+        // Plain ad-hoc host build (signed with `--sign -` below for Studio runtime mirroring):
+        // isolate from ambient Amice release-signer guard env vars and opt out of delivery-candidate
+        // Apple-anchor enforcement per xfrpc-ios cmake/build_common.sh.
+        delete buildEnv.NETD_AMICE_RELEASE_SIGNER_GUARD;
+        delete buildEnv.AMICE_SEED_ALLOW_DEGRADED;
+        delete buildEnv.AMICE_STRING_SEED;
+        delete buildEnv.AMICE_BUILD_SEED;
+        delete buildEnv.AMICE_SEED_KEYSTORE_CMD;
+        delete buildEnv.NETD_KEYSTORE_CMD_SHA256;
+        delete buildEnv.NETD_KEYSTORE_PUBKEY;
+        delete buildEnv.NETD_ORDER_SEED;
+        delete buildEnv.NETD_ASSET_SEED;
+        buildEnv.NETD_DELIVERY_CANDIDATE = process.env.CAMOUFOX_NETD_DELIVERY_CANDIDATE || '0';
+    }
     if (process.platform === 'darwin') {
         buildEnv.MACOSX_DEPLOYMENT_TARGET = MACOS_MIN_DEPLOYMENT_TARGET;
         const minFlag = `-mmacosx-version-min=${MACOS_MIN_DEPLOYMENT_TARGET}`;

@@ -52,6 +52,107 @@ function readLinkManifest() {
     }
 }
 
+const _pluginPinCache = new Map();
+
+export function computeMachOCodeDirectorySha256Hex(buf, arch = process.arch) {
+    if (!Buffer.isBuffer(buf) || buf.length < 64) return null;
+    let sliceOff = 0;
+    let sliceSize = buf.length;
+    if (buf.readUInt32BE(0) === 0xcafebabe) {
+        const nfat = buf.readUInt32BE(4);
+        if (nfat === 0 || nfat > 16 || 8 + nfat * 20 > buf.length) return null;
+        const wantCpu = arch === 'arm64' ? 0x0100000c : 0x01000007;
+        let found = false;
+        for (let i = 0; i < nfat; i += 1) {
+            const base = 8 + i * 20;
+            const cpu = buf.readUInt32BE(base);
+            const off = buf.readUInt32BE(base + 8);
+            const sz = buf.readUInt32BE(base + 12);
+            if (cpu === wantCpu && off + sz <= buf.length && sz >= 64) {
+                sliceOff = off;
+                sliceSize = sz;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return null;
+    }
+    if (sliceOff + 32 > buf.length || buf.readUInt32LE(sliceOff) !== 0xfeedfacf) {
+        return null;
+    }
+    const ncmds = buf.readUInt32LE(sliceOff + 16);
+    const sizeofcmds = buf.readUInt32LE(sliceOff + 20);
+    if (32 + sizeofcmds > sliceSize) return null;
+    let sigOff = 0;
+    let sigSize = 0;
+    let cmdOff = sliceOff + 32;
+    const cmdEnd = cmdOff + sizeofcmds;
+    for (let i = 0; i < ncmds && cmdOff + 8 <= cmdEnd; i += 1) {
+        const cmd = buf.readUInt32LE(cmdOff);
+        const cmdSize = buf.readUInt32LE(cmdOff + 4);
+        if (cmdSize < 8 || cmdOff + cmdSize > cmdEnd) return null;
+        if (cmd === 0x1d && cmdSize === 16) {
+            sigOff = buf.readUInt32LE(cmdOff + 8);
+            sigSize = buf.readUInt32LE(cmdOff + 12);
+            break;
+        }
+        cmdOff += cmdSize;
+    }
+    if (!sigOff || sigSize < 12 || sigOff + sigSize > sliceSize) return null;
+    const sig = buf.subarray(sliceOff + sigOff, sliceOff + sigOff + sigSize);
+    if (sig.readUInt32BE(0) !== 0xfade0cc0) return null;
+    const sbTotal = sig.readUInt32BE(4);
+    const sbCount = sig.readUInt32BE(8);
+    if (sbTotal < 12 || sbTotal > sig.length || sbCount === 0 || sbCount > 64 || 12 + sbCount * 8 > sbTotal) {
+        return null;
+    }
+    let bestCd = null;
+    let bestHtype = 0;
+    let bestPrimary = false;
+    for (let i = 0; i < sbCount; i += 1) {
+        const idx = 12 + i * 8;
+        const slotType = sig.readUInt32BE(idx);
+        if (slotType !== 0 && (slotType < 0x1000 || slotType >= 0x1006)) continue;
+        const cdOff = sig.readUInt32BE(idx + 4);
+        if (cdOff < 12 + sbCount * 8 || cdOff + 44 > sbTotal) return null;
+        if (sig.readUInt32BE(cdOff) !== 0xfade0c02) return null;
+        const cdLen = sig.readUInt32BE(cdOff + 4);
+        if (cdLen < 44 || cdOff + cdLen > sbTotal) return null;
+        const htype = sig[cdOff + 37];
+        if (htype !== 2 && htype !== 3) continue;
+        const primary = slotType === 0;
+        if (
+            !bestCd
+            || (htype === 2 && bestHtype !== 2)
+            || (htype === bestHtype && primary && !bestPrimary)
+        ) {
+            bestCd = sig.subarray(cdOff, cdOff + cdLen);
+            bestHtype = htype;
+            bestPrimary = primary;
+        }
+    }
+    if (!bestCd) return null;
+    return crypto.createHash('sha256').update(bestCd).digest('hex');
+}
+
+export function computeNetdLocalPluginPinHex(pluginPath) {
+    try {
+        const st = fs.statSync(pluginPath);
+        if (!st.isFile() || st.size <= 0) return '0'.repeat(64);
+        const cacheKey = `${pluginPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+        const cached = _pluginPinCache.get(cacheKey);
+        if (cached) return cached;
+        const buf = fs.readFileSync(pluginPath);
+        const pin = computeMachOCodeDirectorySha256Hex(buf)
+            || crypto.createHash('sha256').update(buf).digest('hex');
+        if (_pluginPinCache.size > 128) _pluginPinCache.clear();
+        _pluginPinCache.set(cacheKey, pin);
+        return pin;
+    } catch {
+        return '0'.repeat(64);
+    }
+}
+
 function collectDarwinBinaryDiagnostics(execBinPath, pluginsDirPath = null, extraPaths = []) {
     if (process.platform !== 'darwin') return '';
     const lines = [];
@@ -792,6 +893,32 @@ function collectValidLoopbackPorts(...sources) {
 
 const CHILD_EXIT_SIGKILL_GRACE_MS = 650;
 const CHILD_EXIT_HARD_WAIT_MS = 250;
+let netdIniInstanceSeq = 0;
+const activeManagedNetdChildren = new Set();
+let netdProcessExitHookInstalled = false;
+
+function registerManagedNetdChild(child) {
+    if (!child || typeof child.once !== 'function') return;
+    activeManagedNetdChildren.add(child);
+    child.once('exit', () => {
+        activeManagedNetdChildren.delete(child);
+    });
+    if (!netdProcessExitHookInstalled) {
+        netdProcessExitHookInstalled = true;
+        process.once('exit', () => {
+            for (const c of activeManagedNetdChildren) {
+                try {
+                    if (c.exitCode === null && c.signalCode === null) {
+                        c.kill('SIGTERM');
+                    }
+                } catch {
+                    // ignore shutdown race
+                }
+            }
+            activeManagedNetdChildren.clear();
+        });
+    }
+}
 
 function terminateChildProcess(child, { graceMs = CHILD_EXIT_SIGKILL_GRACE_MS } = {}) {
     if (!child) return Promise.resolve();
@@ -3744,23 +3871,43 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 && !rawNetConfig?.forceDualStackDns
             ) ? 'v4' : cfg.egress;
 
-            const iniPath = path.join(profRunDir, 'netd.ini');
+            const instanceTag = `${process.pid}-${++netdIniInstanceSeq}`;
+            const iniPath = path.join(profRunDir, `netd-${instanceTag}.ini`);
+            const tlsStateDir = path.join(profRunDir, `tls-base-${instanceTag}`);
+            const tlsKeyDir = path.join(profRunDir, `tls-key-${instanceTag}`);
+            ensurePrivateDirectory(tlsStateDir, { requireOwner: true });
+            ensurePrivateDirectory(tlsKeyDir, { requireOwner: true });
+            if (process.platform === 'darwin') {
+                stripDarwinQuarantineAndAcl(tlsStateDir);
+                stripDarwinQuarantineAndAcl(tlsKeyDir);
+            }
+            tlsCfgParts.push(
+                `baseline_path=${path.join(tlsStateDir, 'tls.baseline')}`,
+                'baseline_bootstrap=1',
+                `baseline_key_path=${path.join(tlsKeyDir, 'tls.key')}`,
+                'baseline_key_generate=1',
+                `baseline_seal_path=${path.join(tlsStateDir, 'tls.seal')}`
+            );
             const bootTimeoutMs = Number.isFinite(Number(_internalOpts?.netdBootTimeoutMs)) && Number(_internalOpts.netdBootTimeoutMs) > 0
                 ? Number(_internalOpts.netdBootTimeoutMs)
                 : 4500;
 
             const spawnAndWaitNetd = async (execBinPath, pluginsDirPath, attemptProxyPort, attemptDnsPort) => {
+                const tlsPluginPath = path.join(pluginsDirPath, 'libnetd_tls.dylib');
+                const dotPluginPath = path.join(pluginsDirPath, 'libnetd_dot.dylib');
+                const routerPluginPath = path.join(pluginsDirPath, 'libnetd_router.dylib');
+                const fwdPluginPath = path.join(pluginsDirPath, 'libnetd_fwd_local.dylib');
                 const pluginLines = [
-                    `plugin = tls|${path.join(pluginsDirPath, 'libnetd_tls.dylib')}||${tlsCfgParts.join(';')}`
+                    `plugin = tls|${tlsPluginPath}|${computeNetdLocalPluginPinHex(tlsPluginPath)}|${tlsCfgParts.join(';')}`
                 ];
                 if (privateDns && attemptDnsPort) {
                     pluginLines.push(
-                        `plugin = dot|${path.join(pluginsDirPath, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=15000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
+                        `plugin = dot|${dotPluginPath}|${computeNetdLocalPluginPinHex(dotPluginPath)}|servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=15000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
                     );
                 }
                 pluginLines.push(
-                    `plugin = router|${path.join(pluginsDirPath, 'libnetd_router.dylib')}||default=proxy;upstream=${upstreamUri}`,
-                    `plugin = fwd_local|${path.join(pluginsDirPath, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${attemptProxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
+                    `plugin = router|${routerPluginPath}|${computeNetdLocalPluginPinHex(routerPluginPath)}|default=proxy;upstream=${upstreamUri}`,
+                    `plugin = fwd_local|${fwdPluginPath}|${computeNetdLocalPluginPinHex(fwdPluginPath)}|listen=127.0.0.1:${attemptProxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
                 );
 
                 // Strict xfrpc-ios INI parser rejects unknown [common] keys such as log_level.
@@ -3780,6 +3927,12 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     ...process.env,
                     NETD_EGRESS: effectiveNetdEgress
                 };
+                if (!_internalOpts?.preserveNetdTrustEnv) {
+                    delete netdEnv.NETD_PLUGIN_SIGNING_TEAM_ID;
+                    delete netdEnv.NETD_PLUGIN_REQUIRE_APPLE_ANCHOR;
+                    delete netdEnv.NETD_REQUIRE_MACOS_TRUST_ANCHOR;
+                    delete netdEnv.NETD_PLUGIN_TRUST_PUBKEY;
+                }
                 if (privateDns && attemptDnsPort) {
                     netdEnv.NETD_DNS = `127.0.0.1:${attemptDnsPort}`;
                 } else {
@@ -3789,8 +3942,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 const child = spawn(execBinPath, ['-f', '-c', iniPath], {
                     cwd: path.dirname(execBinPath || netdExec),
                     env: netdEnv,
+                    detached: process.platform !== 'win32',
                     stdio: ['ignore', 'pipe', 'pipe']
                 });
+                registerManagedNetdChild(child);
 
                 let netdStderr = '';
                 let netdStdout = '';
@@ -3889,17 +4044,21 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 return child;
             };
 
+            let activeNetdExec = effectiveNetdExec;
+            let activePluginsDir = execPluginsDir;
             try {
-                netdChild = await spawnAndWaitNetd(effectiveNetdExec, execPluginsDir, proxyPort, dnsPort);
+                netdChild = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort);
             } catch (firstErr) {
                 // On macOS without an explicit test netdBin override, self-heal once by force-refreshing
                 // mirrored binaries with quarantine strip + ad-hoc re-sign and fresh loopback ports.
                 if (process.platform === 'darwin' && !hasExplicitNetdBinOverride) {
                     const refreshed = resolveExecutableNetdPaths({ forceRefresh: true, resignAdhoc: true });
+                    activeNetdExec = refreshed.bin;
+                    activePluginsDir = refreshed.pluginsDir;
                     proxyPort = await reserveLoopbackPort();
                     dnsPort = privateDns ? await reserveLoopbackPort() : null;
                     try {
-                        netdChild = await spawnAndWaitNetd(refreshed.bin, refreshed.pluginsDir, proxyPort, dnsPort);
+                        netdChild = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort);
                     } catch (secondErr) {
                         if (secondErr && typeof secondErr === 'object' && firstErr?.message) {
                             secondErr.firstAttemptError = firstErr.message;
@@ -3973,35 +4132,112 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 }
                 circuitBreakerSockets.clear();
                 if (circuitBreakerServer) {
-                    try { circuitBreakerServer.close(); } catch { /* ignore */ }
+                    const srv = circuitBreakerServer;
                     circuitBreakerServer = null;
+                    return new Promise((resolve) => {
+                        try {
+                            srv.close(() => resolve());
+                        } catch {
+                            resolve();
+                        }
+                    });
                 }
+                return Promise.resolve();
             };
             const onNetdUnexpectedExit = typeof _internalOpts?.onNetdUnexpectedExit === 'function'
                 ? _internalOpts.onNetdUnexpectedExit
                 : null;
-            if (netdChild) {
-                netdChild.once('exit', (code, signal) => {
-                    if (closingIntentionally) return;
+            const autoRestartNetd = Boolean(_internalOpts?.autoRestartNetd);
+            const maxNetdRestarts = Number.isInteger(_internalOpts?.maxNetdRestarts) && _internalOpts.maxNetdRestarts >= 0
+                ? _internalOpts.maxNetdRestarts
+                : 3;
+            const netdRestartWindowMs = Number.isFinite(Number(_internalOpts?.netdRestartWindowMs)) && Number(_internalOpts.netdRestartWindowMs) > 0
+                ? Number(_internalOpts.netdRestartWindowMs)
+                : 60_000;
+            const netdRestartTimestamps = [];
+            let respawnInFlight = null;
+
+            const attachUnexpectedExitWatcher = (watchedChild) => {
+                if (!watchedChild) return;
+                const deadPid = watchedChild.pid || null;
+                watchedChild.once('exit', (code, signal) => {
+                    if (closingIntentionally || watchedChild !== netdChild) return;
+                    // Always arm fail-closed circuit breaker immediately so zero packets leak during recovery
                     armFailClosedLoopbackCircuitBreaker();
-                    if (onNetdUnexpectedExit) {
-                        try {
-                            onNetdUnexpectedExit({
-                                profileId,
-                                engine: 'xfrpc-netd',
-                                pid: netdChild.pid || null,
-                                exitCode: code ?? null,
-                                signal: signal || null
-                            });
-                        } catch { /* ignore */ }
+
+                    const now = Date.now();
+                    while (netdRestartTimestamps.length > 0 && now - netdRestartTimestamps[0] > netdRestartWindowMs) {
+                        netdRestartTimestamps.shift();
                     }
+
+                    if (!autoRestartNetd || netdRestartTimestamps.length >= maxNetdRestarts || respawnInFlight) {
+                        if (onNetdUnexpectedExit) {
+                            try {
+                                onNetdUnexpectedExit({
+                                    profileId,
+                                    engine: 'xfrpc-netd',
+                                    pid: deadPid,
+                                    exitCode: code ?? null,
+                                    signal: signal || null,
+                                    recovered: false,
+                                    restartAttempt: netdRestartTimestamps.length
+                                });
+                            } catch { /* ignore */ }
+                        }
+                        return;
+                    }
+
+                    netdRestartTimestamps.push(now);
+                    const attemptNo = netdRestartTimestamps.length;
+                    respawnInFlight = (async () => {
+                        let recovered = false;
+                        try {
+                            await new Promise((r) => setTimeout(r, 35));
+                            if (closingIntentionally) return;
+                            await closeCircuitBreaker();
+                            if (closingIntentionally) return;
+                            const respawned = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort);
+                            if (closingIntentionally) {
+                                try { await terminateChildProcess(respawned, { graceMs: 200 }); } catch {}
+                                return;
+                            }
+                            netdChild = respawned;
+                            recovered = true;
+                            attachUnexpectedExitWatcher(respawned);
+                        } catch {
+                            recovered = false;
+                            if (!closingIntentionally) {
+                                armFailClosedLoopbackCircuitBreaker();
+                            }
+                        } finally {
+                            respawnInFlight = null;
+                        }
+                        if (!closingIntentionally && onNetdUnexpectedExit) {
+                            try {
+                                onNetdUnexpectedExit({
+                                    profileId,
+                                    engine: 'xfrpc-netd',
+                                    pid: deadPid,
+                                    exitCode: code ?? null,
+                                    signal: signal || null,
+                                    recovered,
+                                    restartAttempt: attemptNo
+                                });
+                            } catch { /* ignore */ }
+                        }
+                    })();
                 });
-            }
+            };
+            attachUnexpectedExitWatcher(netdChild);
+
             const closeAll = () => {
                 if (closeAllPromise) return closeAllPromise;
                 closingIntentionally = true;
                 closeAllPromise = (async () => {
-                    closeCircuitBreaker();
+                    if (respawnInFlight) {
+                        try { await respawnInFlight; } catch { /* ignore */ }
+                    }
+                    await closeCircuitBreaker();
                     try { tcp2udp?.close(); } catch { /* ignore */ }
                     await Promise.allSettled([
                         terminateChildProcess(netdChild),
@@ -4009,6 +4245,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     ]);
                     try { innerRelay?.close(); } catch { /* ignore */ }
                     try { fs.rmSync(iniPath, { force: true }); } catch { /* ignore */ }
+                    try { fs.rmSync(tlsStateDir, { recursive: true, force: true }); } catch { /* ignore */ }
+                    try { fs.rmSync(tlsKeyDir, { recursive: true, force: true }); } catch { /* ignore */ }
                 })();
                 return closeAllPromise;
             };

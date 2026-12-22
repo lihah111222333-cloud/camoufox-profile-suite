@@ -1784,11 +1784,13 @@ export const api = {
     profileIds: string[],
     mode: CloudSyncMode,
     targetProjectId?: string | null,
+    options?: { adminWorkspace?: boolean },
   ): Promise<CloudSyncBatchResult> =>
     cmd<CloudSyncBatchResult>("cloud_sync_pull", {
       profileIds,
       mode,
       targetProjectId: targetProjectId ?? null,
+      ...(options?.adminWorkspace ? { adminWorkspace: true } : {}),
     }),
   launchMany: (ids: string[]): Promise<{ launched: string[]; failed: { id: string; error: string }[] }> =>
     cmd("launch_many", { ids }),

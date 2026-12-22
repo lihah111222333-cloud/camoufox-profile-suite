@@ -386,6 +386,7 @@ try {
                 || existingProfiles.length > 0
             );
             const expectedIdentitySha256 = ctx?.expectedIdentitySha256 || ctx?.bundle?.identitySha256 || null;
+            const acctCountryHint = String(ctx?.account?.exit_country || ctx?.account?.exitCountry || tok?.exit_country || '').trim().toUpperCase();
             // 账号 A 复用已有 profile 时绝不传硬编码 locale/timezoneId/os/window 覆盖冻结指纹
             const P_A = hasExistingProfile
                 ? {
@@ -397,6 +398,7 @@ try {
                     geoip: false,
                     humanize: false,
                     window: [1360, 900],
+                    ...(/^[A-Z]{2}$/.test(acctCountryHint) ? { country: acctCountryHint } : {}),
                     firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
                     ...(expectedIdentitySha256 ? { expectedIdentitySha256 } : {}),
                 };
