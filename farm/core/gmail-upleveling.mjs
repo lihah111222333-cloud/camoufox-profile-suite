@@ -80,7 +80,7 @@ async function clickFirst(page, patterns) {
 
 async function sendSmsViaPool({ number, body, edgeBase, log, onSms }) {
   if (!number || !body) return false;
-  const devRes = await edgeRequest(edgeBase, '/api/v1/sms/sendable-devices?limit=300', { budgetMs: 60000 });
+  const devRes = await edgeRequest(edgeBase, '/api/v1/sms/sendable-devices?channel=sms&limit=300', { budgetMs: 60000 });
   const all = (devRes && (devRes.devices || devRes.items)) || [];
   const rank = (d) => {
     const c = String(d.country_code || '').toUpperCase();

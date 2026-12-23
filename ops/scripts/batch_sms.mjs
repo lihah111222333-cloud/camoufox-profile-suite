@@ -752,7 +752,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   }
   log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次（7d 成功验证上限 ' + devVerifyLimit + ' 次）');
   log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 有发送记录 ' + sentDevs.size + ' 台（仅本时段）');
-  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=2000', 30);
+  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?channel=sms&limit=2000', 30);
   // 按用户要求：不做快卡评分。规则三条 —— 在线、有真实号码能发 SMS、国家与出口 IP 一致；
   // 然后在符合条件的池子里随机打散，避免反复打同一批卡。
   let exitCountry = process.env.EXIT_COUNTRY || '';

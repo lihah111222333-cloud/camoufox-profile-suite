@@ -454,7 +454,7 @@ async function allocateSmsNumber(client, country, usedSims) {
     const cc = String(country || '').toUpperCase();
     // 1) 优先：/api/v1/sms/sendable-devices（带 SIM + 在线，可收发）
     try {
-        const payload = await client.request(`/api/v1/sms/sendable-devices?limit=100${cc ? `&country=${cc}` : ''}`);
+        const payload = await client.request(`/api/v1/sms/sendable-devices?channel=sms&limit=100${cc ? `&country=${cc}` : ''}`);
         const rows = Array.isArray(payload?.devices) ? payload.devices
             : Array.isArray(payload?.items) ? payload.items
                 : Array.isArray(payload) ? payload : [];

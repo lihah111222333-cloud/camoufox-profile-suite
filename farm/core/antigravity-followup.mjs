@@ -15,7 +15,7 @@ const SD = await import(ROOT + '/farm/core/state-dir.mjs');
 const VO = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const L = await import(ROOT + '/farm/core/resource-lock.mjs');
 
-const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18085';
+const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083'; // 2026-12-23: 默认端口对齐 batch_sms（18085 没人监听，导致 AF 没有可用发信设备）
 const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
   ? path.resolve(String(process.env.SIGNUP_EVENT_SPOOL).trim())
   : SD.resolveFarmStateFile('verification-events.jsonl');
@@ -350,7 +350,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       // 收码/发信设备筛选：在线、有 SIM、排除 SIM 历史 blocked、排除服务端配额/7d 成功>=2。
       let sj = null;
       for (let a = 1; a <= 5; a += 1) {
-        sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=2000').catch(() => null);
+        sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?channel=sms&limit=2000').catch(() => null);
         if (sj && ((sj.devices && sj.devices.length) || (sj.items && sj.items.length))) break;
         log('AF 设备列表为空（edge 502/抖动），3 秒后重试 ' + a + '/5');
         await sleep(3000);

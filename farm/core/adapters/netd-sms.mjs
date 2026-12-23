@@ -52,7 +52,7 @@ export function createNetdSmsAdapter(opts = {}) {
     async function listSendable(country) {
         const cc = String(country || '').toUpperCase();
         const payload = await client.request(
-            `/api/v1/sms/sendable-devices?limit=100${cc ? `&country=${encodeURIComponent(cc)}` : ''}`
+            `/api/v1/sms/sendable-devices?channel=sms&limit=100${cc ? `&country=${encodeURIComponent(cc)}` : ''}`
         );
         const rows = Array.isArray(payload?.devices) ? payload.devices
             : Array.isArray(payload?.items) ? payload.items
