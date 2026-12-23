@@ -158,6 +158,39 @@ async function waitStage(page, prev, ms) {
     return null;
 }
 
+// Google 注册页按钮文案随 locale 变；多语言 Next 字典 + 结构兜底，避免一换国家就超时（2026-12-23）
+const NEXT_LABELS = [
+    'Next', 'Continue', 'Tiếp theo', 'Tiep theo', 'Berikutnya', 'Seterusnya', 'Lanjutkan', 'បន្ទាប់', 'ถัดไป',
+    '下一步', '继续', '次へ', '続行', '다음', 'Weiter', 'Fortfahren', 'Suivant', 'Continuer', 'Siguiente', 'Continuar',
+    'Volgende', 'Doorgaan', 'Avanti', 'Continua', 'Próximo', 'Dalej', 'Næste', 'Nästa', 'Fortsätt', 'Seuraava', 'Jatka',
+    'Další', 'Pokračovat', 'Następny', 'Következő', 'Tovább', 'Următor', 'Continuă', 'Sonraki', 'Devam',
+    'التالي', 'متابعة', 'הבא', 'המשך', 'Sledeće', 'Nastavi', 'Naprijed', 'Selanjutnya', 'Kitas', 'Tęsti', 'Turpināt', 'Järgmine', 'Edasi',
+];
+const NEXT_RE = new RegExp('^\\s*(?:' + NEXT_LABELS.join('|') + ')\\s*$', 'i');
+
+/** 点「下一步」：多语言文本匹配 → 结构兜底（jsname 主按钮）→ 回车兜底 */
+export async function clickNextButton(page, { log = () => {} } = {}) {
+    const byText = page.locator('button, [role="button"]').filter({ hasText: NEXT_RE }).first();
+    try {
+        await byText.waitFor({ state: 'visible', timeout: 8000 });
+        await byText.click({ timeout: 10000 });
+        return true;
+    } catch { /* 走结构兜底 */ }
+    const structural = page.locator('button[jsname="LgbsSe"], button:has(span[jsname="V67aGc"])');
+    const n = await structural.count().catch(() => 0);
+    for (let i = n - 1; i >= 0; i -= 1) {
+        const b = structural.nth(i);
+        const vis = await b.isVisible().catch(() => false);
+        const dis = await b.isDisabled().catch(() => true);
+        if (vis && !dis) {
+            await b.click({ timeout: 10000 }).catch(() => {});
+            log('下一步按钮：多语言文本未命中，用结构兜底点击');
+            return true;
+        }
+    }
+    try { await page.keyboard.press('Enter'); log('下一步按钮：用回车兜底'); return true; } catch { return false; }
+}
+
 /**
  * 走完注册表单（姓名 → 生日性别 → 用户名 → 密码），返回 { email, password }
  * 注意：这里不碰手机验证，调用方拿到二维码后自己决定用扫码还是别的方式。
@@ -180,7 +213,7 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
     await page.locator('input[name="lastName"]').fill(identity.lastName);
     await pause();
     log('姓名已填，下一步');
-    await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
+    await clickNextButton(page, { log });
     await waitStage(page, 'name', 15000);
     await pause();
 
@@ -200,7 +233,7 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
     await page.locator('ul[aria-label="Gender"] li[role="option"]').filter({ hasText: new RegExp('^' + identity.gender + '$', 'i') }).first().click();
     await pause();
     log('生日/性别已填，下一步');
-    await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
+    await clickNextButton(page, { log });
     const afterBirthday = await waitStage(page, 'birthday', 15000);
     if (!afterBirthday) {
         const pth = await page.evaluate(() => location.pathname).catch(() => '');
@@ -228,7 +261,7 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
         await page.locator('input[name="Username"]').fill(username);
         await pause();
         log('账号已填，下一步');
-        await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
+        await clickNextButton(page, { log });
         await pause();
         const unameWaitMs = Number(process.env.USERNAME_NEXT_WAIT_MS || 30000);
         st = (await waitStage(page, 'username', unameWaitMs)) || (await domStage(page));
@@ -248,7 +281,7 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
             for (let i = 0; i < n; i += 1) { await pw.nth(i).fill(password); await pause(); }
             passwordFilled = true;
             log('密码已填，下一步');
-            await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
+            await clickNextButton(page, { log });
             await waitStage(page, 'password', 15000);
             st = await domStage(page);
         }
@@ -316,8 +349,7 @@ export async function resolveUsernameIfTaken(page, { log = () => {} } = {}) {
         if (!got) { log('用户名输入没生效，重试'); await page.waitForTimeout(800); continue; }
         log('用户名被占用，改为 ' + got);
         await page.waitForTimeout(400);
-        const next = page.locator('button:has-text("Next")').first();
-        if (await next.count().catch(() => 0)) await next.click().catch(() => {});
+        await clickNextButton(page, { log });
         await page.waitForTimeout(3000);
         const after = await bodyText();
         if (!/username is taken|already taken|已被占用/i.test(after)) {

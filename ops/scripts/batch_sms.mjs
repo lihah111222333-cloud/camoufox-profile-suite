@@ -1368,7 +1368,7 @@ async function runOne(idx, exit) {
     const pa = await A.getPage();
     await S.assertFingerprintCoherent(pa, { log });
     await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
-    await pa.goto('https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await pa.goto('https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp&hl=en', { waitUntil: 'domcontentloaded', timeout: 60000 });
     const { email, password, identity } = await S.fillSignupForm(pa, { log, username: presetUser, password: presetPass });
     // 用户名被占用时表单会偷偷换一个名字，此时 profileId 与真实账号就对不上了。
     // 身份绑定是硬要求，所以直接放弃这一单、下一轮用新身份重来。
