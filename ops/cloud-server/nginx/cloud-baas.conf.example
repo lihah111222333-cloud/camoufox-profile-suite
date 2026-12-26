@@ -107,7 +107,7 @@ server {
         proxy_set_header Connection "";
     }
 
-    # Optional public_baas extension routes (e.g. /api/ext/promo/policy)
+    # Optional public_baas extension routes (e.g. /api/ext/promo/health)
     location /api/ext/ {
         limit_req zone=cfx_baas_api burst=20 nodelay;
         proxy_pass http://camoufox_cloud_baas;

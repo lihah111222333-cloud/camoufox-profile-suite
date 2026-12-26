@@ -9,7 +9,7 @@
 | 业务诉求 | 推荐交付组合 | 需装 App？ | 需敲门？ |
 | :--- | :--- | :-: | :-: |
 | 业务后台调 API 拉起云端可视无痕/持久化浏览器（新开页或 `iframe` 嵌入） | 复用公网 `cloud-baas`（或独立 `<biz>-cloud` 网关） + 新增专属轻 SDK `sdk-<biz>` | **否** | **否** |
-| 业务有独立云端策略（强制水印、专属剪贴板限制、专属 `/api/ext/<biz>/*` 路由） | 新增 `extensions/<biz>/cloud-plugin.mjs` + `products/<biz>-cloud` + `products/sdk-<biz>` | **否** | **否** |
+| 业务需要独立云端扩展路由（如专属 `/api/ext/<biz>/*` 端点或独立业务钩子） | 新增 `extensions/<biz>/cloud-plugin.mjs` + `products/<biz>-cloud` + `products/sdk-<biz>`（`extensions/promo-channel` 即为空白参考骨架） | **否** | **否** |
 | 业务需要操作员在本地零延迟运行浏览器或自定义桌面 HUD | 新增 `products/<biz>-client`（含 `tauri.overlay.json` 与独立 Cargo feature） | **是** | 按需 |
 
 ---
@@ -83,7 +83,7 @@ extensions/acme-ops/
   },
   "securityGate": {
     "forbiddenFrontendMarkers": ["__TAURI__", "@tauri-apps", "AdminGateLogin", "/api/admin/users", "farm/core"],
-    "forbiddenSdkMarkers": ["pool-platform", "promo-channel", "openOAuthOnboarding", "fetchPromoPolicy", "AdminGateLogin", "farm/core", "@tauri-apps", "__TAURI__"],
+    "forbiddenSdkMarkers": ["pool-platform", "promo-channel", "openOAuthOnboarding", "createPromoBrowserSdk", "AdminGateLogin", "farm/core", "@tauri-apps", "__TAURI__"],
     "forbiddenArchiveGlobs": ["**/src-tauri/**", "**/desktop/**", "**/cloud-server/**", "**/farm/**", "**/biz/**", "**/.env", "**/sources.json"],
     "expectedExports": ["SDK_PRODUCT_ID", "createAcmeOpsBrowserSdk"],
     "disabledRouteProbes": []

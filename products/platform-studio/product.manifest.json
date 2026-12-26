@@ -35,8 +35,6 @@
     "enableS2sEmbedApi": false,
     "allowKnockFreePublicAccess": false,
     "allowedFrameAncestors": [],
-    "defaultClipboardMode": "both",
-    "forceWatermark": false,
     "mountAdminRoutes": true,
     "mountLocalSyncRoutes": true,
     "allowRawSecretReveal": true

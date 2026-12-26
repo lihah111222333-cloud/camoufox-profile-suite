@@ -43,10 +43,8 @@ export const SCOPED_TOKEN_PREFIX = 'cfx_sc_';
 export const DEFAULT_TICKET_TTL_SEC = 60;
 export const DEFAULT_MAX_DURATION_SEC = 1800;
 export const MAX_ALLOWED_DURATION_SEC = 14400;
-export const VALID_CLIPBOARD_MODES = Object.freeze(['both', 'to_remote_only', 'disabled']);
 export const VALID_SESSION_MODES = Object.freeze(['ephemeral', 'persistent']);
 
-const VALID_CLIPBOARD_MODE_SET = new Set(VALID_CLIPBOARD_MODES);
 const VALID_SESSION_MODE_SET = new Set(VALID_SESSION_MODES);
 const DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS = 1500;
 const DEFAULT_PLUGIN_DIR_NAME = 'extensions';
@@ -616,17 +614,6 @@ function readBaasJsonBody(req, maxBytes = 256 * 1024) {
     });
 }
 
-function formatWatermark(template, vars) {
-    return String(template || '{tenantId} · {operatorId} · {timestamp}')
-        .replace(/\{tenantId\}/g, String(vars.tenantId || 'default'))
-        .replace(/\{productId\}/g, String(vars.productId || 'cloud-baas'))
-        .replace(/\{operatorId\}/g, String(vars.operatorId || 'operator'))
-        .replace(/\{subjectId\}/g, String(vars.subjectId || ''))
-        .replace(/\{sessionShort\}/g, String(vars.sessionId || '').slice(0, 8))
-        .replace(/\{channel\}/g, String(vars.channel || vars.tenantId || 'promo'))
-        .replace(/\{timestamp\}/g, String(vars.timestamp || new Date().toISOString().slice(0, 16).replace('T', ' ')));
-}
-
 function isBaasRequestOriginAllowed(req, extraAllowedOrigins = []) {
     const rawOrigin = req?.headers?.origin;
     if (rawOrigin === undefined || rawOrigin === '') {
@@ -653,9 +640,6 @@ export function createCloudBaasSessionManager({
     streamNodeAdapter = null,
     sessionLauncher = null,
     allowedFrameAncestors = process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
-    defaultClipboardMode = process.env.CLOUD_DEFAULT_CLIPBOARD_MODE || 'both',
-    forceWatermark = process.env.CLOUD_FORCE_WATERMARK === '1',
-    defaultWatermarkTemplate = '{tenantId} · {operatorId} · {timestamp}',
     defaultMaxDurationSec = Number(process.env.CLOUD_DEFAULT_MAX_DURATION_SEC || DEFAULT_MAX_DURATION_SEC),
     maxDurationCapSec = Number(process.env.CLOUD_MAX_DURATION_CAP_SEC || MAX_ALLOWED_DURATION_SEC),
     ticketTtlSec = Number(process.env.CLOUD_TICKET_TTL_SEC || DEFAULT_TICKET_TTL_SEC),
@@ -674,9 +658,6 @@ export function createCloudBaasSessionManager({
     const cleanProductId = String(productId || 'cloud-baas').trim() || 'cloud-baas';
     const cleanDefaultTenantId = String(defaultTenantId || 'default').trim() || 'default';
     const normalizedGlobalAncestors = parseFrameAncestorsAllowlist(allowedFrameAncestors);
-    const normalizedDefaultClipboard = VALID_CLIPBOARD_MODE_SET.has(String(defaultClipboardMode || '').trim().toLowerCase())
-        ? String(defaultClipboardMode).trim().toLowerCase()
-        : 'both';
     const effectiveDefaultMaxDuration = Math.max(
         30,
         Math.min(MAX_ALLOWED_DURATION_SEC, Math.floor(Number(defaultMaxDurationSec) || DEFAULT_MAX_DURATION_SEC))
@@ -903,8 +884,6 @@ export function createCloudBaasSessionManager({
             promoteOnClose: Boolean(session.promoteOnClose),
             status: session.status,
             viewers: session.wsClients.size,
-            clipboardMode: session.clipboardMode,
-            watermarkText: session.watermarkText,
             embed: session.embed,
             createdAt: session.createdAt,
             expiresAt: session.expiresAt,
@@ -1274,7 +1253,6 @@ export function createCloudBaasSessionManager({
         const subjectLabel = String(
             body?.subjectLabel || (sessionMode === 'ephemeral' && !rawSubjectId ? '无痕浏览器' : subjectId)
         ).trim().slice(0, 160);
-        const channel = String(body?.channel || requestedTenantId).trim().slice(0, 64);
 
         const validatedStartUrl = validateStartUrl(body?.startUrl);
         const captureCallback = normalizeCaptureCallbackConfig(body?.captureCallback);
@@ -1290,16 +1268,6 @@ export function createCloudBaasSessionManager({
             ? body.promoteOnClose
             : false;
 
-        let clipboardMode = body?.clipboardMode !== undefined && body?.clipboardMode !== null
-            ? String(body.clipboardMode).trim().toLowerCase()
-            : normalizedDefaultClipboard;
-        if (!VALID_CLIPBOARD_MODE_SET.has(clipboardMode)) {
-            throw Object.assign(
-                new Error(`Invalid clipboardMode "${clipboardMode}" (expected ${VALID_CLIPBOARD_MODES.join(' | ')})`),
-                { status: 400, code: 'invalid_clipboard_mode' }
-            );
-        }
-
         let requestedMaxDurationSec = Number(body?.maxDurationSec ?? body?.ttlSec ?? effectiveDefaultMaxDuration);
         if (!Number.isFinite(requestedMaxDurationSec) || requestedMaxDurationSec <= 0) {
             requestedMaxDurationSec = effectiveDefaultMaxDuration;
@@ -1310,10 +1278,6 @@ export function createCloudBaasSessionManager({
             Math.min(effectiveDurationCap, tenantCap, Math.floor(requestedMaxDurationSec))
         );
 
-        let watermarkText = typeof body?.watermarkText === 'string'
-            ? body.watermarkText.trim().slice(0, 200)
-            : (typeof body?.watermark === 'string' ? body.watermark.trim().slice(0, 200) : '');
-
         const embed = Boolean(body?.embed);
         const webhookUrl = validateWebhookUrl(body?.webhookUrl, { allowPrivateHosts: allowPrivateWebhookHosts });
         const requestAncestors = parseFrameAncestorsAllowlist(body?.allowedFrameAncestors || []);
@@ -1323,20 +1287,17 @@ export function createCloudBaasSessionManager({
             ...requestAncestors
         ]);
 
-        // Run registered plugin policy hooks (e.g. promo-channel forced watermark / clipboard cap / duration cap)
+        // Run optional registered extension session hooks
         const sessionIdPreview = crypto.randomUUID();
         let policyDraft = {
             sessionId: sessionIdPreview,
             tenantId: requestedTenantId,
             productId: cleanProductId,
+            sessionMode,
             subjectId,
             subjectLabel,
             operatorId,
-            channel,
             executionPolicy: 'cloud_only',
-            clipboardMode,
-            watermarkText,
-            forceWatermark: Boolean(forceWatermark),
             maxDurationSec,
             embed
         };
@@ -1348,25 +1309,10 @@ export function createCloudBaasSessionManager({
             }
         }
 
-        clipboardMode = VALID_CLIPBOARD_MODE_SET.has(String(policyDraft.clipboardMode || '').toLowerCase())
-            ? String(policyDraft.clipboardMode).toLowerCase()
-            : normalizedDefaultClipboard;
         maxDurationSec = Math.max(
             30,
             Math.min(effectiveDurationCap, tenantCap, Math.floor(Number(policyDraft.maxDurationSec) || maxDurationSec))
         );
-        watermarkText = String(policyDraft.watermarkText || '').trim().slice(0, 200);
-        if ((forceWatermark || policyDraft.forceWatermark) && !watermarkText) {
-            watermarkText = formatWatermark(defaultWatermarkTemplate, {
-                tenantId: requestedTenantId,
-                productId: cleanProductId,
-                operatorId,
-                subjectId,
-                sessionId: sessionIdPreview,
-                channel,
-                timestamp: new Date(nowImpl()).toISOString().slice(0, 16).replace('T', ' ')
-            });
-        }
 
         // Check existing session for (tenantId, subjectId) — persistent sessions reuse/lease-lock;
         // ephemeral sessions always spawn fresh isolated incognito environments unless reuseExisting === true.
@@ -1416,7 +1362,6 @@ export function createCloudBaasSessionManager({
             fingerprintPreset,
             captureCallback,
             promoteOnClose,
-            clipboardMode,
             width: Number(body?.width) || 1440,
             height: Number(body?.height) || 900,
             maxDurationSec,
@@ -1448,8 +1393,6 @@ export function createCloudBaasSessionManager({
             callbackAutoClosing: false,
             promoteOnClose,
             status: 'running',
-            clipboardMode,
-            watermarkText,
             embed,
             allowedFrameAncestors: effectiveAncestors,
             proxyRedacted,
@@ -1495,7 +1438,6 @@ export function createCloudBaasSessionManager({
             operatorId,
             startUrl: session.startUrlRedacted,
             callbackCaptureEnabled: Boolean(captureCallback),
-            clipboardMode,
             embed,
             maxDurationSec
         });
@@ -1591,8 +1533,6 @@ export function createCloudBaasSessionManager({
                         autoClosing: Boolean(session.callbackAutoClosing)
                     })
                     : null,
-                watermarkText: session.watermarkText,
-                clipboardMode: session.clipboardMode,
                 embed: Boolean(tRec.embed),
                 expiresAt: session.expiresAt,
                 remainingSec: Math.max(0, Math.ceil((session.expiresAtMs - now) / 1000)),
@@ -1632,8 +1572,6 @@ export function createCloudBaasSessionManager({
                 viewerUrl: result.viewerUrl,
                 ticketExpiresAt: result.ticketExpiresAt,
                 expiresAt: result.session.expiresAt,
-                clipboardMode: result.session.clipboardMode,
-                watermarkText: result.session.watermarkText,
                 embed: result.session.embed
             });
             return true;
@@ -2230,9 +2168,6 @@ export function createPublicBaasServer({
     tlsKeyPath = process.env.CLOUD_TLS_KEY || '',
     allowedFrameAncestors = process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
     s2sTokens = process.env.CLOUD_S2S_TOKENS_JSON || null,
-    defaultClipboardMode = 'both',
-    forceWatermark = false,
-    defaultWatermarkTemplate = '{tenantId} · {operatorId} · {timestamp}',
     defaultMaxDurationSec = DEFAULT_MAX_DURATION_SEC,
     maxDurationCapSec = MAX_ALLOWED_DURATION_SEC,
     ticketTtlSec = DEFAULT_TICKET_TTL_SEC,
@@ -2297,9 +2232,6 @@ export function createPublicBaasServer({
         streamNodeAdapter: effectiveStreamNodeAdapter,
         sessionLauncher,
         allowedFrameAncestors,
-        defaultClipboardMode,
-        forceWatermark,
-        defaultWatermarkTemplate,
         defaultMaxDurationSec,
         maxDurationCapSec,
         ticketTtlSec,

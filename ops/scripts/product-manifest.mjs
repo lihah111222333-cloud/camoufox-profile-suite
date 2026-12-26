@@ -372,7 +372,6 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
             for (const boolKey of [
                 'enableS2sEmbedApi',
                 'allowKnockFreePublicAccess',
-                'forceWatermark',
                 'mountAdminRoutes',
                 'mountLocalSyncRoutes',
                 'allowRawSecretReveal'
@@ -381,11 +380,14 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
                     errors.push(`cloud.${boolKey} must be a boolean`);
                 }
             }
+            if (c.forceWatermark !== undefined && typeof c.forceWatermark !== 'boolean') {
+                errors.push('cloud.forceWatermark must be a boolean when provided');
+            }
             if (!isStringArray(c.allowedFrameAncestors)) {
                 errors.push('cloud.allowedFrameAncestors must be an array of strings');
             }
-            if (!VALID_CLIPBOARD_MODE_SET.has(c.defaultClipboardMode)) {
-                errors.push(`cloud.defaultClipboardMode must be one of [${VALID_CLIPBOARD_MODES.join(', ')}]`);
+            if (c.defaultClipboardMode !== undefined && !VALID_CLIPBOARD_MODE_SET.has(c.defaultClipboardMode)) {
+                errors.push(`cloud.defaultClipboardMode must be one of [${VALID_CLIPBOARD_MODES.join(', ')}] when provided`);
             }
         }
     } else if (hasCloudTarget) {

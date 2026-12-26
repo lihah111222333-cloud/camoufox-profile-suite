@@ -4,7 +4,7 @@
 //
 // Security & Isolation Guarantees:
 //   - Hard-locked to product="promo-cloud", mode="public_baas", executionPolicy="cloud_only"
-//   - allowRawSecretReveal=false, forceWatermark=true, defaultClipboardMode="to_remote_only"
+//   - allowRawSecretReveal=false
 //   - Zero static dependency on Admin/Vault/Sync gateway.mjs, PostgreSQL, farm/, or biz/
 //   - Cold-starts cleanly in isolated product tarballs (zero DB / zero desktop backend required)
 
@@ -51,9 +51,6 @@ export function createPromoGateway(options = {}) {
         ...options,
         productId: 'promo-cloud',
         serviceName: 'camoufox-promo-gateway',
-        forceWatermark: true,
-        defaultClipboardMode: options.defaultClipboardMode === 'disabled' ? 'disabled' : 'to_remote_only',
-        defaultWatermarkTemplate: options.defaultWatermarkTemplate || 'PROMO · {channel} · {operatorId} · {sessionShort} · {timestamp}',
         allowedExtensions
     });
 }

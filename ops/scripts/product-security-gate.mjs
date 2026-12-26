@@ -871,7 +871,6 @@ for (const k of keys) {
             baseUrl: 'https://probe.camoufox.invalid',
             s2sToken: 'probe-s2s-token',
             tenantId: 'probe-tenant',
-            channelId: 'probe-channel',
             webhookSecret: 'probe-secret',
             fetchImpl: async () => ({
                 ok: true,

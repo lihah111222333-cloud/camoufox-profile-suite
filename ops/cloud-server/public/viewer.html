@@ -68,30 +68,6 @@
       position: relative;
       overflow: hidden;
     }
-    #watermarkLayer {
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      user-select: none;
-      -webkit-user-select: none;
-      z-index: 15;
-      overflow: hidden;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      grid-template-rows: repeat(3, 1fr);
-      align-items: center;
-      justify-items: center;
-    }
-    .wm-tile {
-      transform: rotate(-24deg);
-      color: rgba(255, 255, 255, 0.14);
-      font-size: 14px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      white-space: nowrap;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-      padding: 8px 14px;
-    }
     #overlay {
       position: absolute;
       inset: 0;
@@ -202,7 +178,6 @@
     </div>
   </div>
   <div id="screen">
-    <div id="watermarkLayer" class="hidden" aria-hidden="true"></div>
     <div id="overlay">
       <h2 id="ovTitle">会话已断开</h2>
       <p id="ovDetail">浏览器已关闭或管理员已收回您的访问权限。</p>
@@ -273,7 +248,6 @@
     const ephemeralBadge = document.getElementById('ephemeralBadge');
     const countdownBadge = document.getElementById('countdownBadge');
     const screenEl = document.getElementById('screen');
-    const watermarkLayer = document.getElementById('watermarkLayer');
     const overlay = document.getElementById('overlay');
     const ovTitle = document.getElementById('ovTitle');
     const ovDetail = document.getElementById('ovDetail');
@@ -300,7 +274,6 @@
     let baasSessionMode = 'persistent';
     let baasWsPath = '';
     let baasWsProtocol = 'cfx-vnc-v1';
-    let baasClipboardMode = 'both';
     let baasExpiresAtMs = 0;
     let countdownTimer = null;
     let callbackPollTimer = null;
@@ -398,44 +371,6 @@
         if (btnReturn) btnReturn.classList.add('hidden');
       } else if (isFramed && !isTicketMode && btnBackToConsole) {
         btnBackToConsole.classList.remove('hidden');
-      }
-    }
-
-    function renderWatermark(text) {
-      if (!watermarkLayer) return;
-      const clean = String(text || '').trim();
-      watermarkLayer.innerHTML = '';
-      if (!clean) {
-        watermarkLayer.classList.add('hidden');
-        return;
-      }
-      for (let i = 0; i < 9; i += 1) {
-        const span = document.createElement('span');
-        span.className = 'wm-tile';
-        span.textContent = clean;
-        watermarkLayer.appendChild(span);
-      }
-      watermarkLayer.classList.remove('hidden');
-    }
-
-    function applyClipboardPolicy(mode) {
-      const normalized = mode === 'disabled' || mode === 'to_remote_only' ? mode : 'both';
-      baasClipboardMode = normalized;
-      if (!btnClip) return;
-      if (normalized === 'disabled') {
-        btnClip.disabled = true;
-        btnClip.classList.add('hidden');
-        btnClip.title = '当前策略已禁用剪贴板同步';
-      } else if (normalized === 'to_remote_only') {
-        btnClip.disabled = false;
-        btnClip.classList.remove('hidden');
-        btnClip.textContent = '单向发送到云端 (Ctrl+V)';
-        btnClip.title = '仅允许本地文本单向粘贴到云端（禁止云端剪贴板回传本地）';
-      } else {
-        btnClip.disabled = false;
-        btnClip.classList.remove('hidden');
-        btnClip.textContent = '同步剪贴板 (Ctrl+V)';
-        btnClip.title = '通过 RFB 剪贴板发送文本到云端浏览器，发送后请在远程画面内按 Ctrl+V 粘贴';
       }
     }
 
@@ -566,7 +501,6 @@
     }
 
     function openClipModal() {
-      if (baasClipboardMode === 'disabled') return;
       clipInput.value = '';
       clipModal.classList.remove('hidden');
       setTimeout(() => clipInput.focus(), 0);
@@ -604,14 +538,14 @@
         try { prev.disconnect(); } catch {}
       }
       for (const child of Array.from(screenEl.children)) {
-        if (child !== overlay && child !== watermarkLayer) {
+        if (child !== overlay) {
           child.remove();
         }
       }
     }
 
     function sendClipboardToRemote(text) {
-      if (!text || !rfb || baasClipboardMode === 'disabled') return;
+      if (!text || !rfb) return;
       rfb.clipboardPasteFrom(text);
       statusEl.textContent = '已同步到云端剪贴板（请在远程画面内按 Ctrl+V 粘贴）';
       showToast('已同步到云端剪贴板，请在远程画面内按 Ctrl+V 粘贴', 'ok', 3000);
@@ -646,7 +580,7 @@
         if (rfb !== nextRfb) return;
         dot.className = 'dot ok';
         statusEl.textContent = '已连接（云端实时推流）';
-        emitParentLifecycle('cfx:connected', { clipboardMode: baasClipboardMode });
+        emitParentLifecycle('cfx:connected');
       });
 
       nextRfb.addEventListener('disconnect', (ev) => {
@@ -713,8 +647,6 @@
 
       nextRfb.addEventListener('clipboard', (ev) => {
         if (rfb !== nextRfb) return;
-        // Enforce clipboardMode: only allow remote -> local clipboard write when mode === 'both'
-        if (baasClipboardMode !== 'both') return;
         const text = ev?.detail?.text;
         if (text && navigator.clipboard?.writeText) {
           navigator.clipboard.writeText(text).catch(() => {});
@@ -777,8 +709,6 @@
       titleEl.textContent = baasSessionMode === 'ephemeral' ? `无痕会话：${label}` : `会话：${label}`;
       document.title = `${label} — Camoufox 云端浏览器`;
 
-      applyClipboardPolicy(data.clipboardMode || 'both');
-      renderWatermark(data.watermarkText || '');
       if (data.expiresAt) {
         startCountdown(data.expiresAt);
       }
@@ -787,7 +717,6 @@
         subjectId: data.subjectId || null,
         sessionMode: baasSessionMode,
         callbackCaptureEnabled: Boolean(data.callbackCaptureEnabled),
-        clipboardMode: baasClipboardMode,
         expiresAt: data.expiresAt || null
       });
 
@@ -944,10 +873,6 @@
     });
 
     btnClip.addEventListener('click', async () => {
-      if (baasClipboardMode === 'disabled') {
-        showToast('当前策略已禁用剪贴板同步', 'error', 3000);
-        return;
-      }
       if (!rfb) {
         statusEl.textContent = '当前未连接云端画面，无法发送剪贴板';
         showToast('当前未连接云端画面，无法发送剪贴板', 'error', 3500);

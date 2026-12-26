@@ -179,7 +179,7 @@ test('pack-sdk packages real sdk-pool-platform and sdk-promo .tgz tarballs passi
         assert.ok(promoG4.culprit.exportedKeys.includes('createPromoBrowserSdk'));
         assert.ok(promoG4.culprit.exportedKeys.includes('mountPromoBrowserModal'));
         assert.ok(
-            promoG4.culprit.factorySmoke.some((s) => s.factory === 'createPromoBrowserSdk' && s.methods.includes('fetchPromoPolicy'))
+            promoG4.culprit.factorySmoke.some((s) => s.factory === 'createPromoBrowserSdk' && s.methods.includes('openPromoBrowser'))
         );
 
         // 3. Non-SDK product is rejected cleanly
@@ -213,7 +213,7 @@ test('product-security-gate blocks SDK cross-project leaks, missing exports, G1 
         assert.ok(g1Res.culprit.violations.some((v) => v.includes('cloud must be null')));
         assert.ok(g1Res.culprit.violations.some((v) => v.includes('exactly 1 project extension')));
 
-        // 2. G3 cross-project leak: sdk-pool-platform tarball containing promo-channel / fetchPromoPolicy MUST fail
+        // 2. G3 cross-project leak: sdk-pool-platform tarball containing promo-channel / createPromoBrowserSdk MUST fail
         const leakedPoolTar = path.join(tmp, 'leaked-pool.tgz');
         createTarGz({
             'package/package.json': JSON.stringify({
@@ -228,13 +228,13 @@ test('product-security-gate blocks SDK cross-project leaks, missing exports, G1 
                 npmPackageName: '@camoufox-suite/sdk-pool-platform',
                 version: '1.0.0'
             }),
-            'package/index.mjs': 'export const leaked = "promo-channel"; export function fetchPromoPolicy() {}\n'
+            'package/index.mjs': 'export const leaked = "promo-channel"; export function createPromoBrowserSdk() {}\n'
         }, leakedPoolTar);
 
         const g3Leak = runG3ArchiveAudit({ manifest: poolManifest, artifactPath: leakedPoolTar });
         assert.equal(g3Leak.passed, false);
         assert.ok(g3Leak.culprit.violations.some((v) => v.includes('promo-channel')));
-        assert.ok(g3Leak.culprit.violations.some((v) => v.includes('fetchPromoPolicy')));
+        assert.ok(g3Leak.culprit.violations.some((v) => v.includes('createPromoBrowserSdk')));
 
         // 3. G3 external dependencies check: non-empty dependencies in package.json MUST fail
         const heavyDepsTar = path.join(tmp, 'heavy-deps.tgz');

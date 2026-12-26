@@ -234,7 +234,8 @@ test('web-shim and split i18n packs export cleanly with strict pure-cloud zero-l
 
     const tPromoZh = i18nCore.createPackTranslator([i18nCore.coreMessages, i18nPromo.promoMessages], 'zh');
     assert.equal(tPromoZh('core.policyBadge'), '纯云端 · 数据零落地 · 免敲门');
-    assert.equal(tPromoZh('promo.durationRule', { minutes: 45 }), '单次会话时长上限：45 分钟');
+    assert.equal(tPromoZh('promo.badge'), '纯云端版');
+    assert.equal(tPromoZh('promo.title'), '云端浏览器工作台');
 
     // Transpiled i18n/index.ts loader
     const i18nIndex = await importTranspiledI18nIndex();
@@ -263,12 +264,19 @@ test('web-shim and split i18n packs export cleanly with strict pure-cloud zero-l
 
     // Pure-cloud entries must never import admin/operator i18n packs, legacy i18n.ts, App.tsx, or api.ts
     const promoSrc = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'entries', 'promo-cloud.tsx'), 'utf8');
+    const promoI18nSrc = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'i18n', 'promo.ts'), 'utf8');
     const baasSrc = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'entries', 'cloud-baas.tsx'), 'utf8');
     for (const [name, src] of [['promo-cloud.tsx', promoSrc], ['cloud-baas.tsx', baasSrc]]) {
         assert.doesNotMatch(src, /from\s+['"]\.\.\/i18n\/(?:admin|operator|index)['"]/, `${name} must not import admin/operator/index i18n`);
         assert.doesNotMatch(src, /from\s+['"]\.\.\/(?:i18n|App|api)['"]/, `${name} must not import desktop monolith modules`);
     }
     assert.doesNotMatch(baasSrc, /from\s+['"]\.\.\/i18n\/promo['"]/, 'cloud-baas.tsx must only import i18n/core');
+
+    // promo-cloud shell stays minimal with zero fabricated policy/watermark/clipboard/duration hooks
+    for (const removed of ['/api/ext/promo/policy', 'forceWatermark', 'to_remote_only', 'maxDurationSec']) {
+        assert.equal(promoSrc.includes(removed), false, `promo-cloud.tsx must not contain removed marker ${removed}`);
+        assert.equal(promoI18nSrc.includes(removed), false, `i18n/promo.ts must not contain removed marker ${removed}`);
+    }
 });
 
 test('built dist-profiles/promo-cloud and dist-profiles/cloud-baas pass G2 byte scan when present', () => {

@@ -55,8 +55,6 @@ export function createCloudBaasGateway(options = {}) {
         ...options,
         productId: 'cloud-baas',
         serviceName: 'camoufox-cloud-baas-gateway',
-        forceWatermark: options.forceWatermark ?? (process.env.CLOUD_FORCE_WATERMARK === '1'),
-        defaultClipboardMode: options.defaultClipboardMode || process.env.CLOUD_DEFAULT_CLIPBOARD_MODE || 'both',
         allowedExtensions
     });
 }

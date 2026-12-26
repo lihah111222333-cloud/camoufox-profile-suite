@@ -399,13 +399,11 @@ test('P3.2 sdk-pool-platform: OAuth ephemeral onboarding, persistent pool accoun
 // 3. Project-Dedicated SDK: sdk-promo
 // ============================================================================
 
-test('P3.2 sdk-promo: policy fetch, forced watermark, to_remote_only clipboard & <=3600s duration cap', async () => {
+test('P3.2 sdk-promo: minimal passthrough skeleton without invented watermark/clipboard/policy restrictions', async () => {
     assert.equal(promoSdkMod.SDK_PRODUCT_ID, 'sdk-promo');
+    assert.equal('fetchPromoPolicy' in promoSdkMod, false, 'invented fetchPromoPolicy must be removed');
 
     const { fetchImpl, calls } = makeMockFetch(({ method, url }) => {
-        if (method === 'GET' && url.endsWith('/api/ext/promo/policy')) {
-            return { status: 200, json: { ok: true, policy: { forceWatermark: true, hardMaxDurationSec: 3600 } } };
-        }
         if (method === 'POST' && url.endsWith('/api/cloud/v1/sessions')) {
             return {
                 status: 201,
@@ -423,31 +421,38 @@ test('P3.2 sdk-promo: policy fetch, forced watermark, to_remote_only clipboard &
         baseUrl: 'https://promo.example.com',
         s2sToken: 'cfx_s2s_promo',
         tenantId: 'promo-tenant',
-        channelId: 'ch-shanghai-01',
         webhookSecret: 'promo_secret_1',
         fetchImpl
     });
+    assert.equal('fetchPromoPolicy' in sdk, false, 'sdk-promo skeleton must not expose invented fetchPromoPolicy');
 
-    const policy = await sdk.fetchPromoPolicy();
-    assert.equal(policy.ok, true);
-    assert.equal(calls[0].method, 'GET');
-    assert.equal(calls[0].url, 'https://promo.example.com/api/ext/promo/policy');
-
-    // Requesting 99999s must be clamped to <= 3600s; clipboardMode forced to_remote_only; watermark includes channelId
     const sess = await sdk.openPromoBrowser({
         startUrl: 'https://promo-target.example.com/campaign',
         operatorId: 'agent-007',
-        maxDurationSec: 99999
+        maxDurationSec: 7200
     });
     assert.equal(sess.sessionId, 'promo-sess-1');
-    const createBody = calls[1].body;
+    const createBody = calls[0].body;
     assert.equal(createBody.executionPolicy, 'cloud_only');
     assert.equal(createBody.sessionMode, 'ephemeral');
-    assert.equal(createBody.clipboardMode, 'to_remote_only');
-    assert.equal(createBody.forceWatermark, true);
-    assert.equal(createBody.maxDurationSec, 3600);
-    assert.ok(createBody.watermarkText.includes('ch-shanghai-01'));
-    assert.ok(createBody.watermarkText.includes('agent-007'));
+    assert.equal(createBody.startUrl, 'https://promo-target.example.com/campaign');
+    assert.equal(createBody.operatorId, 'agent-007');
+    assert.equal(createBody.embed, true);
+    assert.equal(createBody.maxDurationSec, 7200, 'skeleton must not clamp maxDurationSec to hardcoded 3600');
+    assert.equal('clipboardMode' in createBody, false, 'skeleton must not force clipboardMode');
+    assert.equal('forceWatermark' in createBody, false, 'skeleton must not force watermark');
+    assert.equal('watermarkText' in createBody, false, 'skeleton must not invent watermarkText');
+
+    // Persistent passthrough mode works when explicitly requested
+    await sdk.openPromoBrowser({
+        sessionMode: 'persistent',
+        subjectId: 'promo-subj-1',
+        operatorId: 'agent-008',
+        embed: false
+    });
+    assert.equal(calls[1].body.sessionMode, 'persistent');
+    assert.equal(calls[1].body.subjectId, 'promo-subj-1');
+    assert.equal(calls[1].body.embed, false);
 
     // Webhook verification
     const rawBody = JSON.stringify({ event: 'session.stopped', sessionId: 'promo-sess-1' });

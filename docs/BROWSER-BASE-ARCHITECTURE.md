@@ -58,7 +58,7 @@ flowchart LR
     end
 
     Taizi -->|"openOAuthOnboarding (无痕) / openPoolAccount (持久化)"| TLS
-    Promo -->|"openPromoBrowser (无痕 + 水印 + 剪贴板受限)"| TLS
+    Promo -->|"openPromoBrowser (纯云端可视浏览器)"| TLS
     Future --> TLS
     TLS --> BaaS
     BaaS --> S2S
@@ -123,11 +123,11 @@ sequenceDiagram
 
 | 接口 | 鉴权方式 | 职责与核心字段 |
 | :--- | :--- | :--- |
-| `POST /api/cloud/v1/sessions` | 租户 S2S Token (`Bearer cfx_s2s_...`) | 创建/复用云端可视浏览器。支持 `sessionMode: "ephemeral" \| "persistent"`（未传 `subjectId` 默认 `ephemeral`）、`startUrl`（仅允许 `http:`/`https:`）、`proxy`（响应与日志永不回显密码）、`fingerprintPreset`、`captureCallback`（`{ urlPattern?, redirectHosts?, loopbackPorts?, autoCloseOnCallback? }`）、`promoteOnClose`、`executionPolicy: "cloud_only"`、`clipboardMode`、`watermarkText`、`maxDurationSec`、`embed`、`webhookUrl`。 |
+| `POST /api/cloud/v1/sessions` | 租户 S2S Token (`Bearer cfx_s2s_...`) | 创建/复用云端可视浏览器。支持 `sessionMode: "ephemeral" \| "persistent"`（未传 `subjectId` 默认 `ephemeral`）、`startUrl`（仅允许 `http:`/`https:`）、`proxy`（响应与日志永不回显密码）、`fingerprintPreset`、`captureCallback`（`{ urlPattern?, redirectHosts?, loopbackPorts?, autoCloseOnCallback? }`）、`promoteOnClose`、`executionPolicy: "cloud_only"`、`maxDurationSec`、`embed`、`webhookUrl`。 |
 | `POST /api/cloud/v1/sessions/:id/ticket` | 租户 S2S Token | 为运行中会话重新签发一次性 `launchTicket`（旧 ticket 立即作废）。 |
 | `GET /api/cloud/v1/sessions/:id` | S2S Token 或单会话 `scopedToken` | 查询状态、`sessionMode`、脱敏 `startUrl`、`callbackCaptured`、`callbackEvent`（S2S 获取完整 `code/params`，前端 `scopedToken` 仅获安全事件摘要）。 |
 | `DELETE /api/cloud/v1/sessions/:id` | S2S Token 或单会话 `scopedToken` | 优雅关闭云端浏览器（`ephemeral` 销毁无痕 tmpdir，`persistent` 回写快照），释放租约并触发 `session.stopped` Webhook。 |
-| `POST /api/cloud/v1/sessions/redeem` | 一次性 `ticket` | 消费 `ticket` 换取内存 `scopedToken` 与视图配置（`sessionMode`、`callbackCaptureEnabled`、水印、剪贴板策略、`embed`）。 |
+| `POST /api/cloud/v1/sessions/redeem` | 一次性 `ticket` | 消费 `ticket` 换取内存 `scopedToken` 与视图配置（`sessionMode`、`callbackCaptureEnabled`、`embed`）。 |
 | `WSS /ws/cloud-vnc/:sessionId` | WS 子协议 `cfx-vnc-v1, bearer.<scopedToken>` | 桥接 RFB 像素流；`embed=1` 时向宿主广播 `cfx:ready / cfx:connected / cfx:disconnected / cfx:stopped / cfx:expired / cfx:oauth-callback`。 |
 
 ---
@@ -154,9 +154,9 @@ camoufox-profile-suite/
 │       └── tauri.overlay.json
 ├── extensions/                              # 业务扩展与项目专属轻 SDK 层（门禁：严禁被核心层反向 import；兄弟扩展 0 交叉引用）
 │   ├── pool-platform/sdk/index.mjs          # 号池台子专属 SDK（openOAuthOnboarding / openPoolAccount / Modal / Tab）
-│   ├── promo-channel/                       # 地推渠道云端插件 + 地推专属 SDK
-│   │   ├── cloud-plugin.mjs                 # /api/ext/promo/* + 强制水印/剪贴板/时长上限策略钩子
-│   │   └── sdk/index.mjs                    # fetchPromoPolicy / openPromoBrowser / mountPromoBrowserModal
+│   ├── promo-channel/                       # 地推空白扩展骨架（待后续按实际业务需求填充）
+│   │   ├── cloud-plugin.mjs                 # 极简插件骨架（仅挂 GET /api/ext/promo/health，不附加额外限制）
+│   │   └── sdk/index.mjs                    # 极简透传 SDK 骨架（openPromoBrowser / mountPromoBrowserModal）
 │   ├── google-antigravity/                  # Antigravity 资格核验 / 云端插件 / 桌面桥插件
 │   ├── account-vault/                       # Account Manager 桌面桥插件
 │   └── phone-edge-transport/                # 手机反向隧道与 phone-edge 传输适配器
@@ -183,7 +183,7 @@ camoufox-profile-suite/
   - 0 第三方 npm 依赖、0 `node:*` 硬依赖（内置纯 JS 常量时间 HMAC-SHA256），同时原生运行于 Node 20+ 后端与现代浏览器前端；
   - 仅封装通用协议能力：S2S 会话 CRUD（`createSession` / `openEphemeral` / `openPersistent` / `refreshTicket` / `getSession` / `stopSession`）、Webhook HMAC-SHA256 验签（`verifyWebhookSignature`）、Viewer URL 拼装（`buildViewerUrl`）、前端嵌页/弹窗/新标签页与严格 `event.origin` 校验的 `postMessage` 事件总线（`subscribeCloudBrowserEvents`）。
 - **`extensions/<project>/sdk/`（项目专属轻 SDK）**：
-  - 各项目独立维护自己的业务 API、安全默认策略与前端交互封装（如号池台子的 `openOAuthOnboarding` + `mountOAuthOnboardingModal`；地推的 `fetchPromoPolicy` + 强制水印/禁双向剪贴板/`<=3600s` 的 `openPromoBrowser`）；
+  - 各项目独立维护自己的业务 API 与前端交互封装（如号池台子的 `openOAuthOnboarding` + `mountOAuthOnboardingModal`；地推 `extensions/promo-channel` 当前保持极简空白骨架 `openPromoBrowser` + `mountPromoBrowserModal`，待后续按实际业务需求填充）；
   - 通过 `node ops/scripts/pack-sdk.mjs --product sdk-<project>` 独立打包为 0 外部重依赖的 `.tgz`，并由 `product-security-gate.mjs` G1/G3/G4（解压至空目录 0 `node_modules` 隔离 `import()` + 跨项目禁词字节扫描）强制验收。
 
 ---
@@ -193,9 +193,9 @@ camoufox-profile-suite/
 | 产品 ID | 业务归属与接入方式 | 需装 App？ | 需敲门？ | 执行策略 | 独立产物形态 | 构建位置（`AGENTS.md §1`） | 安全与裁剪红线 |
 | :--- | :--- | :-: | :-: | :--- | :--- | :--- | :--- |
 | **1. `cloud-baas`** | 通用公网云端浏览器网关（号池台子等业务方后端直连） | **否** | **否** | `cloud_only` | `cloud-baas-release-<ver>.tar.gz` | **100% `tp5`** | 物理不打包 Admin/Local/Farm/Extensions；仅认 S2S Token 与一次性 Ticket；禁本地同步与明文凭据。 |
-| **2. `promo-cloud`** | 地推纯云端网关（独立域名 HTTPS + `promo-channel` 插件） | **否** | **否** | `cloud_only` | `promo-cloud-release-<ver>.tar.gz` | **100% `tp5`** | 强制水印 + `to_remote_only` 剪贴板 + 会话时长上限；0 `@tauri-apps` / 0 桌面桥 / 0 管理路由。 |
-| **3. `sdk-pool-platform`** | 号池台子项目专属轻 SDK（可视无痕 OAuth 上号 + 持久化账号查看） | **否** | **否** | `cloud_only` | `@camoufox-suite/sdk-pool-platform-<ver>.tgz` | **100% `tp5`** | 0 外部重依赖 / 0 UI 框架 / 0 地推符号（禁 `promo-channel`/`fetchPromoPolicy`）/ G4 隔离 `import()` 探活。 |
-| **4. `sdk-promo`** | 地推项目专属轻 SDK（渠道策略查询 + 强制水印无痕浏览器） | **否** | **否** | `cloud_only` | `@camoufox-suite/sdk-promo-<ver>.tgz` | **100% `tp5`** | 0 外部重依赖 / 0 号池符号（禁 `pool-platform`/`openOAuthOnboarding`/`account-vault`）/ G4 隔离 `import()` 探活。 |
+| **2. `promo-cloud`** | 地推纯云端网关（独立域名 HTTPS + `promo-channel` 空白扩展骨架，待后续按实际业务需求填充） | **否** | **否** | `cloud_only` | `promo-cloud-release-<ver>.tar.gz` | **100% `tp5`** | 仅保留纯云端基座安全红线：0 `@tauri-apps` / 0 桌面桥 / 0 管理路由 / 0 本地同步 / 0 明文凭据。 |
+| **3. `sdk-pool-platform`** | 号池台子项目专属轻 SDK（可视无痕 OAuth 上号 + 持久化账号查看） | **否** | **否** | `cloud_only` | `@camoufox-suite/sdk-pool-platform-<ver>.tgz` | **100% `tp5`** | 0 外部重依赖 / 0 UI 框架 / 0 地推符号（禁 `promo-channel`/`createPromoBrowserSdk`）/ G4 隔离 `import()` 探活。 |
+| **4. `sdk-promo`** | 地推项目专属轻 SDK 骨架（极简透传 `openPromoBrowser` + 嵌页封装，待按需扩展） | **否** | **否** | `cloud_only` | `@camoufox-suite/sdk-promo-<ver>.tgz` | **100% `tp5`** | 0 外部重依赖 / 0 号池符号（禁 `pool-platform`/`openOAuthOnboarding`/`account-vault`）/ G4 隔离 `import()` 探活。 |
 | **5. `operator-client`** | 小哥受限桌面端（按需本地零延迟/HUD 时安装） | 按需 | 按需 | `local_sync` | 受限桌面 `.dmg` / `.exe` | UI/Win 在 `tp5`；macOS 签名在本机 | Cargo `product-operator-client` 互斥编译互锁 + Vite 静态裁剪 0 字节 Admin/Vault管理/Farm代码。 |
 | **6. `platform-studio`** | 内部管理员全功能总控台（保留敲门 + 本地调试 + 内部网关） | **是** | **是**（`:8443`） | `hybrid` | 融合版 `.dmg` / `.exe` + 内部云网关包 | UI/Win/Cloud 在 `tp5`；macOS 签名在本机 | 保留现有 `knockd` + TLS Pin + `admin_gate`，旧命令 100% 兼容。 |
 | **7. `<new-project>`** | 未来新业务项目（参见 [NEW-PROJECT-ONBOARDING.md](./NEW-PROJECT-ONBOARDING.md)） | 按需 | 按需 | 按 manifest | 4 步零改基座接入：`extensions/<biz>` + `products/<id>` + `registry.json` + `product:build` | 同上铁律 | 自动继承 L0 优化、严格依赖门禁与 L4 防泄漏门禁。 |

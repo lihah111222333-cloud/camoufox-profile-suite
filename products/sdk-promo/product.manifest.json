@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "sdk-promo",
   "displayName": "Camoufox Promo Channel Browser SDK",
-  "description": "Project-dedicated lightweight ESM SDK for field promotion channels (forced watermark, to_remote_only clipboard, promo policy query, ephemeral cloud browser).",
+  "description": "Project-dedicated lightweight ESM SDK skeleton for promo-cloud.",
   "npmPackageName": "@camoufox-suite/sdk-promo",
   "version": "1.0.0",
   "minCoreVersion": "1.0.192",

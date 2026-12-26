@@ -238,8 +238,6 @@ function createStrictProductFixtureRepo() {
             enableS2sEmbedApi: true,
             allowKnockFreePublicAccess: true,
             allowedFrameAncestors: [],
-            defaultClipboardMode: 'to_remote_only',
-            forceWatermark: true,
             mountAdminRoutes: false,
             mountLocalSyncRoutes: false,
             allowRawSecretReveal: false
@@ -285,8 +283,6 @@ function createStrictProductFixtureRepo() {
     baasManifest.displayName = 'Camoufox Cloud BaaS';
     baasManifest.extensions = [];
     baasManifest.cloud.productEnvId = 'cloud-baas';
-    baasManifest.cloud.forceWatermark = false;
-    baasManifest.cloud.defaultClipboardMode = 'both';
     baasManifest.frontend.entry = 'src/entries/cloud-baas.tsx';
     baasManifest.frontend.outDir = 'dist-profiles/cloud-baas';
     baasManifest.frontend.i18nPacks = ['core'];

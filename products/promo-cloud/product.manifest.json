@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "promo-cloud",
   "displayName": "Camoufox Promo Cloud",
-  "description": "Knock-free pure cloud browser product for field promotion channels with forced watermark and restricted clipboard.",
+  "description": "Knock-free pure cloud browser product using the promo-channel extension skeleton.",
   "version": "1.0.0",
   "minCoreVersion": "1.0.192",
   "targets": [
@@ -31,8 +31,6 @@
     "enableS2sEmbedApi": true,
     "allowKnockFreePublicAccess": true,
     "allowedFrameAncestors": [],
-    "defaultClipboardMode": "to_remote_only",
-    "forceWatermark": true,
     "mountAdminRoutes": false,
     "mountLocalSyncRoutes": false,
     "allowRawSecretReveal": false
@@ -73,6 +71,8 @@
     "exclude": [
       "fingerprint/desktop/*.mjs",
       "fingerprint/desktop/src-tauri/**",
+      "fingerprint/shared/sdk-core/**",
+      "extensions/**/sdk/**",
       "ops/cloud-server/data/**",
       "farm/**",
       "biz/**"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Pure-cloud web entry for Camoufox Promo Cloud (knock-free, cloud-only, zero local persistence).
+// Minimal pure-cloud web entry for Camoufox Promo Cloud (knock-free, cloud-only, zero local persistence).
 
 import { StrictMode, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
@@ -27,13 +27,6 @@ interface LifecycleRecord {
   readonly event: string;
   readonly at: string;
   readonly detail: string;
-}
-
-interface PromoPolicySummary {
-  readonly synced: boolean;
-  readonly clipboardMode: "to_remote_only" | "disabled" | "both";
-  readonly forceWatermark: boolean;
-  readonly maxDurationSec: number;
 }
 
 const PRODUCT_ID =
@@ -140,12 +133,6 @@ function PromoCloudApp() {
   const [status, setStatus] = useState<ViewerStatus>("idle");
   const [errorText, setErrorText] = useState("");
   const [events, setEvents] = useState<LifecycleRecord[]>([]);
-  const [policy, setPolicy] = useState<PromoPolicySummary>({
-    synced: false,
-    clipboardMode: "to_remote_only",
-    forceWatermark: true,
-    maxDurationSec: 3600,
-  });
 
   const t = useMemo(
     () => createPackTranslator([coreMessages, promoMessages], locale),
@@ -175,35 +162,6 @@ function PromoCloudApp() {
 
     setActiveViewerSrc(buildViewerUrl(initialTicket, true));
     setStatus("connecting");
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/ext/promo/policy", { credentials: "same-origin" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((body) => {
-        if (cancelled || !body || typeof body !== "object") return;
-        const raw = (body.policy && typeof body.policy === "object" ? body.policy : body) as Record<
-          string,
-          unknown
-        >;
-        const rawClip = String(raw.defaultClipboardMode ?? raw.clipboardMode ?? "to_remote_only");
-        const clipboardMode =
-          rawClip === "disabled" || rawClip === "both" ? rawClip : "to_remote_only";
-        const maxDuration = Number(raw.maxDurationSec ?? raw.defaultMaxDurationSec ?? 3600);
-        setPolicy({
-          synced: true,
-          clipboardMode,
-          forceWatermark: raw.forceWatermark !== false,
-          maxDurationSec: Number.isFinite(maxDuration) && maxDuration > 0 ? maxDuration : 3600,
-        });
-      })
-      .catch(() => {
-        // Policy endpoint is optional when rendering static shell standalone
-      });
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   useEffect(() => {
@@ -255,15 +213,6 @@ function PromoCloudApp() {
     setActiveViewerSrc(null);
     setStatus("stopped");
   };
-
-  const clipboardLabel =
-    policy.clipboardMode === "disabled"
-      ? t("promo.clipboardDisabled")
-      : policy.clipboardMode === "both"
-        ? t("promo.clipboardBoth")
-        : t("promo.clipboardToRemote");
-
-  const maxMinutes = Math.max(1, Math.round(policy.maxDurationSec / 60));
 
   return (
     <div
@@ -389,7 +338,7 @@ function PromoCloudApp() {
           <iframe
             src={activeViewerSrc}
             title={t("core.viewerFrameTitle")}
-            allow="clipboard-write"
+            allow="clipboard-read; clipboard-write"
             style={{
               flex: 1,
               width: "100%",
@@ -417,7 +366,7 @@ function PromoCloudApp() {
           style={{
             flex: 1,
             width: "100%",
-            maxWidth: "920px",
+            maxWidth: "820px",
             margin: "0 auto",
             padding: "32px 20px 44px",
             display: "grid",
@@ -503,107 +452,59 @@ function PromoCloudApp() {
                 </button>
               </div>
             </form>
+
+            <div style={{ marginTop: "14px", fontSize: "12px", color: "#64748b" }}>
+              {t("core.productLabel")}: {PRODUCT_ID} · {t("core.runtimeLabel")}: {PLATFORM_MODE} /{" "}
+              {EXECUTION_POLICY}
+            </div>
           </section>
 
-          <div
+          <section
             style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-              gap: "16px",
+              padding: "18px 20px",
+              borderRadius: "14px",
+              background: "rgba(15, 23, 42, 0.72)",
+              border: "1px solid rgba(148, 163, 184, 0.16)",
             }}
           >
-            <section
-              style={{
-                padding: "18px 20px",
-                borderRadius: "14px",
-                background: "rgba(15, 23, 42, 0.72)",
-                border: "1px solid rgba(148, 163, 184, 0.16)",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  marginBottom: "10px",
-                }}
-              >
-                <strong style={{ fontSize: "14px", color: "#f8fafc" }}>
-                  {t("promo.policyCardTitle")}
-                </strong>
-                <span style={{ fontSize: "11px", color: policy.synced ? "#6ee7b7" : "#94a3b8" }}>
-                  {policy.synced ? t("promo.channelActive") : t("promo.channelDefault")}
-                </span>
-              </div>
+            <strong style={{ display: "block", fontSize: "14px", color: "#f8fafc", marginBottom: "10px" }}>
+              {t("core.eventsTitle")}
+            </strong>
+            {events.length === 0 ? (
+              <div style={{ fontSize: "13px", color: "#64748b" }}>{t("core.eventsEmpty")}</div>
+            ) : (
               <ul
                 style={{
                   margin: 0,
-                  paddingLeft: "18px",
+                  padding: 0,
+                  listStyle: "none",
                   display: "grid",
                   gap: "6px",
-                  fontSize: "13px",
-                  color: "#cbd5e1",
-                  lineHeight: 1.5,
+                  fontSize: "12px",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
                 }}
               >
-                {policy.forceWatermark && <li>{t("promo.watermarkRule")}</li>}
-                <li>{t("promo.clipboardRule", { mode: clipboardLabel })}</li>
-                <li>{t("promo.durationRule", { minutes: maxMinutes })}</li>
-                <li>{t("promo.zeroDropRule")}</li>
+                {events.map((item) => (
+                  <li
+                    key={item.id}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                      padding: "5px 8px",
+                      borderRadius: "6px",
+                      background: "rgba(2, 6, 23, 0.55)",
+                    }}
+                  >
+                    <span style={{ color: "#38bdf8" }}>{item.event}</span>
+                    <span style={{ color: "#94a3b8" }}>
+                      {item.detail ? `${item.detail} · ${item.at}` : item.at}
+                    </span>
+                  </li>
+                ))}
               </ul>
-              <div style={{ marginTop: "12px", fontSize: "12px", color: "#64748b" }}>
-                {t("core.productLabel")}: {PRODUCT_ID} · {t("core.runtimeLabel")}: {PLATFORM_MODE} /{" "}
-                {EXECUTION_POLICY}
-              </div>
-            </section>
-
-            <section
-              style={{
-                padding: "18px 20px",
-                borderRadius: "14px",
-                background: "rgba(15, 23, 42, 0.72)",
-                border: "1px solid rgba(148, 163, 184, 0.16)",
-              }}
-            >
-              <strong style={{ display: "block", fontSize: "14px", color: "#f8fafc", marginBottom: "10px" }}>
-                {t("core.eventsTitle")}
-              </strong>
-              {events.length === 0 ? (
-                <div style={{ fontSize: "13px", color: "#64748b" }}>{t("core.eventsEmpty")}</div>
-              ) : (
-                <ul
-                  style={{
-                    margin: 0,
-                    padding: 0,
-                    listStyle: "none",
-                    display: "grid",
-                    gap: "6px",
-                    fontSize: "12px",
-                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  {events.map((item) => (
-                    <li
-                      key={item.id}
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        gap: "8px",
-                        padding: "5px 8px",
-                        borderRadius: "6px",
-                        background: "rgba(2, 6, 23, 0.55)",
-                      }}
-                    >
-                      <span style={{ color: "#38bdf8" }}>{item.event}</span>
-                      <span style={{ color: "#94a3b8" }}>
-                        {item.detail ? `${item.detail} · ${item.at}` : item.at}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </div>
+            )}
+          </section>
         </main>
       )}
     </div>

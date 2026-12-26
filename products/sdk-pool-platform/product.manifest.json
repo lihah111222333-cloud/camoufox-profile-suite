@@ -56,7 +56,6 @@
     ],
     "forbiddenSdkMarkers": [
       "promo-channel",
-      "fetchPromoPolicy",
       "createPromoBrowserSdk",
       "mountPromoBrowserModal",
       "AdminGateLogin",

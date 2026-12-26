@@ -265,8 +265,6 @@ test('cloud-baas-gateway enforces S2S auth, 1-time ticket replay/rotation, scope
                 operatorId: 'op-007',
                 executionPolicy: 'cloud_only',
                 embed: true,
-                clipboardMode: 'to_remote_only',
-                watermarkText: 'ALPHA · op-007',
                 maxDurationSec: 600,
                 webhookUrl: webhookMock.url
             })
@@ -278,8 +276,6 @@ test('cloud-baas-gateway enforces S2S auth, 1-time ticket replay/rotation, scope
         assert.ok(s1.launchTicket.startsWith('cfx_tkt_'));
         assert.ok(s1.viewerUrl.includes('/viewer.html?ticket='));
         assert.ok(s1.viewerUrl.includes('&embed=1'));
-        assert.equal(s1.clipboardMode, 'to_remote_only');
-        assert.equal(s1.watermarkText, 'ALPHA · op-007');
 
         const create2Res = await fetch(`${base}/api/cloud/v1/sessions`, {
             method: 'POST',
@@ -335,8 +331,6 @@ test('cloud-baas-gateway enforces S2S auth, 1-time ticket replay/rotation, scope
         assert.equal(redeemed.ok, true);
         assert.ok(redeemed.scopedToken.startsWith('cfx_sc_'));
         assert.equal(redeemed.sessionId, s1.sessionId);
-        assert.equal(redeemed.clipboardMode, 'to_remote_only');
-        assert.equal(redeemed.watermarkText, 'ALPHA · op-007');
         assert.equal(redeemed.embed, true);
         assert.equal(redeemed.wsProtocol, CLOUD_VNC_SUBPROTOCOL);
 
@@ -474,9 +468,9 @@ test('cloud-baas-gateway enforces S2S auth, 1-time ticket replay/rotation, scope
 });
 
 // ===========================================================================
-// 2. promo-gateway.mjs + extensions/promo-channel/cloud-plugin.mjs
+// 2. promo-gateway.mjs + extensions/promo-channel/cloud-plugin.mjs (Minimal Skeleton)
 // ===========================================================================
-test('promo-gateway loads promo-channel plugin, enforces forced watermark & to_remote_only clipboard, serves pure webDist, and blocks disabled routes', async () => {
+test('promo-gateway loads minimal promo-channel plugin skeleton, exposes /api/ext/promo/health, serves pure webDist, and blocks disabled routes', async () => {
     const tmpDir = makeTempDir('cfx-promo-gw-');
     const webDistDir = path.join(tmpDir, 'public-app');
     fs.mkdirSync(webDistDir, { recursive: true });
@@ -513,16 +507,16 @@ test('promo-gateway loads promo-channel plugin, enforces forced watermark & to_r
         assert.ok(health.plugins.includes(PROMO_PLUGIN_ID));
         assert.equal(health.plugins.includes('google-antigravity'), false);
 
-        // 2b. Plugin policy endpoint
-        const polRes = await fetch(`${base}/api/ext/promo/policy`);
-        assert.equal(polRes.status, 200);
-        const polBody = await polRes.json();
-        assert.equal(polBody.ok, true);
-        assert.equal(polBody.policy.forceWatermark, true);
-        assert.equal(polBody.policy.defaultClipboardMode, 'to_remote_only');
-        assert.equal(polBody.policy.hardMaxDurationSec, 3600);
+        // 2b. Minimal plugin skeleton exposes /api/ext/promo/health (and no unsolicited /policy restriction endpoint)
+        const pluginHealthRes = await fetch(`${base}/api/ext/promo/health`);
+        assert.equal(pluginHealthRes.status, 200);
+        const pluginHealth = await pluginHealthRes.json();
+        assert.deepEqual(pluginHealth, { ok: true, plugin: PROMO_PLUGIN_ID });
 
-        // 2c. Session creation attempts clipboardMode='both', blank watermark, excessive duration -> enforced by plugin hook
+        const removedPolicyRes = await fetch(`${base}/api/ext/promo/policy`);
+        assert.equal(removedPolicyRes.status, 404);
+
+        // 2c. Session creation works cleanly as pure base without unsolicited watermark or clipboard restriction
         const sessRes = await fetch(`${base}/api/cloud/v1/sessions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${promoToken}` },
@@ -530,18 +524,15 @@ test('promo-gateway loads promo-channel plugin, enforces forced watermark & to_r
                 tenantId: 'promo-cn-east',
                 subjectId: 'promo-acct-99',
                 operatorId: 'promoter-88',
-                clipboardMode: 'both',
-                watermarkText: '',
-                maxDurationSec: 99999
+                maxDurationSec: 1800
             })
         });
         assert.equal(sessRes.status, 201);
         const sess = await sessRes.json();
-        assert.equal(sess.clipboardMode, 'to_remote_only', 'promo-channel must downgrade clipboardMode from both -> to_remote_only');
-        assert.ok(sess.watermarkText.includes('PROMO'), `promo-channel must force watermark, got: ${sess.watermarkText}`);
-        assert.ok(sess.watermarkText.includes('promoter-88'));
-        const expiresInSec = Math.round((Date.parse(sess.expiresAt) - Date.now()) / 1000);
-        assert.ok(expiresInSec <= 3605 && expiresInSec > 0, `Expected capped duration <= 3600s, got ${expiresInSec}s`);
+        assert.equal(sess.ok, true);
+        assert.equal(sess.executionPolicy, 'cloud_only');
+        assert.equal(sess.watermarkText, undefined);
+        assert.equal(sess.clipboardMode, undefined);
 
         // 2d. All disabled routes MUST return 404 (or 403)
         const disabledRoutes = [
@@ -721,7 +712,7 @@ test('viewer.html, cloud-baas Nginx template, and Phase 2 P2.1 code pass static 
         assert.equal(viewerSrc.includes(marker), false, `viewer.html must not contain forbidden marker: ${marker}`);
     }
 
-    // Required Cloud BaaS & backward-compatibility capabilities
+    // Required Cloud BaaS & backward-compatibility capabilities (clean base, zero watermark/clipboard restrictions)
     for (const required of [
         'history.replaceState',
         '/api/cloud/v1/sessions/redeem',
@@ -732,13 +723,13 @@ test('viewer.html, cloud-baas Nginx template, and Phase 2 P2.1 code pass static 
         'cfx:disconnected',
         'cfx:stopped',
         'cfx:expired',
-        'watermarkLayer',
-        'to_remote_only',
         '/ws/vault-vnc/',
         '/ws/vnc/'
     ]) {
         assert.ok(viewerSrc.includes(required), `viewer.html missing required feature: ${required}`);
     }
+    assert.equal(viewerSrc.includes('watermarkLayer'), false, 'viewer.html must not contain removed watermarkLayer');
+    assert.equal(viewerSrc.includes('to_remote_only'), false, 'viewer.html must not contain removed to_remote_only restriction');
 
     // Nginx template audit
     const nginxPath = path.join(REPO_ROOT, 'ops', 'cloud-server', 'nginx', 'cloud-baas.conf.example');

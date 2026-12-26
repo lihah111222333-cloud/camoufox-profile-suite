@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Project-dedicated lightweight browser SDK for field promotion channels.
-// Enforces ephemeral cloud_only sessions, to_remote_only clipboard, forced channel watermark, and <=3600s duration cap.
+// Project-dedicated lightweight browser SDK skeleton for promo-cloud.
+// Minimal clean passthrough over shared sdk-core; extend with project-specific helpers as needed.
 
 import {
-    CloudBrowserSdkError,
     assertValidHttpUrl,
     buildViewerUrl,
     createCloudBrowserClient,
@@ -13,37 +12,14 @@ import {
 } from '../../../fingerprint/shared/sdk-core/index.mjs';
 
 export const SDK_PRODUCT_ID = 'sdk-promo';
-export const PROMO_DEFAULT_DURATION_SEC = 1800;
-export const PROMO_MAX_DURATION_CEILING_SEC = 3600;
-
-function formatChannelWatermark(channelId, operatorId, customWatermark) {
-    const cleanChannel = String(channelId || '').trim();
-    const cleanOperator = String(operatorId || '').trim();
-    const custom = typeof customWatermark === 'string' ? customWatermark.trim() : '';
-    if (!custom) {
-        return `PROMO · ${cleanChannel} · ${cleanOperator}`.slice(0, 200);
-    }
-    if (custom.includes(cleanChannel)) {
-        return custom.slice(0, 200);
-    }
-    return `PROMO · ${cleanChannel} · ${custom}`.slice(0, 200);
-}
 
 export function createPromoBrowserSdk({
     baseUrl,
     s2sToken,
     tenantId,
-    channelId,
     webhookSecret = '',
     fetchImpl = globalThis.fetch
 } = {}) {
-    const cleanChannelId = String(channelId || '').trim();
-    if (!cleanChannelId) {
-        throw new CloudBrowserSdkError('channelId is required for promo browser SDK', {
-            code: 'invalid_channel_id'
-        });
-    }
-
     const client = createCloudBrowserClient({
         baseUrl,
         s2sToken,
@@ -52,47 +28,30 @@ export function createPromoBrowserSdk({
     });
     const defaultWebhookSecret = String(webhookSecret || '');
 
-    async function fetchPromoPolicy() {
-        return client.requestJson('GET', '/api/ext/promo/policy');
-    }
-
     async function openPromoBrowser({
-        startUrl,
-        operatorId,
+        startUrl = undefined,
+        operatorId = 'operator',
         proxy = undefined,
-        watermarkText = undefined,
-        maxDurationSec = PROMO_DEFAULT_DURATION_SEC,
+        sessionMode = 'ephemeral',
         embed = true,
-        webhookUrl = undefined
+        ...rest
     } = {}) {
-        const safeStartUrl = assertValidHttpUrl(startUrl, 'startUrl');
-        const cleanOperator = String(operatorId || '').trim();
-        if (!cleanOperator) {
-            throw new CloudBrowserSdkError('operatorId is required to open a promo browser session', {
-                code: 'invalid_operator_id'
-            });
-        }
-
-        const rawDuration = Number(maxDurationSec);
-        const boundedDuration = Number.isFinite(rawDuration) && rawDuration > 0
-            ? Math.max(60, Math.min(PROMO_MAX_DURATION_CEILING_SEC, Math.floor(rawDuration)))
-            : PROMO_DEFAULT_DURATION_SEC;
+        const safeStartUrl = startUrl !== undefined && startUrl !== null && startUrl !== ''
+            ? assertValidHttpUrl(startUrl, 'startUrl')
+            : undefined;
 
         const payload = {
-            sessionMode: 'ephemeral',
+            ...rest,
             executionPolicy: 'cloud_only',
-            startUrl: safeStartUrl,
-            operatorId: cleanOperator,
-            channel: cleanChannelId,
-            clipboardMode: 'to_remote_only',
-            forceWatermark: true,
-            watermarkText: formatChannelWatermark(cleanChannelId, cleanOperator, watermarkText),
-            maxDurationSec: boundedDuration,
+            operatorId: String(operatorId || 'operator').trim() || 'operator',
             embed: Boolean(embed)
         };
+        if (safeStartUrl !== undefined) payload.startUrl = safeStartUrl;
         if (proxy !== undefined && proxy !== null) payload.proxy = proxy;
-        if (webhookUrl) payload.webhookUrl = assertValidHttpUrl(webhookUrl, 'webhookUrl');
 
+        if (sessionMode === 'persistent') {
+            return client.openPersistent(payload);
+        }
         return client.openEphemeral(payload);
     }
 
@@ -116,10 +75,8 @@ export function createPromoBrowserSdk({
 
     return {
         productId: SDK_PRODUCT_ID,
-        channelId: cleanChannelId,
         baseUrl: client.baseUrl,
         tenantId: client.tenantId,
-        fetchPromoPolicy,
         openPromoBrowser,
         refreshTicket: (sessionId, opts) => client.refreshTicket(sessionId, opts),
         getSession: (sessionId) => client.getSession(sessionId),

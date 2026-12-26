@@ -210,8 +210,15 @@ test('P0.3a: validateAllProducts passes for repository and alias resolution work
     assert.equal(fs.existsSync(path.join(REPO_ROOT, 'products', 'pool-worker', 'product.manifest.json')), false);
     assert.equal(all.products['sdk-pool-platform'].npmPackageName, '@camoufox-suite/sdk-pool-platform');
     assert.equal(all.products['sdk-pool-platform'].packaging.sdkEntry, 'extensions/pool-platform/sdk/index.mjs');
+    assert.equal(all.products['sdk-pool-platform'].securityGate.forbiddenSdkMarkers.includes('fetchPromoPolicy'), false);
     assert.equal(all.products['sdk-promo'].npmPackageName, '@camoufox-suite/sdk-promo');
     assert.equal(all.products['sdk-promo'].packaging.sdkEntry, 'extensions/promo-channel/sdk/index.mjs');
+
+    // Verify public cloud manifests keep clean base schema without unrequested watermark/clipboard policy fields
+    for (const id of ['promo-cloud', 'cloud-baas']) {
+        assert.equal('forceWatermark' in all.products[id].cloud, false, `${id} cloud manifest must not contain forceWatermark`);
+        assert.equal('defaultClipboardMode' in all.products[id].cloud, false, `${id} cloud manifest must not contain defaultClipboardMode`);
+    }
 
     // Loading by alias returns the canonical manifest
     const adminManifest = loadProductManifest('admin', { repoRoot: REPO_ROOT });

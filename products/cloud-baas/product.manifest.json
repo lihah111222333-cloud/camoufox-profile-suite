@@ -29,8 +29,6 @@
     "enableS2sEmbedApi": true,
     "allowKnockFreePublicAccess": true,
     "allowedFrameAncestors": [],
-    "defaultClipboardMode": "both",
-    "forceWatermark": false,
     "mountAdminRoutes": false,
     "mountLocalSyncRoutes": false,
     "allowRawSecretReveal": false
@@ -70,6 +68,7 @@
     "exclude": [
       "fingerprint/desktop/*.mjs",
       "fingerprint/desktop/src-tauri/**",
+      "fingerprint/shared/sdk-core/**",
       "ops/cloud-server/data/**",
       "farm/**",
       "biz/**",
