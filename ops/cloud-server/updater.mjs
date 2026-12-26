@@ -22,13 +22,35 @@ export const ALLOWED_PREFIXES = [
     'desktop/',
     'src/',
     'shared/',
-    'scripts/'
+    'scripts/',
+    'extensions/'
 ];
 
 export const ALLOWED_EXACT_FILES = new Set([
     'package.json',
-    'package-lock.json'
+    'package-lock.json',
+    '.release-meta.json'
 ]);
+
+export const DEFAULT_UPDATER_PRODUCT_ID = 'platform-studio';
+
+const UPDATER_PRODUCT_ALIASES = Object.freeze({
+    admin: 'platform-studio',
+    studio: 'platform-studio',
+    unified: 'platform-studio',
+    client: 'operator-client'
+});
+
+const PRODUCT_TO_LEGACY_EDITION = Object.freeze({
+    'platform-studio': 'admin',
+    'operator-client': 'client'
+});
+
+export function normalizeReleaseProductId(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (!clean) return '';
+    return UPDATER_PRODUCT_ALIASES[clean] || clean;
+}
 
 const FORBIDDEN_PREFIXES = [
     'cloud-server/data/'
@@ -275,6 +297,9 @@ export function createCloudUpdater(options = {}) {
     const backupDir = path.resolve(options.backupDir || path.join(dataDir, 'backups'));
     const releasesDir = path.resolve(options.releasesDir || path.join(dataDir, 'releases'));
     const releaseMetaPath = path.resolve(options.releaseMetaPath || path.join(appRoot, '.release-meta.json'));
+    const expectedProduct = normalizeReleaseProductId(
+        options.productId || options.product || process.env.CLOUD_PRODUCT_ID || DEFAULT_UPDATER_PRODUCT_ID
+    ) || DEFAULT_UPDATER_PRODUCT_ID;
     const maxArchiveBytes = Number(options.maxArchiveBytes) > 0 ? Number(options.maxArchiveBytes) : DEFAULT_MAX_ARCHIVE_BYTES;
     const maxClientAssetBytes = Number(options.maxClientAssetBytes) > 0 ? Number(options.maxClientAssetBytes) : DEFAULT_MAX_CLIENT_ASSET_BYTES;
     const maxBackups = Number(options.maxBackups) > 0 ? Number(options.maxBackups) : DEFAULT_MAX_BACKUPS;
@@ -367,6 +392,7 @@ export function createCloudUpdater(options = {}) {
         const activeStreams = getActiveStreamCountSafe();
         const backups = listBackups();
         return {
+            product: expectedProduct,
             version,
             git,
             release: releaseMeta,
@@ -598,11 +624,12 @@ export function createCloudUpdater(options = {}) {
         let hasCodeChange = false;
 
         for (const item of stagedFiles) {
+            if (item.rel === '.release-meta.json') continue;
             const destPath = path.join(appRoot, item.rel);
             const changed = !filesAreIdentical(item.full, destPath);
             if (!changed) continue;
             changedFiles.push(item.rel);
-            const isPublicStatic = item.rel.startsWith('cloud-server/public/');
+            const isPublicStatic = item.rel.startsWith('cloud-server/public/') || item.rel.startsWith('cloud-server/public-app/');
             if (!isPublicStatic) {
                 hasNonStaticChange = true;
             }
@@ -613,8 +640,11 @@ export function createCloudUpdater(options = {}) {
             }
         }
 
-        // If all staged files are under cloud-server/public/ (or only those changed), treat as static-only.
-        const allStagedStatic = stagedFiles.every((item) => item.rel.startsWith('cloud-server/public/'));
+        // If all non-metadata staged files are under cloud-server/public/ or public-app/ (or only those changed), treat as static-only.
+        const payloadFiles = stagedFiles.filter((item) => item.rel !== '.release-meta.json');
+        const allStagedStatic = payloadFiles.length > 0 && payloadFiles.every(
+            (item) => item.rel.startsWith('cloud-server/public/') || item.rel.startsWith('cloud-server/public-app/')
+        );
         const staticOnly = changedFiles.length > 0
             ? !hasNonStaticChange
             : allStagedStatic;
@@ -717,6 +747,64 @@ export function createCloudUpdater(options = {}) {
         return { scheduled: false, activeStreams: normalizedCount, pending: Boolean(pendingRestart) };
     }
 
+    function readStagedReleaseMeta(stagingDir) {
+        const stagedMetaPath = path.join(stagingDir, '.release-meta.json');
+        if (!fs.existsSync(stagedMetaPath)) return null;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(stagedMetaPath, 'utf8'));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('not a JSON object');
+            }
+            return parsed;
+        } catch (err) {
+            throw createHttpError(
+                `发布包内 .release-meta.json 格式无效: ${err?.message || err}`,
+                400,
+                'INVALID_RELEASE_META'
+            );
+        }
+    }
+
+    function assertReleaseProductMatches({ headerProduct = '', stagedMeta = null, mode = 'upload' } = {}) {
+        const normHeader = normalizeReleaseProductId(headerProduct);
+        const normMeta = normalizeReleaseProductId(stagedMeta?.product || '');
+
+        if (normHeader && normHeader !== expectedProduct) {
+            throw createHttpError(
+                `跨产品发版拦截: 当前宿主为 ${expectedProduct}，请求头 X-Release-Product 为 ${normHeader}`,
+                409,
+                'release_product_mismatch',
+                { expectedProduct, actualProduct: normHeader, source: 'header' }
+            );
+        }
+        if (normHeader && normMeta && normHeader !== normMeta) {
+            throw createHttpError(
+                `发版产品元数据冲突: 请求头为 ${normHeader}，归档 .release-meta.json 为 ${normMeta}`,
+                409,
+                'release_product_mismatch',
+                { expectedProduct, headerProduct: normHeader, archiveProduct: normMeta, source: 'header-meta-conflict' }
+            );
+        }
+        if (normMeta && normMeta !== expectedProduct) {
+            throw createHttpError(
+                `跨产品发版拦截: 当前宿主为 ${expectedProduct}，归档 .release-meta.json 声明产品为 ${normMeta}`,
+                409,
+                'release_product_mismatch',
+                { expectedProduct, actualProduct: normMeta, source: 'release-meta' }
+            );
+        }
+        // Legacy untagged archives (no X-Release-Product header and no .release-meta.json product)
+        // are ONLY permitted on the default platform-studio host (or rollback snapshots on the same host).
+        if (!normHeader && !normMeta && expectedProduct !== DEFAULT_UPDATER_PRODUCT_ID && mode !== 'rollback') {
+            throw createHttpError(
+                `非默认产品宿主 (${expectedProduct}) 拒绝无产品标识的历史发版包`,
+                409,
+                'release_product_mismatch',
+                { expectedProduct, actualProduct: null, source: 'missing-product-meta' }
+            );
+        }
+    }
+
     async function applyValidatedTarballPath(tarPath, {
         computedSha256,
         deferWhenBusy = true,
@@ -724,7 +812,8 @@ export function createCloudUpdater(options = {}) {
         actor = 'admin',
         mode = 'upload',
         skipBackup = false,
-        sourceBackupName = null
+        sourceBackupName = null,
+        product = ''
     } = {}) {
         const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-updater-stage-'));
         const stagingDir = path.join(stagingRoot, 'extracted');
@@ -734,6 +823,10 @@ export function createCloudUpdater(options = {}) {
 
             // 2. Extract into isolated staging dir and re-verify staged filesystem tree
             const stagedFiles = await extractTarballToStaging(tarPath, stagingDir);
+
+            // 2.5 Cross-product misflash guard (checks X-Release-Product header + .release-meta.json)
+            const stagedMeta = readStagedReleaseMeta(stagingDir);
+            assertReleaseProductMatches({ headerProduct: product, stagedMeta, mode });
 
             // 3. Preflight syntax validation on staged JS/MJS files
             const syntaxChecked = await runSyntaxPreflight(stagingDir, stagedFiles);
@@ -748,11 +841,16 @@ export function createCloudUpdater(options = {}) {
             // 6. Atomically swap staged files into live appRoot
             const appliedFiles = swapStagedFilesIntoLive(stagedFiles);
 
-            // 7. Write .release-meta.json
-            const newVersion = readPackageVersion(appRoot);
+            // 7. Write .release-meta.json (preserving archive product metadata when provided)
+            const newVersion = (stagedMeta?.version && typeof stagedMeta.version === 'string' && stagedMeta.version.trim())
+                ? stagedMeta.version.trim()
+                : readPackageVersion(appRoot);
             const releaseId = `rel-${formatTimestamp()}-${crypto.randomBytes(3).toString('hex')}`;
             const appliedAt = new Date().toISOString();
             const meta = {
+                ...(stagedMeta || {}),
+                schema: stagedMeta?.schema || 1,
+                product: expectedProduct,
                 releaseId,
                 version: newVersion,
                 previousVersion,
@@ -774,6 +872,7 @@ export function createCloudUpdater(options = {}) {
             if (staticOnly) {
                 return {
                     ok: true,
+                    product: expectedProduct,
                     hotReloaded: true,
                     restartRequired: false,
                     deferred: false,
@@ -792,6 +891,7 @@ export function createCloudUpdater(options = {}) {
             const activeStreams = getActiveStreamCountSafe();
             if (!force && deferWhenBusy !== false && activeStreams > 0) {
                 pendingRestart = {
+                    product: expectedProduct,
                     releaseId,
                     version: newVersion,
                     requestedAt: appliedAt,
@@ -801,6 +901,7 @@ export function createCloudUpdater(options = {}) {
                 emitAudit('updater.restart_deferred', pendingRestart);
                 return {
                     ok: true,
+                    product: expectedProduct,
                     hotReloaded: false,
                     restartRequired: true,
                     deferred: true,
@@ -819,6 +920,7 @@ export function createCloudUpdater(options = {}) {
             }
 
             const restartResult = triggerRestart({
+                product: expectedProduct,
                 releaseId,
                 version: newVersion,
                 requestedAt: appliedAt,
@@ -828,6 +930,7 @@ export function createCloudUpdater(options = {}) {
 
             return {
                 ok: true,
+                product: expectedProduct,
                 hotReloaded: false,
                 restartRequired: true,
                 deferred: false,
@@ -852,10 +955,14 @@ export function createCloudUpdater(options = {}) {
         mode = 'upload',
         deferWhenBusy = true,
         force = false,
-        actor = 'admin'
+        actor = 'admin',
+        product = ''
     } = {}) {
         if (applyLock) {
             throw createHttpError('已有更新任务正在进行中，请稍后重试', 409, 'UPDATE_IN_PROGRESS');
+        }
+        if (product) {
+            assertReleaseProductMatches({ headerProduct: product, stagedMeta: null, mode });
         }
         const buf = Buffer.isBuffer(tarGzBuffer) ? tarGzBuffer : Buffer.from(tarGzBuffer || '');
         if (buf.length === 0) {
@@ -895,7 +1002,8 @@ export function createCloudUpdater(options = {}) {
                 deferWhenBusy,
                 force,
                 actor,
-                mode
+                mode,
+                product
             });
         } finally {
             applyLock = false;
@@ -1128,7 +1236,7 @@ export function createCloudUpdater(options = {}) {
         return 'installer';
     }
 
-    function getLatestClientRelease({ edition = '' } = {}) {
+    function getLatestClientRelease({ edition = '', product = '' } = {}) {
         const latestPath = path.join(releasesDir, 'latest.json');
         let parsed = null;
         try {
@@ -1136,6 +1244,25 @@ export function createCloudUpdater(options = {}) {
             parsed = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
             if (!parsed || typeof parsed !== 'object') return null;
         } catch {
+            return null;
+        }
+        const prod = normalizeReleaseProductId(product);
+        if (prod) {
+            if (parsed.products && typeof parsed.products === 'object' && parsed.products[prod]) {
+                return parsed.products[prod];
+            }
+            const mappedEd = PRODUCT_TO_LEGACY_EDITION[prod] || '';
+            if (mappedEd && parsed.editions && typeof parsed.editions === 'object' && parsed.editions[mappedEd]) {
+                return { product: prod, ...parsed.editions[mappedEd] };
+            }
+            const hasExplicitMaps = Boolean(
+                (parsed.products && typeof parsed.products === 'object' && Object.keys(parsed.products).length > 0)
+                || (parsed.editions && typeof parsed.editions === 'object' && Object.keys(parsed.editions).length > 0)
+            );
+            if (!hasExplicitMaps && prod === DEFAULT_UPDATER_PRODUCT_ID) {
+                const { assets: _omitAssets, ...legacyView } = parsed;
+                return { product: prod, ...legacyView };
+            }
             return null;
         }
         const ed = normalizeEdition(edition);
@@ -1162,6 +1289,7 @@ export function createCloudUpdater(options = {}) {
     function commitClientReleaseAsset({
         version,
         edition = '',
+        product = '',
         platform = 'universal',
         filename,
         kind = '',
@@ -1198,7 +1326,10 @@ export function createCloudUpdater(options = {}) {
 
         fs.renameSync(tmpPath, destPath);
 
-        const cleanEdition = normalizeEdition(edition, cleanFilename);
+        const cleanProduct = normalizeReleaseProductId(product);
+        const derivedEdition = edition || (cleanProduct ? (PRODUCT_TO_LEGACY_EDITION[cleanProduct] || '') : '');
+        const cleanEdition = normalizeEdition(derivedEdition, cleanFilename);
+        const effectiveProduct = cleanProduct || (cleanEdition === 'admin' ? 'platform-studio' : (cleanEdition === 'client' ? 'operator-client' : ''));
         const assetKind = inferAssetKind(cleanFilename, kind);
         const now = new Date().toISOString();
         const existing = getLatestClientRelease();
@@ -1211,6 +1342,7 @@ export function createCloudUpdater(options = {}) {
         const assetRecord = {
             filename: cleanFilename,
             edition: cleanEdition || null,
+            ...(effectiveProduct ? { product: effectiveProduct } : {}),
             platform: cleanPlatform,
             kind: assetKind,
             size,
@@ -1223,6 +1355,9 @@ export function createCloudUpdater(options = {}) {
 
         const existingEditions = (existing && existing.editions && typeof existing.editions === 'object')
             ? { ...existing.editions }
+            : {};
+        const existingProducts = (existing && existing.products && typeof existing.products === 'object')
+            ? { ...existing.products }
             : {};
 
         const existingAssets = (existing && existing.assets && typeof existing.assets === 'object' && !Array.isArray(existing.assets))
@@ -1275,11 +1410,31 @@ export function createCloudUpdater(options = {}) {
             edPlatforms[cleanPlatform] = assetRecord;
             existingEditions[cleanEdition] = {
                 edition: cleanEdition,
+                ...(effectiveProduct ? { product: effectiveProduct } : {}),
                 version: cleanVersion,
                 notes: String(notes || '').slice(0, 8000),
                 publishedAt: now,
                 publishedBy: String(actor || 'admin'),
                 platforms: edPlatforms
+            };
+        }
+
+        if (effectiveProduct) {
+            const prevProd = existingProducts[effectiveProduct];
+            const prodPlatforms = {
+                ...(prevProd && prevProd.version === cleanVersion && prevProd.platforms && typeof prevProd.platforms === 'object'
+                    ? prevProd.platforms
+                    : {})
+            };
+            prodPlatforms[cleanPlatform] = assetRecord;
+            existingProducts[effectiveProduct] = {
+                product: effectiveProduct,
+                edition: cleanEdition || null,
+                version: cleanVersion,
+                notes: String(notes || '').slice(0, 8000),
+                publishedAt: now,
+                publishedBy: String(actor || 'admin'),
+                platforms: prodPlatforms
             };
         }
 
@@ -1303,8 +1458,23 @@ export function createCloudUpdater(options = {}) {
                 existingEditions[edKey] = { ...edObj, platforms: syncedPlats };
             }
         }
+        for (const [prodKey, prodObj] of Object.entries(existingProducts)) {
+            if (!prodObj || !prodObj.platforms || typeof prodObj.platforms !== 'object') continue;
+            const syncedPlats = { ...prodObj.platforms };
+            let touched = false;
+            for (const [platKey, item] of Object.entries(syncedPlats)) {
+                if (item && typeof item === 'object' && item.filename === cleanFilename) {
+                    syncedPlats[platKey] = { ...item, sha256: digest, size };
+                    touched = true;
+                }
+            }
+            if (touched) {
+                existingProducts[prodKey] = { ...prodObj, platforms: syncedPlats };
+            }
+        }
         existingAssets[cleanFilename] = {
             edition: cleanEdition || existingAssets[cleanFilename]?.edition || null,
+            ...(effectiveProduct ? { product: effectiveProduct } : {}),
             sha256: digest,
             size,
             version: cleanVersion
@@ -1317,6 +1487,7 @@ export function createCloudUpdater(options = {}) {
             publishedBy: String(actor || 'admin'),
             platforms: topPlatforms,
             editions: existingEditions,
+            products: existingProducts,
             assets: existingAssets
         };
         writeJsonAtomic(path.join(releasesDir, 'latest.json'), manifest);
@@ -1341,6 +1512,7 @@ export function createCloudUpdater(options = {}) {
     function publishClientRelease({
         version,
         edition = '',
+        product = '',
         platform = 'universal',
         filename,
         kind = '',
@@ -1372,6 +1544,7 @@ export function createCloudUpdater(options = {}) {
             return commitClientReleaseAsset({
                 version,
                 edition,
+                product,
                 platform,
                 filename: cleanFilename,
                 kind,
@@ -1390,6 +1563,7 @@ export function createCloudUpdater(options = {}) {
     function publishClientReleaseFromFile({
         version,
         edition = '',
+        product = '',
         platform = 'universal',
         filename,
         kind = '',
@@ -1426,6 +1600,7 @@ export function createCloudUpdater(options = {}) {
             return commitClientReleaseAsset({
                 version,
                 edition,
+                product,
                 platform,
                 filename: cleanFilename,
                 kind,

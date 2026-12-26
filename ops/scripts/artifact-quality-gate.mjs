@@ -26,6 +26,10 @@ import {
 } from './remote-ops.mjs';
 import { syncCameraSourcesFile } from './sync-studio-app.mjs';
 import {
+    runProductSecurityGate,
+    runProductSecurityGateSelfTest
+} from './product-security-gate.mjs';
+import {
     prepareFacecamDiskConfig,
     writeFacecamDiskPack
 } from '../../fingerprint/desktop/camera-fingerprint.mjs';
@@ -482,17 +486,72 @@ function stripJsComments(source) {
     return out;
 }
 
+function computeTryCatchRanges(clean) {
+    const ranges = [];
+    const braceStack = [];
+    const n = clean.length;
+    let state = 'code'; // code | single | double | template
+    let i = 0;
+
+    while (i < n) {
+        const ch = clean[i];
+        if (state === 'code') {
+            if (ch === "'") {
+                state = 'single';
+            } else if (ch === '"') {
+                state = 'double';
+            } else if (ch === '`') {
+                state = 'template';
+            } else if (ch === '{') {
+                let prevEnd = i;
+                while (prevEnd > 0 && /\s/.test(clean[prevEnd - 1])) prevEnd -= 1;
+                const prefix = clean.slice(Math.max(0, prevEnd - 4), prevEnd);
+                const isTryBlock = /(?:^|[^\w$.])try$/.test(prefix);
+                braceStack.push({ openIdx: i, isTryBlock });
+            } else if (ch === '}') {
+                const top = braceStack.pop();
+                if (top && top.isTryBlock) {
+                    let nextStart = i + 1;
+                    while (nextStart < n && /\s/.test(clean[nextStart])) nextStart += 1;
+                    if (/^catch\s*[\(\{]/.test(clean.slice(nextStart, nextStart + 32))) {
+                        ranges.push([top.openIdx, i]);
+                    }
+                }
+            }
+            i += 1;
+        } else {
+            if (ch === '\\' && i + 1 < n) {
+                i += 2;
+                continue;
+            }
+            if ((state === 'single' || state === 'double') && ch === '\n') {
+                state = 'code';
+            } else if (
+                (state === 'single' && ch === "'")
+                || (state === 'double' && ch === '"')
+                || (state === 'template' && ch === '`')
+            ) {
+                state = 'code';
+            }
+            i += 1;
+        }
+    }
+    return ranges;
+}
+
 export function extractModuleSpecifiers(sourceCode) {
     const clean = stripJsComments(sourceCode);
-    const found = new Map(); // spec -> { spec, optional }
-    const addSpec = (spec, optional) => {
+    const tryCatchRanges = computeTryCatchRanges(clean);
+    const found = new Map(); // spec -> { spec, optional, tryCatchDynamic }
+    const addSpec = (spec, optional, tryCatchDynamic = false) => {
         if (!spec || spec.includes('${')) return;
         const prev = found.get(spec);
         // If imported non-optionally anywhere in the file, mark required (optional=false)
         if (!prev) {
-            found.set(spec, { spec, optional });
-        } else if (!optional) {
-            prev.optional = false;
+            found.set(spec, { spec, optional, tryCatchDynamic });
+        } else {
+            if (!optional) prev.optional = false;
+            if (!tryCatchDynamic) prev.tryCatchDynamic = false;
         }
     };
 
@@ -500,7 +559,7 @@ export function extractModuleSpecifiers(sourceCode) {
     const staticRe = /\b(?:import|export)\s+(?:[^;'"`]*?\s+from\s+)?['"]([^'"\n]+)['"]/g;
     let m;
     while ((m = staticRe.exec(clean)) !== null) {
-        addSpec(m[1], false);
+        addSpec(m[1], false, false);
     }
 
     // 2) dynamic import('spec') & require('spec')
@@ -508,18 +567,12 @@ export function extractModuleSpecifiers(sourceCode) {
     while ((m = dynRe.exec(clean)) !== null) {
         const spec = m[1];
         const isRelative = spec.startsWith('./') || spec.startsWith('../');
-        // Relative project files are ALWAYS required (e.g. await import('../src/utils/tar-zst.mjs')).
-        // Only bare third-party packages wrapped in an inline `try { ... } catch` are treated as optional.
-        let isOptionalBare = false;
-        if (!isRelative) {
-            const lineStart = clean.lastIndexOf('\n', m.index) + 1;
-            const lineEndIdx = clean.indexOf('\n', m.index);
-            const line = clean.slice(lineStart, lineEndIdx === -1 ? clean.length : lineEndIdx);
-            if (/\btry\s*\{/.test(line) && /\bcatch\b/.test(line)) {
-                isOptionalBare = true;
-            }
-        }
-        addSpec(spec, isOptionalBare);
+        const inTryCatch = tryCatchRanges.some(([start, end]) => m.index > start && m.index < end);
+        // Relative project files stay optional=false (in-suite imports like ../src/utils/tar-zst.mjs are always required;
+        // out-of-suite optional sibling imports wrapped in try/catch are filtered in evaluateEsmImportClosure via tryCatchDynamic).
+        // Bare third-party packages wrapped in `try { ... } catch` are treated as optional.
+        const isOptionalBare = !isRelative && inTryCatch;
+        addSpec(spec, isOptionalBare, inTryCatch);
     }
     return [...found.values()];
 }
@@ -628,18 +681,25 @@ export function evaluateEsmImportClosure(suiteRoot, {
         }
 
         const specEntries = extractModuleSpecifiers(src);
-        for (const { spec, optional } of specEntries) {
+        for (const { spec, optional, tryCatchDynamic } of specEntries) {
             if (isBuiltinModule(spec)) continue;
             if (spec.startsWith('./') || spec.startsWith('../')) {
                 const target = resolveRelativeTarget(curFile, spec);
                 if (!target) {
                     const expectedRel = path.relative(rootAbs, path.resolve(path.dirname(curFile), spec));
-                    missing.push({
-                        importer: relCur,
-                        specifier: spec,
-                        resolved: expectedRel,
-                        chain: `${relCur} -> ${spec} (missing: ${expectedRel})`
-                    });
+                    const escapesSuiteRoot = expectedRel === '..'
+                        || expectedRel.startsWith(`..${path.sep}`)
+                        || expectedRel.startsWith('../');
+                    if (escapesSuiteRoot && tryCatchDynamic) {
+                        optionalMissing.push({ importer: relCur, specifier: spec, resolved: expectedRel });
+                    } else {
+                        missing.push({
+                            importer: relCur,
+                            specifier: spec,
+                            resolved: expectedRel,
+                            chain: `${relCur} -> ${spec} (missing: ${expectedRel})`
+                        });
+                    }
                 } else {
                     const ext = path.extname(target).toLowerCase();
                     if (ext === '.mjs' || ext === '.js' || ext === '.cjs') {
@@ -874,6 +934,26 @@ export async function runL3Gate({
     };
 }
 
+export async function runL4Gate({
+    product,
+    manifestPath = null,
+    frontendDir = null,
+    artifactPath = null,
+    probe = false,
+    repoRoot = REPO_ROOT,
+    timeoutMs = DEFAULT_COLD_START_TIMEOUT_MS * 2
+} = {}) {
+    return runProductSecurityGate({
+        product,
+        manifestPath,
+        frontendDir,
+        artifactPath,
+        probe,
+        repoRoot,
+        timeoutMs
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Self-Test: 5 mandatory bad-sample mutations (MUST ALL FAIL & hit exact gateId)
 // ---------------------------------------------------------------------------
@@ -984,7 +1064,8 @@ function copyTreeFiltered(srcDir, dstDir) {
 export async function runSelfTest({
     pythonBin = null,
     heatmapDir = null,
-    keepTmp = false
+    keepTmp = false,
+    includeL4 = false
 } = {}) {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-gate-selftest-'));
     const hmDir = heatmapDir ? path.resolve(heatmapDir) : path.join(tmpRoot, 'heatmaps');
@@ -1133,6 +1214,16 @@ export async function runSelfTest({
             rawGate: packSourceGate
         });
 
+        if (includeL4) {
+            const l4SelfTest = await runProductSecurityGateSelfTest({ repoRoot: REPO_ROOT });
+            for (const c of l4SelfTest.cases || []) {
+                cases.push({
+                    ...c,
+                    id: cases.length + 1
+                });
+            }
+        }
+
         const detectedCount = cases.filter((c) => c.detected).length;
         return {
             mode: 'self-test',
@@ -1152,11 +1243,32 @@ export async function runSelfTest({
 // Remote (TP5) Dispatch for L1/L2 & Self-Test (respects AGENTS.md macOS rule)
 // ---------------------------------------------------------------------------
 
-function runRemoteViaTp5({ layer, packDir, recordingMetaPath, embedder, selfTest, jsonOut, reportPath, heatmapDir }) {
+function rsyncRshQuote(arg) {
+    const str = String(arg);
+    if (str.length === 0) return '""';
+    if (!/[\s'"\\]/.test(str)) return str;
+    if (!str.includes("'")) return `'${str}'`;
+    return `"${str.replace(/"/g, '\\"')}"`;
+}
+
+function runRemoteViaTp5({
+    layer,
+    packDir,
+    recordingMetaPath,
+    embedder,
+    selfTest,
+    product,
+    artifactPath,
+    frontendDir,
+    probe,
+    jsonOut,
+    reportPath,
+    heatmapDir
+}) {
     const host = DEFAULT_REMOTE_HOST;
     const remoteDir = DEFAULT_REMOTE_DIR;
     const remoteCache = DEFAULT_REMOTE_CACHE_DIR;
-    const sshCmd = ['ssh', ...buildSshBaseArgs()].map(shellQuote).join(' ');
+    const sshCmd = ['ssh', ...buildSshBaseArgs({ host, repoRoot: REPO_ROOT })].map(rsyncRshQuote).join(' ');
 
     // Stage local-only pack directory to TP5 shared cache tmp if needed
     let remotePackDir = packDir;
@@ -1201,11 +1313,16 @@ function runRemoteViaTp5({ layer, packDir, recordingMetaPath, embedder, selfTest
     ];
     if (selfTest) {
         remoteArgs.push('--self-test');
+        if (layer && layer !== 'all') remoteArgs.push('--layer', layer);
     } else {
         remoteArgs.push('--layer', layer);
         if (remotePackDir) remoteArgs.push('--pack', remotePackDir);
         if (remoteRecMeta) remoteArgs.push('--recording-meta', remoteRecMeta);
         if (embedder) remoteArgs.push('--embedder', embedder);
+        if (product) remoteArgs.push('--product', product);
+        if (artifactPath) remoteArgs.push('--artifact', artifactPath);
+        if (frontendDir) remoteArgs.push('--frontend-dir', frontendDir);
+        if (probe) remoteArgs.push('--probe');
     }
     if (jsonOut) remoteArgs.push('--json');
 
@@ -1315,7 +1432,7 @@ export function formatGateTable(report) {
 
 export function formatSelfTestTable(result) {
     const lines = [];
-    lines.push('=== Artifact Quality Gate Self-Test (5 Bad-Sample Mutations) ===');
+    lines.push(`=== Artifact Quality Gate Self-Test (${result.totalCount} Bad-Sample Mutations) ===`);
     lines.push(`Result: ${result.passed ? 'PASS' : 'FAIL'} (${result.detectedCount}/${result.totalCount} bad samples caught with exact gateId)`);
     lines.push('');
     const header = [
@@ -1355,6 +1472,10 @@ export function parseCliArgs(argv) {
         embedder: 'auto',
         pythonBin: null,
         timeoutMs: DEFAULT_COLD_START_TIMEOUT_MS,
+        product: null,
+        artifactPath: null,
+        frontendDir: null,
+        probe: false,
         local: false,
         json: false,
         selfTest: false,
@@ -1381,6 +1502,13 @@ export function parseCliArgs(argv) {
         else if (a.startsWith('--embedder=')) opts.embedder = a.slice('--embedder='.length);
         else if (a === '--python' && argv[i + 1]) opts.pythonBin = argv[++i];
         else if (a.startsWith('--python=')) opts.pythonBin = a.slice('--python='.length);
+        else if (a === '--product' && argv[i + 1]) opts.product = argv[++i];
+        else if (a.startsWith('--product=')) opts.product = a.slice('--product='.length);
+        else if (a === '--artifact' && argv[i + 1]) opts.artifactPath = argv[++i];
+        else if (a.startsWith('--artifact=')) opts.artifactPath = a.slice('--artifact='.length);
+        else if (a === '--frontend-dir' && argv[i + 1]) opts.frontendDir = argv[++i];
+        else if (a.startsWith('--frontend-dir=')) opts.frontendDir = a.slice('--frontend-dir='.length);
+        else if (a === '--probe') opts.probe = true;
         else if (a === '--cold-start-timeout-ms' && argv[i + 1]) opts.timeoutMs = Number(argv[++i]) || DEFAULT_COLD_START_TIMEOUT_MS;
         else if (a === '--local') opts.local = true;
         else if (a === '--json') opts.json = true;
@@ -1399,7 +1527,11 @@ async function main() {
     if (opts.help) {
         console.log(`Usage: node ops/scripts/artifact-quality-gate.mjs [options]
 Options:
-  --layer l1|l2|l3|all        Layer(s) to run (default: all)
+  --layer l1|l2|l3|l4|all     Layer(s) to run (default: all)
+  --product <id>              Product ID for L4 security gate (e.g. promo-cloud, cloud-baas)
+  --artifact <path>           Tarball or directory for L4 G3/G4 audit
+  --frontend-dir <dir>        Frontend dist directory for L4 G2 byte scan
+  --probe                     Enable L4 G4 isolated cold-start & disabled-route probe
   --pack <dir>                Disk pack directory for L1 (auto-discovers latest /tmp/facecam/*/packs/diffusion)
   --suite <dir>               Synced studio suite directory for L3 (default: ${DEFAULT_APP_SUITE_ROOT})
   --report <file>             Path to write gate-report.json (default: ${DEFAULT_REPORT_PATH})
@@ -1407,25 +1539,25 @@ Options:
   --recording-meta <file>     Optional recording meta.json for source durationSec
   --embedder auto|arcface|hog Identity embedder backend for adj_cos_min (default: auto)
   --local                     Force local execution on macOS (skip TP5 remote dispatch)
-  --self-test                 Run 5 bad-sample mutation tests (all 5 must FAIL and hit exact gateId)
+  --self-test                 Run L1-L3 (5) + L4 (4) bad-sample negative mutation self-tests
   --json                      Output pure JSON report to stdout
 `);
         process.exit(0);
     }
 
-    const validLayers = new Set(['l1', 'l2', 'l3', 'all']);
+    const validLayers = new Set(['l1', 'l2', 'l3', 'l4', 'all']);
     if (!opts.selfTest && !validLayers.has(opts.layer)) {
-        console.error(`[gate] Invalid --layer "${opts.layer}". Expected one of: l1, l2, l3, all`);
+        console.error(`[gate] Invalid --layer "${opts.layer}". Expected one of: l1, l2, l3, l4, all`);
         process.exit(1);
     }
 
     const runDirectly = opts.local || shouldExecuteDirectly();
 
-    // Mode A: Self-Test (5 bad-sample mutations)
+    // Mode A: Self-Test (L1-L3 + L4 negative mutations)
     if (opts.selfTest) {
         if (!runDirectly) {
             const remote = runRemoteViaTp5({
-                layer: 'all',
+                layer: opts.layer,
                 selfTest: true,
                 jsonOut: opts.json,
                 reportPath: path.resolve(opts.reportPath),
@@ -1435,10 +1567,13 @@ Options:
             if (remote.stderr) process.stderr.write(remote.stderr);
             process.exit(remote.status);
         }
-        const st = await runSelfTest({
-            pythonBin: opts.pythonBin,
-            heatmapDir: opts.heatmapDir
-        });
+        const st = opts.layer === 'l4'
+            ? await runProductSecurityGateSelfTest({ repoRoot: REPO_ROOT })
+            : await runSelfTest({
+                pythonBin: opts.pythonBin,
+                heatmapDir: opts.heatmapDir,
+                includeL4: true
+            });
         writeJsonAtomic(path.resolve(opts.reportPath), st);
         if (opts.json) {
             console.log(JSON.stringify(st, null, 2));
@@ -1449,15 +1584,17 @@ Options:
         process.exit(st.passed ? 0 : 1);
     }
 
-    // Mode B: Artifact Quality Gate (L1 / L2 / L3 / all)
+    // Mode B: Artifact Quality Gate (L1 / L2 / L3 / L4 / all)
     const packDir = opts.packDir ? path.resolve(opts.packDir) : discoverDefaultPackDir();
     const layers = {};
     const allGates = [];
     let embedderBackend = null;
 
-    const needL1 = opts.layer === 'l1' || opts.layer === 'all';
-    const needL2 = opts.layer === 'l2' || opts.layer === 'all';
-    const needL3 = opts.layer === 'l3' || opts.layer === 'all';
+    const effectiveLayer = (opts.product && opts.layer === 'all' && !opts.packDir) ? 'l4' : opts.layer;
+    const needL1 = effectiveLayer === 'l1' || effectiveLayer === 'all';
+    const needL2 = effectiveLayer === 'l2' || effectiveLayer === 'all';
+    const needL3 = effectiveLayer === 'l3' || effectiveLayer === 'all';
+    const needL4 = effectiveLayer === 'l4' || Boolean(opts.product);
 
     if ((needL1 || needL2) && !runDirectly) {
         // Dispatch L1/L2 to TP5 via remote-ops.mjs per AGENTS.md
@@ -1546,6 +1683,42 @@ Options:
         });
         layers.L3 = l3;
         allGates.push(...(l3.gates || []));
+    }
+
+    if (needL4) {
+        if (!opts.product) {
+            throw new Error('[gate] Layer L4 requires --product <id>');
+        }
+        if (!runDirectly) {
+            const rL4 = runRemoteViaTp5({
+                layer: 'l4',
+                product: opts.product,
+                artifactPath: opts.artifactPath,
+                frontendDir: opts.frontendDir,
+                probe: opts.probe,
+                selfTest: false,
+                jsonOut: true,
+                reportPath: path.resolve(opts.reportPath) + '.l4.json',
+                heatmapDir: path.resolve(opts.heatmapDir)
+            });
+            if (rL4.report?.layers?.L4) {
+                layers.L4 = rL4.report.layers.L4;
+                allGates.push(...(layers.L4.gates || []));
+            } else {
+                throw new Error(`Remote L4 gate failed without JSON report (status=${rL4.status}): ${rL4.stderr || rL4.stdout}`);
+            }
+            try { fs.rmSync(path.resolve(opts.reportPath) + '.l4.json', { force: true }); } catch {}
+        } else {
+            const l4 = await runL4Gate({
+                product: opts.product,
+                frontendDir: opts.frontendDir,
+                artifactPath: opts.artifactPath,
+                probe: opts.probe,
+                timeoutMs: opts.timeoutMs * 2
+            });
+            layers.L4 = l4;
+            allGates.push(...(l4.gates || []));
+        }
     }
 
     const passedCount = allGates.filter((g) => g.passed).length;

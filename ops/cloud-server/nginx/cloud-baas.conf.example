@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Production Nginx HTTPS + WSS Reverse Proxy Template for Camoufox Cloud BaaS / Promo Cloud.
+#
+# Usage:
+#   1. Replace "baas.example.com" and TLS certificate paths with your real CA-issued domain & certs.
+#   2. Point upstream to:
+#        - 127.0.0.1:8450 for cloud-baas-gateway.mjs (product: cloud-baas)
+#        - 127.0.0.1:8451 for promo-gateway.mjs      (product: promo-cloud)
+#   3. Run the Node gateway bound strictly to 127.0.0.1 with:
+#        CLOUD_TRUST_PROXY=1 CLOUD_ALLOWED_FRAME_ANCESTORS="https://platform.example.com"
+#   4. Never route the internal Studio admin gateway (:8443) through this public server block.
+
+# ---- Rate limiting zones (place in http {} context) ----
+limit_req_zone $binary_remote_addr zone=cfx_baas_api:10m rate=30r/s;
+limit_req_zone $binary_remote_addr zone=cfx_baas_redeem:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=cfx_baas_ws:10m rate=15r/s;
+
+map $http_upgrade $cfx_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream camoufox_cloud_baas {
+    # cloud-baas-gateway.mjs default port is 8450; promo-gateway.mjs default port is 8451.
+    server 127.0.0.1:8450 max_fails=3 fail_timeout=10s;
+    keepalive 32;
+}
+
+# ---- HTTP -> HTTPS Redirect ----
+server {
+    listen 80;
+    listen [::]:80;
+    server_name baas.example.com;
+
+    return 301 https://$host$request_uri;
+}
+
+# ---- Public CA HTTPS + WSS Gateway ----
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name baas.example.com;
+
+    # Replace with real CA certificate (Let's Encrypt / DigiCert / Cloudflare Origin)
+    ssl_certificate     /etc/letsencrypt/live/baas.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/baas.example.com/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:CFX_BAAS_SSL:10m;
+    ssl_session_tickets off;
+
+    # Baseline edge security headers (do NOT set global X-Frame-Options: SAMEORIGIN here;
+    # the Node gateway emits dynamic CSP frame-ancestors on /viewer.html and frame-ancestors 'none' elsewhere)
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    client_max_body_size 1m;
+    server_tokens off;
+
+    # Defense-in-depth: hard-deny legacy internal admin / sync / local / vault paths at edge
+    location ~* ^/api/(admin|sync|v1|profiles|auth|releases|telemetry)(/|$) {
+        return 404;
+    }
+    location ~* ^/api/workspaces/.*/(local|credentials|reveal)(/|$) {
+        return 404;
+    }
+
+    # Public health check
+    location = /api/health {
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # Single-use launchTicket redeem endpoint (stricter rate limit, never cache)
+    location = /api/cloud/v1/sessions/redeem {
+        limit_req zone=cfx_baas_redeem burst=15 nodelay;
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # Cloud BaaS S2S Session Control Plane API
+    location /api/cloud/v1/ {
+        limit_req zone=cfx_baas_api burst=40 nodelay;
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_read_timeout 120s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # Optional public_baas extension routes (e.g. /api/ext/promo/policy)
+    location /api/ext/ {
+        limit_req zone=cfx_baas_api burst=20 nodelay;
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # WebSocket RFB pixel stream (/ws/cloud-vnc/:sessionId with Sec-WebSocket-Protocol: cfx-vnc-v1, bearer.<scopedToken>)
+    location /ws/cloud-vnc/ {
+        limit_req zone=cfx_baas_ws burst=20 nodelay;
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $cfx_connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 15s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Embeddable Viewer HTML (gateway emits dynamic CSP frame-ancestors & no-store; never add X-Frame-Options)
+    location = /viewer.html {
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # Static noVNC client modules (public assets, zero secret data)
+    location /novnc/ {
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # Pure-web product shell (dist-profiles/<product> mapped to cloud-server/public-app)
+    location / {
+        proxy_pass http://camoufox_cloud_baas;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+}

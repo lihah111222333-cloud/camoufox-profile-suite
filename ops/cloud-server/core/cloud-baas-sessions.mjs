@@ -1,0 +1,2261 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// L1 Public Cloud BaaS Session Control Plane, Embeddable Viewer Policy & Knock-Free Server Core.
+//
+// Implements:
+//   - Tenant S2S Bearer token auth (cfx_s2s_..., SHA-256 + timingSafeEqual)
+//   - Single-use 60s launchTicket lifecycle (atomic consume, replay rejection, instant rotation invalidation)
+//   - Single-session memory-only scopedToken (bound to sessionId + client IP/UA digest)
+//   - Cloud Session REST API:
+//       POST   /api/cloud/v1/sessions
+//       POST   /api/cloud/v1/sessions/:id/ticket
+//       GET    /api/cloud/v1/sessions/:id
+//       DELETE /api/cloud/v1/sessions/:id
+//       POST   /api/cloud/v1/sessions/redeem
+//   - WebSocket RFB bridge:
+//       WSS    /ws/cloud-vnc/:sessionId  (Sec-WebSocket-Protocol: cfx-vnc-v1, bearer.<scopedToken>)
+//   - Dynamic viewer.html CSP frame-ancestors without conflicting X-Frame-Options
+//   - Graceful browser stop (AGENTS.md §5: never SIGKILL active browser) + SSRF-safe HMAC Webhook
+//   - Standalone public_baas HTTP/WSS server core for promo-gateway.mjs & cloud-baas-gateway.mjs
+//
+// Zero dependency on farm/, biz/, extensions/, or products/.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import path from 'node:path';
+import { pipeline } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createLocalStreamNodeAdapter } from './cloud-browser-runtime.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLOUD_SERVER_DIR = path.resolve(__dirname, '..');
+
+export const CLOUD_VNC_SUBPROTOCOL = 'cfx-vnc-v1';
+export const S2S_TOKEN_PREFIX = 'cfx_s2s_';
+export const LAUNCH_TICKET_PREFIX = 'cfx_tkt_';
+export const SCOPED_TOKEN_PREFIX = 'cfx_sc_';
+export const DEFAULT_TICKET_TTL_SEC = 60;
+export const DEFAULT_MAX_DURATION_SEC = 1800;
+export const MAX_ALLOWED_DURATION_SEC = 14400;
+export const VALID_CLIPBOARD_MODES = Object.freeze(['both', 'to_remote_only', 'disabled']);
+
+const VALID_CLIPBOARD_MODE_SET = new Set(VALID_CLIPBOARD_MODES);
+const DEFAULT_PLUGIN_DIR_NAME = 'extensions';
+const WS_HIGH_WATERMARK = 512 * 1024;
+const WS_LOW_WATERMARK = 128 * 1024;
+const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+
+const MIME_TYPES = Object.freeze({
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.ico': 'image/x-icon',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.ttf': 'font/ttf',
+    '.webp': 'image/webp',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.mp3': 'audio/mpeg',
+    '.ogg': 'audio/ogg'
+});
+
+let cachedWebSocketServerCtor;
+let wsLoadAttempted = false;
+
+async function resolveWebSocketServerCtor() {
+    if (wsLoadAttempted) return cachedWebSocketServerCtor || null;
+    wsLoadAttempted = true;
+    try {
+        const mod = await import('ws');
+        if (typeof mod?.WebSocketServer === 'function') {
+            cachedWebSocketServerCtor = mod.WebSocketServer;
+            return cachedWebSocketServerCtor;
+        }
+    } catch {
+        // Fallback: probe NODE_PATH if running in an isolated unpacked directory
+    }
+    const nodePathRaw = String(process.env.NODE_PATH || '').trim();
+    if (nodePathRaw) {
+        const searchDirs = nodePathRaw.split(path.delimiter).map((s) => s.trim()).filter(Boolean);
+        for (const dir of searchDirs) {
+            for (const entry of ['ws/wrapper.mjs', 'ws/index.js']) {
+                const candidate = path.join(dir, entry);
+                if (!fs.existsSync(candidate)) continue;
+                try {
+                    const mod = await import(pathToFileURL(candidate).href);
+                    const ctor = mod?.WebSocketServer || mod?.default?.WebSocketServer;
+                    if (typeof ctor === 'function') {
+                        cachedWebSocketServerCtor = ctor;
+                        return cachedWebSocketServerCtor;
+                    }
+                } catch {
+                    // try next candidate
+                }
+            }
+        }
+    }
+    cachedWebSocketServerCtor = null;
+    return null;
+}
+
+function sha256Buf(text) {
+    return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest();
+}
+
+function sha256Hex(text) {
+    return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function timingSafeHexEqual(aHex, bHex) {
+    if (typeof aHex !== 'string' || typeof bHex !== 'string') return false;
+    if (aHex.length !== bHex.length || aHex.length === 0) return false;
+    try {
+        const a = Buffer.from(aHex, 'utf8');
+        const b = Buffer.from(bHex, 'utf8');
+        return a.length === b.length && crypto.timingSafeEqual(a, b);
+    } catch {
+        return false;
+    }
+}
+
+export function normalizeOrigin(rawOrigin) {
+    if (typeof rawOrigin !== 'string') return null;
+    const trimmed = rawOrigin.trim();
+    if (!trimmed || trimmed.length > 512 || /[\r\n\0;,'"<>\\\s]/.test(trimmed)) return null;
+    try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        return u.origin.toLowerCase();
+    } catch {
+        return null;
+    }
+}
+
+export function parseFrameAncestorsAllowlist(raw) {
+    const items = Array.isArray(raw)
+        ? raw
+        : (typeof raw === 'string' ? raw.split(/[\s,]+/) : []);
+    const out = [];
+    const seen = new Set();
+    for (const item of items) {
+        const token = String(item || '').trim();
+        if (!token || token === "'self'" || token === 'self' || token === '*' || token === "'none'") continue;
+        const normalized = normalizeOrigin(token);
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+    }
+    return out;
+}
+
+export function buildViewerCspHeader(frameAncestorsAllowlist = [], { isPublicBaas = false } = {}) {
+    const ancestors = parseFrameAncestorsAllowlist(frameAncestorsAllowlist);
+    const frameAncestorsDirective = ancestors.length > 0
+        ? `frame-ancestors 'self' ${ancestors.join(' ')}`
+        : "frame-ancestors 'self'";
+    const csp = [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self' 'unsafe-inline'",
+        "connect-src 'self' ws: wss:",
+        "img-src 'self' data: blob:",
+        frameAncestorsDirective
+    ].join('; ');
+    return {
+        csp,
+        frameAncestors: ancestors,
+        omitXFrameOptions: Boolean(isPublicBaas || ancestors.length > 0)
+    };
+}
+
+export function buildNonViewerHtmlCspHeader() {
+    return "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-ancestors 'none'";
+}
+
+function isPrivateOrBlockedIpv4(ipStr) {
+    const parts = String(ipStr || '').split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
+    return false;
+}
+
+function isPrivateOrBlockedIpv6(rawIp) {
+    const clean = String(rawIp || '').trim().toLowerCase().split('%')[0];
+    if (!net.isIPv6(clean)) return true;
+    const halves = clean.split('::');
+    if (halves.length > 2) return true;
+    const parseGroups = (part) => {
+        if (!part) return [];
+        const segs = part.split(':');
+        const out = [];
+        for (let i = 0; i < segs.length; i += 1) {
+            const s = segs[i];
+            if (s.includes('.') && i === segs.length - 1) {
+                const v4 = s.split('.').map((p) => Number(p));
+                if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+                const v4Int = (((v4[0] << 24) | (v4[1] << 16) | (v4[2] << 8) | v4[3]) >>> 0);
+                out.push((v4Int >>> 16) & 0xffff, v4Int & 0xffff);
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(s)) return null;
+                out.push(parseInt(s, 16));
+            }
+        }
+        return out;
+    };
+    const left = parseGroups(halves[0]);
+    const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+    if (!left || !right) return true;
+    let groups;
+    if (halves.length === 2) {
+        const missing = 8 - (left.length + right.length);
+        if (missing < 0) return true;
+        groups = [...left, ...new Array(missing).fill(0), ...right];
+    } else {
+        if (left.length !== 8) return true;
+        groups = left;
+    }
+    let val = 0n;
+    for (const g of groups) {
+        val = (val << 16n) | BigInt(g);
+    }
+    if (val === 0n || val === 1n) return true;
+    const upper96 = val >> 32n;
+    if (upper96 === 0xffffn || upper96 === 0n || upper96 === 0x0064ff9b0000000000000000n) {
+        const low32 = Number(val & 0xffffffffn);
+        const mappedV4 = `${(low32 >>> 24) & 0xff}.${(low32 >>> 16) & 0xff}.${(low32 >>> 8) & 0xff}.${low32 & 0xff}`;
+        return isPrivateOrBlockedIpv4(mappedV4);
+    }
+    if ((val >> 121n) === 0x7en) return true; // fc00::/7
+    if ((val >> 118n) === 0x3fan) return true; // fe80::/10
+    if ((val >> 120n) === 0xffn) return true; // ff00::/8
+    return false;
+}
+
+export function validateWebhookUrl(rawUrl, { allowPrivateHosts = false } = {}) {
+    if (rawUrl === undefined || rawUrl === null || String(rawUrl).trim() === '') return null;
+    const trimmed = String(rawUrl).trim();
+    if (/[\r\n\0]/.test(trimmed) || trimmed.length > 2048) {
+        throw Object.assign(new Error('Invalid webhookUrl format'), {
+            status: 400,
+            code: 'webhook_url_invalid'
+        });
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw Object.assign(new Error('webhookUrl must be a valid http(s) URL'), {
+            status: 400,
+            code: 'webhook_url_invalid'
+        });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw Object.assign(new Error(`Disallowed webhookUrl protocol: ${parsed.protocol}`), {
+            status: 403,
+            code: 'webhook_ssrf_blocked'
+        });
+    }
+    if (!allowPrivateHosts) {
+        let host = String(parsed.hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+        if (host.startsWith('[') && host.endsWith(']')) {
+            host = host.slice(1, -1);
+        }
+        if (!host) {
+            throw Object.assign(new Error('webhookUrl missing hostname'), {
+                status: 400,
+                code: 'webhook_url_invalid'
+            });
+        }
+        if (net.isIPv4(host)) {
+            if (isPrivateOrBlockedIpv4(host)) {
+                throw Object.assign(new Error('webhookUrl points to a private or loopback IPv4 address (SSRF blocked)'), {
+                    status: 403,
+                    code: 'webhook_ssrf_blocked'
+                });
+            }
+        } else if (net.isIPv6(host)) {
+            if (isPrivateOrBlockedIpv6(host)) {
+                throw Object.assign(new Error('webhookUrl points to a private or loopback IPv6 address (SSRF blocked)'), {
+                    status: 403,
+                    code: 'webhook_ssrf_blocked'
+                });
+            }
+        } else if (
+            host === 'localhost'
+            || host.endsWith('.localhost')
+            || host === 'localhost.localdomain'
+            || host.endsWith('.localhost.localdomain')
+            || host === 'ip6-localhost'
+            || host === 'ip6-loopback'
+            || host === 'metadata'
+            || host === 'metadata.google.internal'
+            || host.endsWith('.local')
+            || host.endsWith('.internal')
+        ) {
+            throw Object.assign(new Error('webhookUrl points to a local or internal hostname (SSRF blocked)'), {
+                status: 403,
+                code: 'webhook_ssrf_blocked'
+            });
+        }
+    }
+    return trimmed;
+}
+
+export function redactProxyForSummary(proxyOverride) {
+    if (!proxyOverride) return null;
+    if (typeof proxyOverride === 'string') {
+        return proxyOverride
+            .trim()
+            .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s@"'<>]+)@/gi, '$1[REDACTED]@')
+            .slice(0, 160);
+    }
+    if (typeof proxyOverride === 'object') {
+        const scheme = String(proxyOverride.type || proxyOverride.kind || 'socks5').trim().toLowerCase();
+        const host = String(proxyOverride.host || '').trim();
+        const port = Number(proxyOverride.port);
+        if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+            return `${scheme}://${host}:${port}`;
+        }
+        if (typeof proxyOverride.server === 'string' && proxyOverride.server.trim()) {
+            return redactProxyForSummary(proxyOverride.server);
+        }
+    }
+    return null;
+}
+
+export function extractRequestClientIp(req, { trustProxy = false } = {}) {
+    if (trustProxy) {
+        const xff = String(req?.headers?.['x-forwarded-for'] || '').trim();
+        if (xff) {
+            const first = xff.split(',')[0].trim();
+            if (first) return first.replace(/^::ffff:/i, '');
+        }
+        const xRealIp = String(req?.headers?.['x-real-ip'] || '').trim();
+        if (xRealIp) return xRealIp.replace(/^::ffff:/i, '');
+    }
+    const raw = String(req?.socket?.remoteAddress || '127.0.0.1').trim();
+    return raw.replace(/^::ffff:/i, '') || '127.0.0.1';
+}
+
+function buildClientBinding(req, { trustProxy = false } = {}) {
+    const ip = extractRequestClientIp(req, { trustProxy });
+    const ua = String(req?.headers?.['user-agent'] || '').trim().slice(0, 256);
+    const uaDigest = ua ? sha256Hex(ua).slice(0, 32) : '';
+    return {
+        ip,
+        uaDigest,
+        digest: sha256Hex(`${ip}|${uaDigest}`)
+    };
+}
+
+function extractBearerToken(req) {
+    const auth = String(req?.headers?.authorization || '').trim();
+    if (!auth) return '';
+    const match = /^Bearer\s+(.+)$/i.exec(auth);
+    return match ? match[1].trim() : '';
+}
+
+export function parseWebSocketSubprotocols(req) {
+    const raw = req?.headers?.['sec-websocket-protocol'];
+    const headerVal = Array.isArray(raw) ? raw.join(',') : String(raw || '');
+    const tokens = headerVal
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const hasVncProtocol = tokens.includes(CLOUD_VNC_SUBPROTOCOL);
+    const bearerEntry = tokens.find((t) => t.startsWith('bearer.')) || '';
+    const scopedToken = bearerEntry ? bearerEntry.slice('bearer.'.length).trim() : '';
+    return {
+        tokens,
+        hasVncProtocol,
+        scopedToken
+    };
+}
+
+export function parseS2sTokensConfig(rawInput) {
+    let parsed = rawInput;
+    if (typeof parsed === 'string') {
+        const trimmed = parsed.trim();
+        if (!trimmed) return [];
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch {
+            throw new Error('Invalid CLOUD_S2S_TOKENS_JSON: failed to parse JSON');
+        }
+    }
+    if (!parsed) return [];
+    const entries = [];
+    const pushEntry = (rawToken, meta = {}) => {
+        const m = (meta && typeof meta === 'object') ? meta : {};
+        const explicitHash = typeof m.tokenHash === 'string' ? m.tokenHash.trim().toLowerCase() : '';
+        let tokenDigest = null;
+        if (explicitHash && /^[0-9a-f]{64}$/.test(explicitHash)) {
+            tokenDigest = Buffer.from(explicitHash, 'hex');
+        } else if (typeof rawToken === 'string' && rawToken.trim()) {
+            const clean = rawToken.trim();
+            if (clean.startsWith('sha256:') && /^[0-9a-f]{64}$/i.test(clean.slice(7))) {
+                tokenDigest = Buffer.from(clean.slice(7).toLowerCase(), 'hex');
+            } else {
+                tokenDigest = sha256Buf(clean);
+            }
+        }
+        if (!tokenDigest) return;
+        const tenantId = String(m.tenantId || m.tenant_id || 'default').trim() || 'default';
+        const scopes = Array.isArray(m.scopes) && m.scopes.length > 0
+            ? m.scopes.map((s) => String(s).trim()).filter(Boolean)
+            : ['sessions:write', 'sessions:read', 'sessions:delete', 'tickets:write'];
+        entries.push({
+            id: String(m.id || tenantId),
+            tokenDigest,
+            tenantId,
+            productId: m.productId ? String(m.productId).trim() : null,
+            scopes: new Set(scopes),
+            allowedFrameAncestors: parseFrameAncestorsAllowlist(m.allowedFrameAncestors || []),
+            maxDurationSec: Number.isFinite(Number(m.maxDurationSec)) && Number(m.maxDurationSec) > 0
+                ? Math.min(MAX_ALLOWED_DURATION_SEC, Math.floor(Number(m.maxDurationSec)))
+                : null,
+            webhookSecret: typeof m.webhookSecret === 'string' && m.webhookSecret.trim()
+                ? m.webhookSecret.trim()
+                : null
+        });
+    };
+
+    if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            pushEntry(item.token || '', item);
+        }
+    } else if (typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === 'string') {
+                pushEntry(k, { tenantId: v });
+            } else if (v && typeof v === 'object') {
+                pushEntry(v.token || k, v);
+            }
+        }
+    }
+    return entries;
+}
+
+function sendBaasJson(res, status, payload, extraHeaders = {}) {
+    const body = JSON.stringify(payload);
+    res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(body)),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        ...extraHeaders
+    });
+    res.end(body);
+}
+
+function readBaasJsonBody(req, maxBytes = 256 * 1024) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        let settled = false;
+        req.on('data', (chunk) => {
+            if (settled) return;
+            total += chunk.length;
+            if (total > maxBytes) {
+                settled = true;
+                req.resume?.();
+                reject(Object.assign(new Error('Request body too large'), { status: 413, code: 'body_too_large' }));
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            if (settled) return;
+            settled = true;
+            try {
+                const raw = Buffer.concat(chunks).toString('utf8').trim();
+                resolve(raw ? JSON.parse(raw) : {});
+            } catch {
+                reject(Object.assign(new Error('Invalid JSON request body'), { status: 400, code: 'invalid_json' }));
+            }
+        });
+        req.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        });
+    });
+}
+
+function formatWatermark(template, vars) {
+    return String(template || '{tenantId} · {operatorId} · {timestamp}')
+        .replace(/\{tenantId\}/g, String(vars.tenantId || 'default'))
+        .replace(/\{productId\}/g, String(vars.productId || 'cloud-baas'))
+        .replace(/\{operatorId\}/g, String(vars.operatorId || 'operator'))
+        .replace(/\{subjectId\}/g, String(vars.subjectId || ''))
+        .replace(/\{sessionShort\}/g, String(vars.sessionId || '').slice(0, 8))
+        .replace(/\{channel\}/g, String(vars.channel || vars.tenantId || 'promo'))
+        .replace(/\{timestamp\}/g, String(vars.timestamp || new Date().toISOString().slice(0, 16).replace('T', ' ')));
+}
+
+function isBaasRequestOriginAllowed(req, extraAllowedOrigins = []) {
+    const rawOrigin = req?.headers?.origin;
+    if (rawOrigin === undefined || rawOrigin === '') {
+        return true;
+    }
+    const normalized = normalizeOrigin(rawOrigin);
+    if (!normalized) return false;
+    const extraSet = new Set(parseFrameAncestorsAllowlist(extraAllowedOrigins));
+    if (extraSet.has(normalized)) return true;
+    const hostHeader = String(req?.headers?.host || '').trim().toLowerCase();
+    if (!hostHeader) return false;
+    try {
+        const parsedOrigin = new URL(normalized);
+        return parsedOrigin.host.toLowerCase() === hostHeader;
+    } catch {
+        return false;
+    }
+}
+
+export function createCloudBaasSessionManager({
+    productId = 'cloud-baas',
+    tenantId: defaultTenantId = 'default',
+    s2sTokens = process.env.CLOUD_S2S_TOKENS_JSON || null,
+    streamNodeAdapter = null,
+    sessionLauncher = null,
+    allowedFrameAncestors = process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
+    defaultClipboardMode = process.env.CLOUD_DEFAULT_CLIPBOARD_MODE || 'both',
+    forceWatermark = process.env.CLOUD_FORCE_WATERMARK === '1',
+    defaultWatermarkTemplate = '{tenantId} · {operatorId} · {timestamp}',
+    defaultMaxDurationSec = Number(process.env.CLOUD_DEFAULT_MAX_DURATION_SEC || DEFAULT_MAX_DURATION_SEC),
+    maxDurationCapSec = Number(process.env.CLOUD_MAX_DURATION_CAP_SEC || MAX_ALLOWED_DURATION_SEC),
+    ticketTtlSec = Number(process.env.CLOUD_TICKET_TTL_SEC || DEFAULT_TICKET_TTL_SEC),
+    idleTimeoutSec = Number(process.env.CLOUD_IDLE_TIMEOUT_SEC || 0),
+    publicBaseUrl = process.env.CLOUD_PUBLIC_BASE_URL || '',
+    webhookSecret = process.env.CLOUD_WEBHOOK_SECRET || '',
+    webhookTimeoutMs = 5000,
+    allowPrivateWebhookHosts = false,
+    trustProxy = process.env.CLOUD_TRUST_PROXY === '1',
+    policyHooks = [],
+    fetchImpl = globalThis.fetch,
+    nowImpl = () => Date.now(),
+    onAudit = null
+} = {}) {
+    const cleanProductId = String(productId || 'cloud-baas').trim() || 'cloud-baas';
+    const cleanDefaultTenantId = String(defaultTenantId || 'default').trim() || 'default';
+    const normalizedGlobalAncestors = parseFrameAncestorsAllowlist(allowedFrameAncestors);
+    const normalizedDefaultClipboard = VALID_CLIPBOARD_MODE_SET.has(String(defaultClipboardMode || '').trim().toLowerCase())
+        ? String(defaultClipboardMode).trim().toLowerCase()
+        : 'both';
+    const effectiveDefaultMaxDuration = Math.max(
+        30,
+        Math.min(MAX_ALLOWED_DURATION_SEC, Math.floor(Number(defaultMaxDurationSec) || DEFAULT_MAX_DURATION_SEC))
+    );
+    const effectiveDurationCap = Math.max(
+        60,
+        Math.min(MAX_ALLOWED_DURATION_SEC, Math.floor(Number(maxDurationCapSec) || MAX_ALLOWED_DURATION_SEC))
+    );
+    const effectiveTicketTtlMs = Math.max(5, Math.min(600, Number(ticketTtlSec) || DEFAULT_TICKET_TTL_SEC)) * 1000;
+    const effectiveIdleTimeoutMs = Number(idleTimeoutSec) > 0 ? Math.floor(Number(idleTimeoutSec) * 1000) : 0;
+    const cleanPublicBaseUrl = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+
+    const s2sEntries = parseS2sTokensConfig(s2sTokens);
+    const activePolicyHooks = Array.isArray(policyHooks) ? policyHooks.filter((fn) => typeof fn === 'function') : [];
+    const adapter = streamNodeAdapter || (typeof sessionLauncher === 'function' ? null : createLocalStreamNodeAdapter());
+
+    const sessions = new Map(); // sessionId -> sessionRecord
+    const subjectIndex = new Map(); // `${tenantId}:${subjectId}` -> sessionId
+    const tickets = new Map(); // ticketHash -> ticketRecord
+    const scopedTokenIndex = new Map(); // scopedTokenHash -> { sessionId, clientBinding, createdAtMs, expiresAtMs }
+    const pendingWebhooks = new Set();
+
+    let cloudWss = null;
+    let closed = false;
+
+    async function getCloudWss() {
+        if (cloudWss) return cloudWss;
+        const WssCtor = await resolveWebSocketServerCtor();
+        if (!WssCtor) return null;
+        cloudWss = new WssCtor({
+            noServer: true,
+            perMessageDeflate: false,
+            handleProtocols(protocols) {
+                if (protocols && typeof protocols.has === 'function' && protocols.has(CLOUD_VNC_SUBPROTOCOL)) {
+                    return CLOUD_VNC_SUBPROTOCOL;
+                }
+                if (Array.isArray(protocols) && protocols.includes(CLOUD_VNC_SUBPROTOCOL)) {
+                    return CLOUD_VNC_SUBPROTOCOL;
+                }
+                return false;
+            }
+        });
+        return cloudWss;
+    }
+
+    function addPolicyHook(fn) {
+        if (typeof fn === 'function' && !activePolicyHooks.includes(fn)) {
+            activePolicyHooks.push(fn);
+        }
+    }
+
+    function addS2sToken(rawToken, meta = {}) {
+        const parsed = parseS2sTokensConfig([{ token: rawToken, ...meta }]);
+        for (const entry of parsed) {
+            s2sEntries.push(entry);
+        }
+    }
+
+    function emitAudit(action, detail = {}) {
+        if (typeof onAudit === 'function') {
+            try {
+                onAudit({
+                    action,
+                    productId: cleanProductId,
+                    at: new Date(nowImpl()).toISOString(),
+                    ...detail
+                });
+            } catch {
+                // audit callback must not break control flow
+            }
+        }
+    }
+
+    function authenticateS2s(req) {
+        const bearer = extractBearerToken(req);
+        if (!bearer || !bearer.startsWith(S2S_TOKEN_PREFIX)) return null;
+        const incomingDigest = sha256Buf(bearer);
+        let matched = null;
+        for (const entry of s2sEntries) {
+            if (
+                entry.tokenDigest.length === incomingDigest.length
+                && crypto.timingSafeEqual(entry.tokenDigest, incomingDigest)
+            ) {
+                matched = entry;
+            }
+        }
+        return matched;
+    }
+
+    function verifyScopedToken(rawToken, expectedSessionId, req) {
+        if (!rawToken || !rawToken.startsWith(SCOPED_TOKEN_PREFIX)) {
+            return { ok: false, status: 401, code: 'scoped_token_invalid', error: 'Invalid or missing scoped token' };
+        }
+        const tokenHash = sha256Hex(rawToken);
+        const rec = scopedTokenIndex.get(tokenHash);
+        if (!rec) {
+            return { ok: false, status: 401, code: 'scoped_token_invalid', error: 'Scoped token is invalid or revoked' };
+        }
+        const now = nowImpl();
+        if (now >= rec.expiresAtMs) {
+            scopedTokenIndex.delete(tokenHash);
+            return { ok: false, status: 401, code: 'scoped_token_expired', error: 'Scoped token has expired' };
+        }
+        if (expectedSessionId && rec.sessionId !== expectedSessionId) {
+            return {
+                ok: false,
+                status: 403,
+                code: 'scoped_token_session_mismatch',
+                error: 'Scoped token is bound to a different cloud session'
+            };
+        }
+        const session = sessions.get(rec.sessionId);
+        if (!session) {
+            scopedTokenIndex.delete(tokenHash);
+            return { ok: false, status: 401, code: 'session_not_found', error: 'Cloud session no longer exists' };
+        }
+        const liveBinding = buildClientBinding(req, { trustProxy });
+        if (liveBinding.ip !== rec.clientBinding.ip) {
+            return {
+                ok: false,
+                status: 403,
+                code: 'scoped_token_client_mismatch',
+                error: 'Scoped token client IP binding mismatch'
+            };
+        }
+        if (rec.clientBinding.uaDigest && liveBinding.uaDigest && rec.clientBinding.uaDigest !== liveBinding.uaDigest) {
+            return {
+                ok: false,
+                status: 403,
+                code: 'scoped_token_client_mismatch',
+                error: 'Scoped token client User-Agent binding mismatch'
+            };
+        }
+        return { ok: true, session, tokenHash, rec };
+    }
+
+    function buildViewerUrl(launchTicket, embed) {
+        const qs = `ticket=${encodeURIComponent(launchTicket)}${embed ? '&embed=1' : ''}`;
+        return cleanPublicBaseUrl ? `${cleanPublicBaseUrl}/viewer.html?${qs}` : `/viewer.html?${qs}`;
+    }
+
+    function issueTicketForSession(session, { embed = session.embed } = {}) {
+        const now = nowImpl();
+        if (session.activeTicketHash) {
+            const prev = tickets.get(session.activeTicketHash);
+            if (prev) prev.invalidated = true;
+        }
+        const launchTicket = `${LAUNCH_TICKET_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
+        const ticketHash = sha256Hex(launchTicket);
+        const ticketExpiresAtMs = Math.min(session.expiresAtMs, now + effectiveTicketTtlMs);
+        tickets.set(ticketHash, {
+            ticketHash,
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            embed: Boolean(embed),
+            issuedAtMs: now,
+            expiresAtMs: ticketExpiresAtMs,
+            consumed: false,
+            invalidated: false
+        });
+        session.activeTicketHash = ticketHash;
+        session.embed = Boolean(embed);
+        return {
+            launchTicket,
+            ticketExpiresAt: new Date(ticketExpiresAtMs).toISOString(),
+            viewerUrl: buildViewerUrl(launchTicket, Boolean(embed))
+        };
+    }
+
+    function peekFrameAncestorsForRequest(reqUrl) {
+        const merged = [...normalizedGlobalAncestors];
+        for (const entry of s2sEntries) {
+            if (entry.allowedFrameAncestors.length > 0) {
+                merged.push(...entry.allowedFrameAncestors);
+            }
+        }
+        const rawTicket = reqUrl?.searchParams?.get('ticket') || '';
+        if (rawTicket && rawTicket.startsWith(LAUNCH_TICKET_PREFIX)) {
+            const tRec = tickets.get(sha256Hex(rawTicket));
+            if (tRec && !tRec.invalidated && !tRec.consumed) {
+                const sess = sessions.get(tRec.sessionId);
+                if (sess && Array.isArray(sess.allowedFrameAncestors)) {
+                    merged.push(...sess.allowedFrameAncestors);
+                }
+            }
+        }
+        return parseFrameAncestorsAllowlist(merged);
+    }
+
+    function serializeSessionSummary(session) {
+        const now = nowImpl();
+        const remainingSec = session.status === 'running'
+            ? Math.max(0, Math.ceil((session.expiresAtMs - now) / 1000))
+            : 0;
+        return {
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            productId: session.productId,
+            subjectId: session.subjectId,
+            subjectLabel: session.subjectLabel,
+            operatorId: session.operatorId,
+            executionPolicy: 'cloud_only',
+            status: session.status,
+            viewers: session.wsClients.size,
+            clipboardMode: session.clipboardMode,
+            watermarkText: session.watermarkText,
+            embed: session.embed,
+            createdAt: session.createdAt,
+            expiresAt: session.expiresAt,
+            remainingSec,
+            stoppedAt: session.stoppedAt,
+            stopReason: session.stopReason,
+            revision: session.revision,
+            exitSummary: session.exitSummary || (session.proxyRedacted ? { proxy: session.proxyRedacted } : null)
+        };
+    }
+
+    function scheduleWebhook(session, reason) {
+        if (!session.webhookUrl || typeof fetchImpl !== 'function') return false;
+        const payload = {
+            event: 'session.stopped',
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            productId: session.productId,
+            subjectId: session.subjectId,
+            operatorId: session.operatorId,
+            executionPolicy: 'cloud_only',
+            status: 'stopped',
+            reason: String(reason || 'stopped'),
+            revision: session.revision,
+            stoppedAt: session.stoppedAt
+        };
+        const rawBody = JSON.stringify(payload);
+        const timestamp = String(Math.floor(nowImpl() / 1000));
+        const headers = {
+            'Content-Type': 'application/json; charset=utf-8',
+            'X-Camoufox-Event': 'session.stopped',
+            'X-Camoufox-Timestamp': timestamp,
+            'X-Camoufox-Product': cleanProductId
+        };
+        const secret = session.webhookSecret || webhookSecret || '';
+        if (secret) {
+            const sig = crypto
+                .createHmac('sha256', secret)
+                .update(`${timestamp}.${rawBody}`)
+                .digest('hex');
+            headers['X-Camoufox-Signature-256'] = `sha256=${sig}`;
+        }
+
+        const p = (async () => {
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), webhookTimeoutMs);
+            timer.unref?.();
+            try {
+                await fetchImpl(session.webhookUrl, {
+                    method: 'POST',
+                    headers,
+                    body: rawBody,
+                    signal: ac.signal
+                });
+            } catch {
+                // Best-effort webhook delivery; never crashes gateway
+            } finally {
+                clearTimeout(timer);
+            }
+        })();
+        pendingWebhooks.add(p);
+        p.finally(() => pendingWebhooks.delete(p));
+        return true;
+    }
+
+    function clearSessionTimers(session) {
+        if (session.expiryTimer) {
+            clearTimeout(session.expiryTimer);
+            session.expiryTimer = null;
+        }
+        if (session.idleTimer) {
+            clearTimeout(session.idleTimer);
+            session.idleTimer = null;
+        }
+    }
+
+    function resetIdleTimer(session) {
+        if (!effectiveIdleTimeoutMs || session.status !== 'running') return;
+        if (session.idleTimer) {
+            clearTimeout(session.idleTimer);
+            session.idleTimer = null;
+        }
+        if (session.wsClients.size > 0) return;
+        session.idleTimer = setTimeout(() => {
+            if (session.status === 'running' && session.wsClients.size === 0) {
+                stopSession(session.sessionId, { reason: 'idle_timeout', closeCode: 4003 }).catch(() => {});
+            }
+        }, effectiveIdleTimeoutMs);
+        session.idleTimer.unref?.();
+    }
+
+    function closeSessionWebSockets(session, closeCode = 4003, reason = 'session_stopped') {
+        const cleanReason = String(reason || 'session_stopped').slice(0, 120);
+        for (const client of [...session.wsClients]) {
+            try {
+                if (typeof client.cleanup === 'function') {
+                    client.cleanup();
+                }
+            } catch {}
+            try {
+                client.ws?.close?.(closeCode, cleanReason);
+            } catch {}
+            try {
+                client.rfbSocket?.destroy?.();
+            } catch {}
+        }
+        session.wsClients.clear();
+    }
+
+    async function stopSession(sessionId, { reason = 'stopped', closeCode = 4003 } = {}) {
+        const session = sessions.get(String(sessionId || '').trim());
+        if (!session) {
+            return { found: false, stopped: false };
+        }
+        if (session.stoppingPromise) {
+            return session.stoppingPromise;
+        }
+        if (session.status === 'stopped') {
+            return {
+                found: true,
+                stopped: true,
+                sessionId: session.sessionId,
+                status: 'stopped',
+                reason: session.stopReason,
+                revision: session.revision,
+                stoppedAt: session.stoppedAt,
+                webhookScheduled: false
+            };
+        }
+
+        session.stoppingPromise = (async () => {
+            session.status = 'stopping';
+            clearSessionTimers(session);
+
+            // Invalidate active ticket & all scoped tokens immediately
+            if (session.activeTicketHash) {
+                const tRec = tickets.get(session.activeTicketHash);
+                if (tRec) tRec.invalidated = true;
+                session.activeTicketHash = null;
+            }
+            for (const tokHash of session.scopedTokenHashes) {
+                scopedTokenIndex.delete(tokHash);
+            }
+            session.scopedTokenHashes.clear();
+
+            // Force-close active WebSocket viewers with explicit close code (4003)
+            closeSessionWebSockets(session, closeCode, reason);
+
+            const subjectKey = `${session.tenantId}:${session.subjectId}`;
+            if (subjectIndex.get(subjectKey) === session.sessionId) {
+                subjectIndex.delete(subjectKey);
+            }
+
+            // Strictly graceful browser shutdown (AGENTS.md §5: never SIGKILL active browser)
+            let revision = session.revision;
+            try {
+                if (session.usedAdapter && adapter) {
+                    const out = await adapter.stopSession(session.sessionId, reason);
+                    if (out && out.revision !== undefined && out.revision !== null) {
+                        revision = out.revision;
+                    }
+                } else if (session.streamHandle) {
+                    if (typeof session.streamHandle.gracefulStop === 'function') {
+                        const out = await session.streamHandle.gracefulStop(reason);
+                        if (out && out.revision !== undefined && out.revision !== null) {
+                            revision = out.revision;
+                        }
+                    } else if (typeof session.streamHandle.stop === 'function') {
+                        const out = await session.streamHandle.stop(reason);
+                        if (out && out.revision !== undefined && out.revision !== null) {
+                            revision = out.revision;
+                        }
+                    } else if (typeof session.streamHandle.close === 'function') {
+                        await session.streamHandle.close();
+                    }
+                }
+            } catch {
+                // Ensure status & lease release still complete cleanly
+            }
+
+            session.status = 'stopped';
+            session.stopReason = String(reason || 'stopped');
+            session.stoppedAt = new Date(nowImpl()).toISOString();
+            session.revision = revision ?? null;
+
+            const webhookScheduled = scheduleWebhook(session, session.stopReason);
+            emitAudit('cloud_baas.session.stopped', {
+                sessionId: session.sessionId,
+                tenantId: session.tenantId,
+                subjectId: session.subjectId,
+                reason: session.stopReason,
+                revision: session.revision
+            });
+
+            return {
+                found: true,
+                stopped: true,
+                sessionId: session.sessionId,
+                status: 'stopped',
+                reason: session.stopReason,
+                revision: session.revision,
+                stoppedAt: session.stoppedAt,
+                webhookScheduled
+            };
+        })();
+
+        try {
+            return await session.stoppingPromise;
+        } finally {
+            session.stoppingPromise = null;
+        }
+    }
+
+    function forceKickSession(sessionId, reason = 'force_kicked') {
+        const session = sessions.get(String(sessionId || '').trim());
+        if (!session || session.status !== 'running') return false;
+        for (const tokHash of session.scopedTokenHashes) {
+            scopedTokenIndex.delete(tokHash);
+        }
+        session.scopedTokenHashes.clear();
+        closeSessionWebSockets(session, 4003, reason);
+        emitAudit('cloud_baas.session.force_kicked', {
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            reason
+        });
+        return true;
+    }
+
+    async function createOrReuseSession(body, s2sPrincipal) {
+        const rawExecutionPolicy = body?.executionPolicy !== undefined && body?.executionPolicy !== null
+            ? String(body.executionPolicy).trim().toLowerCase()
+            : 'cloud_only';
+        if (rawExecutionPolicy !== 'cloud_only') {
+            throw Object.assign(new Error('Cloud BaaS strictly requires executionPolicy="cloud_only"'), {
+                status: 403,
+                code: 'cloud_only_policy'
+            });
+        }
+
+        const requestedTenantId = String(body?.tenantId || s2sPrincipal.tenantId || cleanDefaultTenantId).trim();
+        if (s2sPrincipal.tenantId !== '*' && requestedTenantId !== s2sPrincipal.tenantId) {
+            throw Object.assign(new Error('tenantId does not match authenticated S2S token'), {
+                status: 403,
+                code: 'tenant_mismatch'
+            });
+        }
+
+        const subjectId = String(body?.subjectId || '').trim();
+        if (!subjectId || subjectId.length > 160) {
+            throw Object.assign(new Error('subjectId is required (1..160 chars)'), {
+                status: 400,
+                code: 'invalid_subject_id'
+            });
+        }
+        const operatorId = String(body?.operatorId || 'operator').trim().slice(0, 128) || 'operator';
+        const subjectLabel = String(body?.subjectLabel || subjectId).trim().slice(0, 160);
+        const channel = String(body?.channel || requestedTenantId).trim().slice(0, 64);
+
+        let clipboardMode = body?.clipboardMode !== undefined && body?.clipboardMode !== null
+            ? String(body.clipboardMode).trim().toLowerCase()
+            : normalizedDefaultClipboard;
+        if (!VALID_CLIPBOARD_MODE_SET.has(clipboardMode)) {
+            throw Object.assign(
+                new Error(`Invalid clipboardMode "${clipboardMode}" (expected ${VALID_CLIPBOARD_MODES.join(' | ')})`),
+                { status: 400, code: 'invalid_clipboard_mode' }
+            );
+        }
+
+        let requestedMaxDurationSec = Number(body?.maxDurationSec ?? body?.ttlSec ?? effectiveDefaultMaxDuration);
+        if (!Number.isFinite(requestedMaxDurationSec) || requestedMaxDurationSec <= 0) {
+            requestedMaxDurationSec = effectiveDefaultMaxDuration;
+        }
+        const tenantCap = s2sPrincipal.maxDurationSec || effectiveDurationCap;
+        let maxDurationSec = Math.max(
+            30,
+            Math.min(effectiveDurationCap, tenantCap, Math.floor(requestedMaxDurationSec))
+        );
+
+        let watermarkText = typeof body?.watermarkText === 'string'
+            ? body.watermarkText.trim().slice(0, 200)
+            : (typeof body?.watermark === 'string' ? body.watermark.trim().slice(0, 200) : '');
+
+        const embed = Boolean(body?.embed);
+        const webhookUrl = validateWebhookUrl(body?.webhookUrl, { allowPrivateHosts: allowPrivateWebhookHosts });
+        const requestAncestors = parseFrameAncestorsAllowlist(body?.allowedFrameAncestors || []);
+        const effectiveAncestors = parseFrameAncestorsAllowlist([
+            ...normalizedGlobalAncestors,
+            ...s2sPrincipal.allowedFrameAncestors,
+            ...requestAncestors
+        ]);
+
+        // Run registered plugin policy hooks (e.g. promo-channel forced watermark / clipboard cap / duration cap)
+        const sessionIdPreview = crypto.randomUUID();
+        let policyDraft = {
+            sessionId: sessionIdPreview,
+            tenantId: requestedTenantId,
+            productId: cleanProductId,
+            subjectId,
+            subjectLabel,
+            operatorId,
+            channel,
+            executionPolicy: 'cloud_only',
+            clipboardMode,
+            watermarkText,
+            forceWatermark: Boolean(forceWatermark),
+            maxDurationSec,
+            embed
+        };
+
+        for (const hook of activePolicyHooks) {
+            const updated = await hook(policyDraft, { s2sPrincipal, body });
+            if (updated && typeof updated === 'object') {
+                policyDraft = { ...policyDraft, ...updated, executionPolicy: 'cloud_only' };
+            }
+        }
+
+        clipboardMode = VALID_CLIPBOARD_MODE_SET.has(String(policyDraft.clipboardMode || '').toLowerCase())
+            ? String(policyDraft.clipboardMode).toLowerCase()
+            : normalizedDefaultClipboard;
+        maxDurationSec = Math.max(
+            30,
+            Math.min(effectiveDurationCap, tenantCap, Math.floor(Number(policyDraft.maxDurationSec) || maxDurationSec))
+        );
+        watermarkText = String(policyDraft.watermarkText || '').trim().slice(0, 200);
+        if ((forceWatermark || policyDraft.forceWatermark) && !watermarkText) {
+            watermarkText = formatWatermark(defaultWatermarkTemplate, {
+                tenantId: requestedTenantId,
+                productId: cleanProductId,
+                operatorId,
+                subjectId,
+                sessionId: sessionIdPreview,
+                channel,
+                timestamp: new Date(nowImpl()).toISOString().slice(0, 16).replace('T', ' ')
+            });
+        }
+
+        // Check existing session for (tenantId, subjectId)
+        const subjectKey = `${requestedTenantId}:${subjectId}`;
+        const existingId = subjectIndex.get(subjectKey);
+        if (existingId) {
+            const existing = sessions.get(existingId);
+            if (existing && existing.status === 'running') {
+                if (existing.operatorId !== operatorId && body?.forceTakeover !== true) {
+                    throw Object.assign(new Error('Active cloud session already held by another operator'), {
+                        status: 409,
+                        code: 'session_lease_conflict',
+                        holder: existing.operatorId
+                    });
+                }
+                if (body?.reuseExisting !== false && existing.operatorId === operatorId) {
+                    const ticketInfo = issueTicketForSession(existing, { embed });
+                    return {
+                        reused: true,
+                        session: existing,
+                        ...ticketInfo
+                    };
+                }
+                await stopSession(existing.sessionId, { reason: 'session_takeover', closeCode: 4003 });
+            }
+        }
+
+        const now = nowImpl();
+        const expiresAtMs = now + (maxDurationSec * 1000);
+        const sessionId = sessionIdPreview;
+        const proxyRedacted = redactProxyForSummary(body?.proxyOverride);
+
+        const launchSpec = {
+            sessionId,
+            tenantId: requestedTenantId,
+            productId: cleanProductId,
+            subjectId,
+            subjectLabel,
+            operatorId,
+            executionPolicy: 'cloud_only',
+            proxyOverride: body?.proxyOverride || null,
+            clipboardMode,
+            width: Number(body?.width) || 1440,
+            height: Number(body?.height) || 900,
+            maxDurationSec
+        };
+
+        let streamHandle = null;
+        let usedAdapter = false;
+        if (typeof sessionLauncher === 'function') {
+            streamHandle = await sessionLauncher(launchSpec);
+        } else if (adapter) {
+            streamHandle = await adapter.startSession(launchSpec);
+            usedAdapter = true;
+        }
+
+        const session = {
+            sessionId,
+            tenantId: requestedTenantId,
+            productId: cleanProductId,
+            subjectId,
+            subjectLabel,
+            operatorId,
+            executionPolicy: 'cloud_only',
+            status: 'running',
+            clipboardMode,
+            watermarkText,
+            embed,
+            allowedFrameAncestors: effectiveAncestors,
+            proxyRedacted,
+            exitSummary: streamHandle?.exitSummary || (proxyRedacted ? { proxy: proxyRedacted } : null),
+            webhookUrl,
+            webhookSecret: s2sPrincipal.webhookSecret || webhookSecret || null,
+            createdAt: new Date(now).toISOString(),
+            createdAtMs: now,
+            expiresAt: new Date(expiresAtMs).toISOString(),
+            expiresAtMs,
+            maxDurationSec,
+            stoppedAt: null,
+            stopReason: null,
+            revision: null,
+            activeTicketHash: null,
+            scopedTokenHashes: new Set(),
+            wsClients: new Set(),
+            streamHandle,
+            usedAdapter,
+            expiryTimer: null,
+            idleTimer: null,
+            stoppingPromise: null
+        };
+
+        session.expiryTimer = setTimeout(() => {
+            stopSession(session.sessionId, { reason: 'session_expired', closeCode: 4003 }).catch(() => {});
+        }, Math.max(50, expiresAtMs - now));
+        session.expiryTimer.unref?.();
+
+        sessions.set(sessionId, session);
+        subjectIndex.set(subjectKey, sessionId);
+        resetIdleTimer(session);
+
+        const ticketInfo = issueTicketForSession(session, { embed });
+        emitAudit('cloud_baas.session.created', {
+            sessionId,
+            tenantId: requestedTenantId,
+            subjectId,
+            operatorId,
+            clipboardMode,
+            embed,
+            maxDurationSec
+        });
+
+        return {
+            reused: false,
+            session,
+            ...ticketInfo
+        };
+    }
+
+    async function handleHttpRequest(req, res, reqUrl) {
+        const pathname = reqUrl.pathname;
+        if (!pathname.startsWith('/api/cloud/v1/')) return false;
+
+        // Validate Origin if browser-supplied (note: cross-site iframe sends Origin=<gateway-origin> + Sec-Fetch-Site=cross-site,
+        // which is safe here because Cloud BaaS never authenticates via cookies!)
+        const allAncestors = peekFrameAncestorsForRequest(reqUrl);
+        if (!isBaasRequestOriginAllowed(req, allAncestors)) {
+            sendBaasJson(res, 403, { error: 'Origin not allowed', code: 'origin_not_allowed' });
+            return true;
+        }
+
+        // POST /api/cloud/v1/sessions/redeem  (one-time launchTicket -> single-session memory scopedToken)
+        if (pathname === '/api/cloud/v1/sessions/redeem' && req.method === 'POST') {
+            const body = await readBaasJsonBody(req);
+            const rawTicket = typeof body?.ticket === 'string' ? body.ticket.trim() : '';
+            if (!rawTicket || !rawTicket.startsWith(LAUNCH_TICKET_PREFIX)) {
+                sendBaasJson(res, 401, { error: 'Invalid or missing launch ticket', code: 'ticket_invalid' });
+                return true;
+            }
+            const ticketHash = sha256Hex(rawTicket);
+            const tRec = tickets.get(ticketHash);
+            if (!tRec) {
+                sendBaasJson(res, 401, { error: 'Launch ticket not found', code: 'ticket_invalid' });
+                return true;
+            }
+            const now = nowImpl();
+            if (tRec.invalidated) {
+                sendBaasJson(res, 410, { error: 'Launch ticket has been superseded', code: 'ticket_invalidated' });
+                return true;
+            }
+            if (tRec.consumed) {
+                sendBaasJson(res, 410, { error: 'Launch ticket has already been redeemed', code: 'ticket_already_used' });
+                return true;
+            }
+            if (now >= tRec.expiresAtMs) {
+                tRec.invalidated = true;
+                sendBaasJson(res, 410, { error: 'Launch ticket has expired', code: 'ticket_expired' });
+                return true;
+            }
+
+            // Atomic single-use consumption BEFORE any async work
+            tRec.consumed = true;
+
+            const session = sessions.get(tRec.sessionId);
+            if (!session || session.status !== 'running' || now >= session.expiresAtMs) {
+                sendBaasJson(res, 410, { error: 'Cloud session is no longer running', code: 'session_not_running' });
+                return true;
+            }
+
+            const scopedToken = `${SCOPED_TOKEN_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
+            const scopedHash = sha256Hex(scopedToken);
+            const clientBinding = buildClientBinding(req, { trustProxy });
+            scopedTokenIndex.set(scopedHash, {
+                sessionId: session.sessionId,
+                clientBinding,
+                createdAtMs: now,
+                expiresAtMs: session.expiresAtMs
+            });
+            session.scopedTokenHashes.add(scopedHash);
+
+            emitAudit('cloud_baas.ticket.redeemed', {
+                sessionId: session.sessionId,
+                tenantId: session.tenantId,
+                clientIp: clientBinding.ip
+            });
+
+            sendBaasJson(res, 200, {
+                ok: true,
+                scopedToken,
+                sessionId: session.sessionId,
+                tenantId: session.tenantId,
+                productId: session.productId,
+                subjectId: session.subjectId,
+                subjectLabel: session.subjectLabel,
+                watermarkText: session.watermarkText,
+                clipboardMode: session.clipboardMode,
+                embed: Boolean(tRec.embed),
+                expiresAt: session.expiresAt,
+                remainingSec: Math.max(0, Math.ceil((session.expiresAtMs - now) / 1000)),
+                wsPath: `/ws/cloud-vnc/${encodeURIComponent(session.sessionId)}`,
+                wsProtocol: CLOUD_VNC_SUBPROTOCOL
+            });
+            return true;
+        }
+
+        // POST /api/cloud/v1/sessions  (S2S authenticated)
+        if (pathname === '/api/cloud/v1/sessions' && req.method === 'POST') {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            if (!principal.scopes.has('sessions:write')) {
+                sendBaasJson(res, 403, { error: 'S2S token lacks sessions:write scope', code: 's2s_scope_denied' });
+                return true;
+            }
+            const body = await readBaasJsonBody(req);
+            const result = await createOrReuseSession(body, principal);
+            sendBaasJson(res, result.reused ? 200 : 201, {
+                ok: true,
+                reused: result.reused,
+                sessionId: result.session.sessionId,
+                tenantId: result.session.tenantId,
+                productId: result.session.productId,
+                subjectId: result.session.subjectId,
+                status: result.session.status,
+                executionPolicy: 'cloud_only',
+                launchTicket: result.launchTicket,
+                viewerUrl: result.viewerUrl,
+                ticketExpiresAt: result.ticketExpiresAt,
+                expiresAt: result.session.expiresAt,
+                clipboardMode: result.session.clipboardMode,
+                watermarkText: result.session.watermarkText,
+                embed: result.session.embed
+            });
+            return true;
+        }
+
+        // POST /api/cloud/v1/sessions/:id/ticket  (S2S authenticated, immediately invalidates old ticket)
+        const ticketMatch = /^\/api\/cloud\/v1\/sessions\/([^/]+)\/ticket$/.exec(pathname);
+        if (ticketMatch && req.method === 'POST') {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            if (!principal.scopes.has('tickets:write') && !principal.scopes.has('sessions:write')) {
+                sendBaasJson(res, 403, { error: 'S2S token lacks tickets:write scope', code: 's2s_scope_denied' });
+                return true;
+            }
+            let sessionId;
+            try {
+                sessionId = decodeURIComponent(ticketMatch[1]);
+            } catch {
+                sendBaasJson(res, 400, { error: 'Invalid sessionId encoding', code: 'invalid_session_id' });
+                return true;
+            }
+            const session = sessions.get(sessionId);
+            if (!session) {
+                sendBaasJson(res, 404, { error: 'Cloud session not found', code: 'session_not_found' });
+                return true;
+            }
+            if (principal.tenantId !== '*' && session.tenantId !== principal.tenantId) {
+                sendBaasJson(res, 403, { error: 'Cross-tenant session access denied', code: 'tenant_mismatch' });
+                return true;
+            }
+            if (session.status !== 'running' || nowImpl() >= session.expiresAtMs) {
+                sendBaasJson(res, 409, { error: 'Cloud session is not running', code: 'session_not_running' });
+                return true;
+            }
+            const body = await readBaasJsonBody(req).catch(() => ({}));
+            const embed = body?.embed !== undefined ? Boolean(body.embed) : session.embed;
+            const ticketInfo = issueTicketForSession(session, { embed });
+            sendBaasJson(res, 200, {
+                ok: true,
+                sessionId: session.sessionId,
+                launchTicket: ticketInfo.launchTicket,
+                viewerUrl: ticketInfo.viewerUrl,
+                ticketExpiresAt: ticketInfo.ticketExpiresAt,
+                expiresAt: session.expiresAt
+            });
+            return true;
+        }
+
+        // GET / DELETE /api/cloud/v1/sessions/:id  (S2S token OR matching single-session scopedToken)
+        const sessionMatch = /^\/api\/cloud\/v1\/sessions\/([^/]+)$/.exec(pathname);
+        if (sessionMatch && (req.method === 'GET' || req.method === 'DELETE')) {
+            let sessionId;
+            try {
+                sessionId = decodeURIComponent(sessionMatch[1]);
+            } catch {
+                sendBaasJson(res, 400, { error: 'Invalid sessionId encoding', code: 'invalid_session_id' });
+                return true;
+            }
+
+            const bearer = extractBearerToken(req);
+            let session = null;
+            if (bearer.startsWith(S2S_TOKEN_PREFIX)) {
+                const principal = authenticateS2s(req);
+                if (!principal) {
+                    sendBaasJson(res, 401, { error: 'Invalid S2S token', code: 's2s_auth_required' });
+                    return true;
+                }
+                const requiredScope = req.method === 'DELETE' ? 'sessions:delete' : 'sessions:read';
+                if (!principal.scopes.has(requiredScope) && !principal.scopes.has('sessions:write')) {
+                    sendBaasJson(res, 403, { error: `S2S token lacks ${requiredScope} scope`, code: 's2s_scope_denied' });
+                    return true;
+                }
+                session = sessions.get(sessionId);
+                if (!session) {
+                    sendBaasJson(res, 404, { error: 'Cloud session not found', code: 'session_not_found' });
+                    return true;
+                }
+                if (principal.tenantId !== '*' && session.tenantId !== principal.tenantId) {
+                    sendBaasJson(res, 403, { error: 'Cross-tenant session access denied', code: 'tenant_mismatch' });
+                    return true;
+                }
+            } else if (bearer.startsWith(SCOPED_TOKEN_PREFIX)) {
+                const check = verifyScopedToken(bearer, sessionId, req);
+                if (!check.ok) {
+                    sendBaasJson(res, check.status, { error: check.error, code: check.code });
+                    return true;
+                }
+                session = check.session;
+            } else {
+                sendBaasJson(res, 401, { error: 'Bearer S2S token or scopedToken required', code: 'auth_required' });
+                return true;
+            }
+
+            if (req.method === 'GET') {
+                sendBaasJson(res, 200, {
+                    ok: true,
+                    session: serializeSessionSummary(session)
+                });
+                return true;
+            }
+
+            const body = await readBaasJsonBody(req).catch(() => ({}));
+            const reason = typeof body?.reason === 'string' && body.reason.trim()
+                ? body.reason.trim().slice(0, 80)
+                : 'client_requested_stop';
+            const stopOut = await stopSession(session.sessionId, { reason, closeCode: 4003 });
+            sendBaasJson(res, 200, {
+                ok: true,
+                ...stopOut
+            });
+            return true;
+        }
+
+        sendBaasJson(res, 404, { error: 'Not Found', code: 'cloud_baas_route_not_found' });
+        return true;
+    }
+
+    async function handleCloudVncUpgrade(req, socket, head) {
+        const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+        const match = /^\/ws\/cloud-vnc\/([^/]+)$/.exec(reqUrl.pathname);
+        if (!match) return false;
+
+        let sessionId;
+        try {
+            sessionId = decodeURIComponent(match[1]);
+        } catch {
+            socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        const session = sessions.get(sessionId);
+        const allowedOrigins = session
+            ? [...normalizedGlobalAncestors, ...session.allowedFrameAncestors]
+            : normalizedGlobalAncestors;
+        if (!isBaasRequestOriginAllowed(req, allowedOrigins)) {
+            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        const { hasVncProtocol, scopedToken } = parseWebSocketSubprotocols(req);
+        if (!hasVncProtocol || !scopedToken) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        const tokenCheck = verifyScopedToken(scopedToken, sessionId, req);
+        if (!tokenCheck.ok) {
+            const statusText = tokenCheck.status === 403 ? '403 Forbidden' : '401 Unauthorized';
+            socket.write(`HTTP/1.1 ${statusText}\r\nConnection: close\r\n\r\n`);
+            socket.destroy();
+            return true;
+        }
+
+        const activeSession = tokenCheck.session;
+        if (activeSession.status !== 'running' || nowImpl() >= activeSession.expiresAtMs) {
+            socket.write('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        const wss = await getCloudWss();
+        if (!wss) {
+            socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return true;
+        }
+
+        wss.handleUpgrade(req, socket, head, async (ws) => {
+            try { ws._socket?.setNoDelay?.(true); } catch {}
+            if (activeSession.status !== 'running') {
+                try { ws.close(4003, 'session_not_running'); } catch {}
+                return;
+            }
+            if (activeSession.idleTimer) {
+                clearTimeout(activeSession.idleTimer);
+                activeSession.idleTimer = null;
+            }
+
+            let wsAlive = true;
+            ws.on('pong', () => {
+                wsAlive = true;
+            });
+
+            const heartbeatTimer = setInterval(() => {
+                if (ws.readyState !== ws.OPEN) return;
+                if (!wsAlive) {
+                    try { ws.terminate(); } catch {}
+                    return;
+                }
+                wsAlive = false;
+                try { ws.ping(); } catch {}
+            }, WS_HEARTBEAT_INTERVAL_MS);
+            heartbeatTimer.unref?.();
+
+            const clientEntry = {
+                ws,
+                rfbSocket: null,
+                attachedAt: new Date(nowImpl()).toISOString(),
+                cleanup: () => {
+                    clearInterval(heartbeatTimer);
+                }
+            };
+            activeSession.wsClients.add(clientEntry);
+
+            const detachClient = () => {
+                clearInterval(heartbeatTimer);
+                activeSession.wsClients.delete(clientEntry);
+                if (clientEntry.rfbSocket && !clientEntry.rfbSocket.destroyed) {
+                    try { clientEntry.rfbSocket.destroy(); } catch {}
+                }
+                resetIdleTimer(activeSession);
+            };
+            ws.once('close', detachClient);
+            ws.on('error', detachClient);
+
+            try {
+                if (activeSession.usedAdapter && adapter && typeof adapter.attachRfbStream === 'function') {
+                    const attached = await adapter.attachRfbStream(activeSession.sessionId, ws, {
+                        sessionId: activeSession.sessionId,
+                        tenantId: activeSession.tenantId
+                    });
+                    if (!attached) {
+                        detachClient();
+                        try { ws.close(4003, 'session_not_running'); } catch {}
+                    }
+                    return;
+                }
+
+                const handle = activeSession.streamHandle;
+                const endpoint = handle?.endpoint
+                    || (handle?.rfbUnixPath ? { path: handle.rfbUnixPath } : null)
+                    || (handle?.rfbPort ? { host: '127.0.0.1', port: handle.rfbPort } : null);
+                if (!endpoint) {
+                    detachClient();
+                    try { ws.close(1011, 'rfb_endpoint_unavailable'); } catch {}
+                    return;
+                }
+
+                const rfbSock = endpoint.path
+                    ? net.createConnection({ path: endpoint.path })
+                    : net.createConnection({ host: endpoint.host || '127.0.0.1', port: endpoint.port, noDelay: true });
+                try { rfbSock.setNoDelay?.(true); } catch {}
+                clientEntry.rfbSocket = rfbSock;
+
+                let rfbPaused = false;
+                let wsPaused = false;
+
+                rfbSock.on('data', (chunk) => {
+                    if (ws.readyState !== ws.OPEN) return;
+                    if (ws.bufferedAmount > WS_HIGH_WATERMARK && !rfbPaused) {
+                        rfbPaused = true;
+                        rfbSock.pause();
+                    }
+                    ws.send(chunk, { binary: true }, () => {
+                        if (rfbPaused && ws.bufferedAmount < WS_LOW_WATERMARK && !rfbSock.destroyed) {
+                            rfbPaused = false;
+                            rfbSock.resume();
+                        }
+                    });
+                });
+                rfbSock.on('error', () => {
+                    detachClient();
+                    try { ws.close(1011, 'rfb_backend_error'); } catch {}
+                });
+                rfbSock.on('close', () => {
+                    detachClient();
+                    try { ws.close(1000, 'rfb_closed'); } catch {}
+                });
+                ws.on('message', (data) => {
+                    if (rfbSock.destroyed) return;
+                    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                    const ok = rfbSock.write(buf);
+                    if (!ok && !wsPaused) {
+                        wsPaused = true;
+                        try { ws.pause?.(); } catch {}
+                        rfbSock.once('drain', () => {
+                            wsPaused = false;
+                            if (ws.readyState === ws.OPEN) {
+                                try { ws.resume?.(); } catch {}
+                            }
+                        });
+                    }
+                });
+            } catch {
+                detachClient();
+                try { ws.close(1011, 'rfb_attach_failed'); } catch {}
+            }
+        });
+        return true;
+    }
+
+    function getActiveSessionCount() {
+        let count = 0;
+        for (const s of sessions.values()) {
+            if (s.status === 'running') count += 1;
+        }
+        return count;
+    }
+
+    function getSessionSummary(sessionId) {
+        const s = sessions.get(String(sessionId || '').trim());
+        return s ? serializeSessionSummary(s) : null;
+    }
+
+    async function waitForPendingWebhooks() {
+        if (pendingWebhooks.size > 0) {
+            await Promise.allSettled([...pendingWebhooks]);
+        }
+    }
+
+    async function close() {
+        if (closed) return;
+        closed = true;
+        const ids = [...sessions.keys()];
+        await Promise.allSettled(ids.map((id) => stopSession(id, { reason: 'gateway_shutdown', closeCode: 4003 })));
+        await waitForPendingWebhooks();
+        if (adapter && typeof adapter.shutdownAll === 'function') {
+            await adapter.shutdownAll('gateway_shutdown');
+        }
+        tickets.clear();
+        scopedTokenIndex.clear();
+    }
+
+    return {
+        productId: cleanProductId,
+        addPolicyHook,
+        addS2sToken,
+        handleHttpRequest,
+        handleCloudVncUpgrade,
+        stopSession,
+        forceKickSession,
+        peekFrameAncestorsForRequest,
+        getActiveSessionCount,
+        getSessionSummary,
+        waitForPendingWebhooks,
+        close
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Public Cloud BaaS Gateway Server Kernel
+// Used by ops/cloud-server/promo-gateway.mjs & ops/cloud-server/cloud-baas-gateway.mjs.
+// Physically contains zero Admin / Vault / Sync / Local-Profile routes or dependencies.
+// ---------------------------------------------------------------------------
+
+function resolveReleaseVersion(baseDir = CLOUD_SERVER_DIR) {
+    const envVer = String(process.env.CLOUD_VERSION || '').trim();
+    if (envVer) return envVer;
+    const candidates = [
+        path.resolve(baseDir, '..', '.release-meta.json'),
+        path.resolve(baseDir, '.release-meta.json'),
+        path.resolve(baseDir, '..', 'VERSION'),
+        path.resolve(baseDir, '..', '..', 'VERSION')
+    ];
+    for (const filePath of candidates) {
+        if (!fs.existsSync(filePath)) continue;
+        try {
+            const raw = fs.readFileSync(filePath, 'utf8').trim();
+            if (filePath.endsWith('.json')) {
+                const parsed = JSON.parse(raw);
+                const ver = String(parsed?.productVersion || parsed?.version || parsed?.coreVersion || '').trim();
+                if (ver) return ver;
+            } else if (raw) {
+                return raw.split(/\r?\n/)[0].trim();
+            }
+        } catch {
+            // continue
+        }
+    }
+    return '1.0.0';
+}
+
+function resolveDefaultPluginRoots(explicitPluginDirs = null) {
+    if (Array.isArray(explicitPluginDirs) && explicitPluginDirs.length > 0) {
+        return explicitPluginDirs.map((d) => path.resolve(String(d)));
+    }
+    const envDirsRaw = String(process.env.CAMOUFOX_CLOUD_PLUGIN_DIRS || '').trim();
+    if (envDirsRaw) {
+        return envDirsRaw
+            .split(path.delimiter)
+            .flatMap((part) => part.split(','))
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((p) => path.resolve(p));
+    }
+    const dirName = String(process.env.CAMOUFOX_PLUGIN_ROOT_DIR || DEFAULT_PLUGIN_DIR_NAME).trim() || DEFAULT_PLUGIN_DIR_NAME;
+    const bases = [
+        path.resolve(CLOUD_SERVER_DIR, '..'),
+        path.resolve(CLOUD_SERVER_DIR, '..', '..'),
+        path.resolve(CLOUD_SERVER_DIR, '..', 'shared'),
+        path.resolve(CLOUD_SERVER_DIR, '..', '..', 'shared')
+    ];
+    const roots = [];
+    const seen = new Set();
+    for (const base of bases) {
+        const candidate = path.join(base, dirName);
+        if (!seen.has(candidate)) {
+            seen.add(candidate);
+            roots.push(candidate);
+        }
+    }
+    return roots;
+}
+
+async function discoverPublicBaasPlugins(roots, { allowedExtensions = null, disabledExtensions = new Set() } = {}) {
+    const allowSet = Array.isArray(allowedExtensions)
+        ? new Set(allowedExtensions.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean))
+        : null;
+    if (allowSet && allowSet.size === 0) return [];
+    const loaded = [];
+    const seenIds = new Set();
+    for (const root of roots) {
+        if (!root || !fs.existsSync(root)) continue;
+        let entries;
+        try {
+            entries = fs.readdirSync(root, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const ent of entries) {
+            if (!ent.isDirectory()) continue;
+            const dirId = ent.name.toLowerCase();
+            if (disabledExtensions.has(dirId)) continue;
+            if (allowSet && !allowSet.has(dirId)) continue;
+            const entryFile = path.join(root, ent.name, 'cloud-plugin.mjs');
+            if (!fs.existsSync(entryFile)) continue;
+            try {
+                const mod = await import(pathToFileURL(entryFile).href);
+                const plugin = mod?.cloudPlugin
+                    || mod?.default
+                    || (typeof mod?.createCloudPlugin === 'function' ? mod.createCloudPlugin() : null);
+                if (!plugin || typeof plugin !== 'object' || !plugin.id) continue;
+                const pid = String(plugin.id).trim().toLowerCase();
+                if (!pid || disabledExtensions.has(pid) || seenIds.has(pid)) continue;
+                if (allowSet && !allowSet.has(pid)) continue;
+                if (Array.isArray(plugin.allowedModes) && plugin.allowedModes.length > 0 && !plugin.allowedModes.includes('public_baas')) {
+                    continue;
+                }
+                seenIds.add(pid);
+                loaded.push(plugin);
+            } catch {
+                // Optional plugin load failure never crashes cold start
+            }
+        }
+    }
+    return loaded;
+}
+
+function servePublicStaticFile(req, res, baseDir, relPath, { csp = null, omitXFrameOptions = false, cacheControl = null } = {}) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendBaasJson(res, 405, { error: 'Method Not Allowed' });
+        return;
+    }
+    const safeRel = String(relPath || '').replace(/^\/+/, '');
+    const resolved = path.resolve(baseDir, safeRel);
+    const rootResolved = path.resolve(baseDir);
+    if (!resolved.startsWith(rootResolved + path.sep) && resolved !== rootResolved) {
+        sendBaasJson(res, 403, { error: 'Forbidden' });
+        return;
+    }
+    let stat;
+    try {
+        stat = fs.statSync(resolved);
+    } catch {
+        sendBaasJson(res, 404, { error: 'Not Found' });
+        return;
+    }
+    if (stat.isDirectory()) {
+        sendBaasJson(res, 404, { error: 'Not Found' });
+        return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const headers = {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Content-Length': String(stat.size),
+        'Cache-Control': cacheControl || ((ext === '.html' || ext === '.mjs') ? 'no-cache' : 'public, max-age=3600'),
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
+    };
+    if (!omitXFrameOptions) {
+        headers['X-Frame-Options'] = 'SAMEORIGIN';
+    }
+    if (ext === '.html') {
+        headers['Content-Security-Policy'] = csp || buildNonViewerHtmlCspHeader();
+    }
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') {
+        res.end();
+        return;
+    }
+    const stream = fs.createReadStream(resolved);
+    pipeline(stream, res, (err) => {
+        if (err && !res.destroyed) {
+            try { res.destroy(); } catch {}
+        }
+    });
+}
+
+export function parsePublicGatewayCliArgs(argv = process.argv.slice(2), { defaultPort = 8450 } = {}) {
+    const opts = {
+        host: process.env.CLOUD_HOST || '127.0.0.1',
+        port: Number(process.env.CLOUD_PORT || defaultPort),
+        dataDir: process.env.CLOUD_DATA_DIR || '',
+        noTls: false,
+        tlsCertPath: process.env.CLOUD_TLS_CERT || '',
+        tlsKeyPath: process.env.CLOUD_TLS_KEY || '',
+        webDistDir: process.env.CLOUD_WEB_DIST_DIR || '',
+        pluginDirs: [],
+        novncDir: process.env.CLOUD_NOVNC_DIR || '',
+        allowedFrameAncestors: process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
+        help: false
+    };
+
+    const pushPluginDir = (raw) => {
+        for (const part of String(raw || '').split(',').map((s) => s.trim()).filter(Boolean)) {
+            opts.pluginDirs.push(path.resolve(part));
+        }
+    };
+
+    for (let i = 0; i < argv.length; i += 1) {
+        const arg = argv[i];
+        if (arg === '--help' || arg === '-h') {
+            opts.help = true;
+        } else if (arg === '--host' && argv[i + 1]) {
+            opts.host = argv[++i];
+        } else if (arg.startsWith('--host=')) {
+            opts.host = arg.slice('--host='.length);
+        } else if (arg === '--port' && argv[i + 1]) {
+            opts.port = Number(argv[++i]);
+        } else if (arg.startsWith('--port=')) {
+            opts.port = Number(arg.slice('--port='.length));
+        } else if (arg === '--data-dir' && argv[i + 1]) {
+            opts.dataDir = argv[++i];
+        } else if (arg.startsWith('--data-dir=')) {
+            opts.dataDir = arg.slice('--data-dir='.length);
+        } else if (arg === '--no-tls') {
+            opts.noTls = true;
+        } else if (arg === '--tls-cert' && argv[i + 1]) {
+            opts.tlsCertPath = argv[++i];
+        } else if (arg.startsWith('--tls-cert=')) {
+            opts.tlsCertPath = arg.slice('--tls-cert='.length);
+        } else if (arg === '--tls-key' && argv[i + 1]) {
+            opts.tlsKeyPath = argv[++i];
+        } else if (arg.startsWith('--tls-key=')) {
+            opts.tlsKeyPath = arg.slice('--tls-key='.length);
+        } else if (arg === '--web-dist' && argv[i + 1]) {
+            opts.webDistDir = argv[++i];
+        } else if (arg.startsWith('--web-dist=')) {
+            opts.webDistDir = arg.slice('--web-dist='.length);
+        } else if (arg === '--plugin-dir' && argv[i + 1]) {
+            pushPluginDir(argv[++i]);
+        } else if (arg.startsWith('--plugin-dir=')) {
+            pushPluginDir(arg.slice('--plugin-dir='.length));
+        } else if (arg === '--novnc-dir' && argv[i + 1]) {
+            opts.novncDir = argv[++i];
+        } else if (arg.startsWith('--novnc-dir=')) {
+            opts.novncDir = arg.slice('--novnc-dir='.length);
+        } else if (arg === '--allowed-frame-ancestors' && argv[i + 1]) {
+            opts.allowedFrameAncestors = argv[++i];
+        } else if (arg.startsWith('--allowed-frame-ancestors=')) {
+            opts.allowedFrameAncestors = arg.slice('--allowed-frame-ancestors='.length);
+        }
+    }
+
+    if (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535) {
+        opts.port = defaultPort;
+    }
+    return opts;
+}
+
+export function createPublicBaasServer({
+    productId = 'cloud-baas',
+    serviceName = 'camoufox-cloud-baas-gateway',
+    version = resolveReleaseVersion(CLOUD_SERVER_DIR),
+    dataDir = process.env.CLOUD_DATA_DIR || '',
+    webDistDir = process.env.CLOUD_WEB_DIST_DIR || '',
+    publicDir = path.join(CLOUD_SERVER_DIR, 'public'),
+    novncDir = process.env.CLOUD_NOVNC_DIR || '',
+    useTls = false,
+    tlsCertPath = process.env.CLOUD_TLS_CERT || '',
+    tlsKeyPath = process.env.CLOUD_TLS_KEY || '',
+    allowedFrameAncestors = process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
+    s2sTokens = process.env.CLOUD_S2S_TOKENS_JSON || null,
+    defaultClipboardMode = 'both',
+    forceWatermark = false,
+    defaultWatermarkTemplate = '{tenantId} · {operatorId} · {timestamp}',
+    defaultMaxDurationSec = DEFAULT_MAX_DURATION_SEC,
+    maxDurationCapSec = MAX_ALLOWED_DURATION_SEC,
+    ticketTtlSec = DEFAULT_TICKET_TTL_SEC,
+    idleTimeoutSec = 0,
+    publicBaseUrl = process.env.CLOUD_PUBLIC_BASE_URL || '',
+    webhookSecret = process.env.CLOUD_WEBHOOK_SECRET || '',
+    allowPrivateWebhookHosts = false,
+    trustProxy = process.env.CLOUD_TRUST_PROXY === '1',
+    allowedExtensions = [],
+    pluginDirs = null,
+    cloudPlugins = null,
+    disabledExtensions = process.env.CAMOUFOX_DISABLED_EXTENSIONS || '',
+    streamNodeAdapter = null,
+    sessionLauncher = null,
+    fetchImpl = globalThis.fetch,
+    nowImpl = () => Date.now(),
+    onAudit = null
+} = {}) {
+    const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.join(CLOUD_SERVER_DIR, 'data');
+    try {
+        fs.mkdirSync(effectiveDataDir, { recursive: true, mode: 0o700 });
+    } catch {
+        // ignore if read-only dir and unused
+    }
+
+    const resolvedWebDistDir = (() => {
+        if (webDistDir && fs.existsSync(path.resolve(webDistDir))) {
+            return path.resolve(webDistDir);
+        }
+        const bundledPublicApp = path.join(CLOUD_SERVER_DIR, 'public-app');
+        if (fs.existsSync(bundledPublicApp)) {
+            return bundledPublicApp;
+        }
+        return null;
+    })();
+
+    const resolvedNovncDir = (() => {
+        const candidates = [
+            novncDir ? path.resolve(novncDir) : '',
+            path.join(publicDir, 'novnc'),
+            '/usr/share/novnc'
+        ].filter(Boolean);
+        return candidates.find((d) => fs.existsSync(d)) || path.join(publicDir, 'novnc');
+    })();
+
+    const sessionManager = createCloudBaasSessionManager({
+        productId,
+        s2sTokens,
+        streamNodeAdapter,
+        sessionLauncher,
+        allowedFrameAncestors,
+        defaultClipboardMode,
+        forceWatermark,
+        defaultWatermarkTemplate,
+        defaultMaxDurationSec,
+        maxDurationCapSec,
+        ticketTtlSec,
+        idleTimeoutSec,
+        publicBaseUrl,
+        webhookSecret,
+        allowPrivateWebhookHosts,
+        trustProxy,
+        fetchImpl,
+        nowImpl,
+        onAudit
+    });
+
+    const disabledSet = new Set(
+        (Array.isArray(disabledExtensions) ? disabledExtensions.join(',') : String(disabledExtensions || ''))
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+    );
+    const loadedPlugins = new Map();
+    const pluginCapabilities = new Map();
+    const pluginRoutes = [];
+
+    const pluginCtx = {
+        productId,
+        executionPolicy: 'cloud_only',
+        cloudMode: 'public_baas',
+        sendJson: sendBaasJson,
+        registerCapability(name, impl) {
+            const key = String(name || '').trim();
+            if (key && impl !== undefined && impl !== null) {
+                pluginCapabilities.set(key, impl);
+            }
+        },
+        getCapability(name) {
+            return pluginCapabilities.get(String(name || '').trim()) || null;
+        },
+        registerPolicyHook(fn) {
+            sessionManager.addPolicyHook(fn);
+        }
+    };
+
+    function registerCloudPlugin(plugin) {
+        if (!plugin || typeof plugin !== 'object' || !plugin.id) return false;
+        const pid = String(plugin.id).trim();
+        const pidLower = pid.toLowerCase();
+        if (!pid || disabledSet.has(pidLower) || loadedPlugins.has(pidLower)) return false;
+        if (Array.isArray(plugin.allowedModes) && plugin.allowedModes.length > 0 && !plugin.allowedModes.includes('public_baas')) {
+            return false;
+        }
+        loadedPlugins.set(pidLower, plugin);
+        if (plugin.capabilities && typeof plugin.capabilities === 'object') {
+            for (const [k, v] of Object.entries(plugin.capabilities)) {
+                pluginCtx.registerCapability(k, v);
+            }
+        }
+        if (typeof plugin.register === 'function') {
+            const scopedRouter = {
+                add(method, pathOrRegex, handler, meta = {}) {
+                    if (typeof handler !== 'function') return;
+                    pluginRoutes.push({
+                        method: String(method || 'GET').trim().toUpperCase(),
+                        pathOrRegex,
+                        handler,
+                        pluginId: pid,
+                        mountPrefix: plugin.mountPrefix || null,
+                        ...meta
+                    });
+                }
+            };
+            plugin.register(pluginCtx, scopedRouter);
+        }
+        return true;
+    }
+
+    let pluginsInitPromise = null;
+    if (Array.isArray(cloudPlugins)) {
+        for (const p of cloudPlugins) registerCloudPlugin(p);
+    } else {
+        const roots = resolveDefaultPluginRoots(pluginDirs);
+        pluginsInitPromise = discoverPublicBaasPlugins(roots, {
+            allowedExtensions,
+            disabledExtensions: disabledSet
+        }).then((found) => {
+            for (const p of found) registerCloudPlugin(p);
+        }).catch(() => {});
+    }
+
+    async function ensurePluginsReady() {
+        if (pluginsInitPromise) {
+            await pluginsInitPromise;
+            pluginsInitPromise = null;
+        }
+    }
+
+    const requestHandler = async (req, res) => {
+        try {
+            await ensurePluginsReady();
+            const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+            const pathname = reqUrl.pathname;
+
+            if (pathname === '/api/health' && req.method === 'GET') {
+                sendBaasJson(res, 200, {
+                    ok: true,
+                    service: serviceName,
+                    product: productId,
+                    mode: 'public_baas',
+                    executionPolicy: 'cloud_only',
+                    allowRawSecretReveal: false,
+                    knockRequired: false,
+                    version,
+                    plugins: [...loadedPlugins.values()].map((p) => p.id),
+                    activeSessions: sessionManager.getActiveSessionCount()
+                });
+                return;
+            }
+
+            if (pathname.startsWith('/api/cloud/v1/')) {
+                await sessionManager.handleHttpRequest(req, res, reqUrl);
+                return;
+            }
+
+            if (pathname.startsWith('/api/ext/') && pluginRoutes.length > 0) {
+                for (const route of pluginRoutes) {
+                    if (route.method !== '*' && route.method !== req.method) continue;
+                    const matched = typeof route.pathOrRegex === 'string'
+                        ? pathname === route.pathOrRegex
+                        : (route.pathOrRegex instanceof RegExp ? route.pathOrRegex.test(pathname) : false);
+                    if (!matched) continue;
+                    const handled = await route.handler({
+                        req,
+                        res,
+                        reqUrl,
+                        pathname,
+                        sendJson: sendBaasJson,
+                        readJsonBody: readBaasJsonBody
+                    });
+                    if (handled !== false) return;
+                }
+            }
+
+            if (pathname.startsWith('/api/')) {
+                req.resume?.();
+                sendBaasJson(res, 404, {
+                    error: 'Not Found',
+                    code: 'route_disabled_in_public_baas',
+                    product: productId,
+                    mode: 'public_baas'
+                });
+                return;
+            }
+
+            if (pathname === '/viewer.html') {
+                const ancestors = sessionManager.peekFrameAncestorsForRequest(reqUrl);
+                const { csp, omitXFrameOptions } = buildViewerCspHeader(ancestors, { isPublicBaas: true });
+                servePublicStaticFile(req, res, publicDir, 'viewer.html', {
+                    csp,
+                    omitXFrameOptions,
+                    cacheControl: 'no-store'
+                });
+                return;
+            }
+
+            if (pathname.startsWith('/novnc/')) {
+                servePublicStaticFile(req, res, resolvedNovncDir, pathname.slice('/novnc/'.length));
+                return;
+            }
+
+            if (resolvedWebDistDir) {
+                const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
+                const candidate = path.resolve(resolvedWebDistDir, rel);
+                if (
+                    (candidate === resolvedWebDistDir || candidate.startsWith(resolvedWebDistDir + path.sep))
+                    && fs.existsSync(candidate)
+                    && fs.statSync(candidate).isFile()
+                ) {
+                    servePublicStaticFile(req, res, resolvedWebDistDir, rel);
+                    return;
+                }
+                const fallbackIndex = path.join(resolvedWebDistDir, 'index.html');
+                if (!pathname.includes('.') && fs.existsSync(fallbackIndex)) {
+                    servePublicStaticFile(req, res, resolvedWebDistDir, 'index.html');
+                    return;
+                }
+            }
+
+            if (pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+                const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${productId}</title></head><body style="margin:0;background:#0b0e14;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh"><main style="text-align:center;padding:24px"><h1 style="font-size:20px;margin:0 0 8px">${productId}</h1><p style="color:#8b949e;font-size:13px">Cloud-Only Pure Web Gateway · Open via one-time viewer ticket</p></main></body></html>`;
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Content-Length': String(Buffer.byteLength(html)),
+                    'Cache-Control': 'no-cache',
+                    'X-Content-Type-Options': 'nosniff',
+                    'X-Frame-Options': 'SAMEORIGIN',
+                    'Referrer-Policy': 'no-referrer',
+                    'Content-Security-Policy': buildNonViewerHtmlCspHeader()
+                });
+                if (req.method === 'HEAD') res.end();
+                else res.end(html);
+                return;
+            }
+
+            sendBaasJson(res, 404, { error: 'Not Found' });
+        } catch (err) {
+            if (res.headersSent || res.writableEnded || res.destroyed) {
+                try { res.destroy(); } catch {}
+                return;
+            }
+            const status = typeof err?.status === 'number' ? err.status : 500;
+            sendBaasJson(res, status, {
+                error: err?.message || 'Internal Server Error',
+                code: err?.code || null
+            });
+        }
+    };
+
+    const effectiveUseTls = Boolean(
+        useTls
+        && tlsCertPath
+        && tlsKeyPath
+        && fs.existsSync(tlsCertPath)
+        && fs.existsSync(tlsKeyPath)
+    );
+
+    const server = effectiveUseTls
+        ? https.createServer({
+            cert: fs.readFileSync(tlsCertPath),
+            key: fs.readFileSync(tlsKeyPath)
+        }, requestHandler)
+        : http.createServer(requestHandler);
+    server.requestTimeout = 120_000;
+    server.headersTimeout = 15_000;
+    server.keepAliveTimeout = 65_000;
+
+    server.on('upgrade', async (req, socket, head) => {
+        try {
+            await ensurePluginsReady();
+            const handled = await sessionManager.handleCloudVncUpgrade(req, socket, head);
+            if (!handled) {
+                socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+            }
+        } catch {
+            try {
+                socket.write('HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+            } catch {}
+        }
+    });
+
+    async function close() {
+        await sessionManager.close();
+        try { server.closeIdleConnections?.(); } catch {}
+        try { server.closeAllConnections?.(); } catch {}
+        await new Promise((resolve) => {
+            if (!server.listening) {
+                resolve();
+                return;
+            }
+            server.close(() => resolve());
+        });
+    }
+
+    return {
+        server,
+        sessionManager,
+        product: productId,
+        service: serviceName,
+        mode: 'public_baas',
+        executionPolicy: 'cloud_only',
+        allowRawSecretReveal: false,
+        version,
+        dataDir: effectiveDataDir,
+        webDistDir: resolvedWebDistDir,
+        novncDir: resolvedNovncDir,
+        registerCloudPlugin,
+        ensurePluginsReady,
+        getLoadedPlugins: () => [...loadedPlugins.values()].map((p) => p.id),
+        close
+    };
+}

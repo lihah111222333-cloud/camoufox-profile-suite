@@ -55,10 +55,10 @@
     ]
   },
   "packaging": {
-    "cloudEntry": "ops/cloud-server/baas-gateway.mjs",
+    "cloudEntry": "ops/cloud-server/cloud-baas-gateway.mjs",
     "include": [
       "ops/cloud-server/core/**",
-      "ops/cloud-server/baas-gateway.mjs",
+      "ops/cloud-server/cloud-baas-gateway.mjs",
       "ops/cloud-server/public/viewer.html",
       "ops/cloud-server/public/novnc/**",
       "fingerprint/src/camoufox/**",

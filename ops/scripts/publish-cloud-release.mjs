@@ -7,6 +7,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+    loadProductManifest,
+    readCoreVersion,
+    resolveProductId
+} from './product-manifest.mjs';
+import {
+    matchGlob,
+    matchesForbiddenArchiveGlob,
+    runG1ManifestInterlock,
+    runG2FrontendScan,
+    runG3ArchiveAudit
+} from './product-security-gate.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,19 +30,22 @@ const DEFAULT_REPO_ROOT = (!fs.existsSync(path.join(_oneUp, 'package.json')) && 
 
 function printUsage() {
     console.log(`Usage:
-  node scripts/publish-cloud-release.mjs --server <url> --user <admin> --pass <pass> [options]
+  node scripts/publish-cloud-release.mjs [--product <id>] [--server <url> --user <admin> --pass <pass>] [options]
 
 Options:
+  --product <id>      Target product ID or alias (default: platform-studio; e.g. promo-cloud, cloud-baas)
+  --manifest <path>   Explicit path to product.manifest.json
   --server <url>      Cloud gateway base URL (e.g. https://156.240.236.16:8443)
   --user <username>   Admin username (or env CLOUD_ADMIN_USER)
   --pass <password>   Admin password (or env CLOUD_ADMIN_PASS)
   --insecure          Skip TLS certificate verification (for self-signed certs)
   --force             Force immediate restart even if active cloud streams exist
   --no-defer          Disable deferred restart when streams are busy (alias for --force)
-  --bump [kind]       Bump desktop/package.json version before packaging (patch|minor|major|X.Y.Z)
+  --bump [kind]       Bump version before packaging (patch|minor|major|X.Y.Z)
   --remote-build      Run incremental remote UI build on TP5 before packaging
+  --skip-gate         Skip automatic L4 product security gate (for test harnesses only)
   --dry-run           Build tarball & print manifest/SHA-256 without uploading
-  --out <path>        Save generated tarball to path (useful with --dry-run)
+  --out <path>        Save generated tarball to path (works standalone without --server)
   --health-timeout <ms>  Max wait time for /api/health recovery (default: 60000)
   --help              Show this help message
 `);
@@ -38,6 +53,8 @@ Options:
 
 export function parseArgs(argv = process.argv.slice(2)) {
     const opts = {
+        product: '',
+        manifest: '',
         server: process.env.CLOUD_SERVER_URL || '',
         user: process.env.CLOUD_ADMIN_USER || '',
         pass: process.env.CLOUD_ADMIN_PASS || '',
@@ -46,6 +63,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
         deferWhenBusy: true,
         bump: null,
         remoteBuild: false,
+        skipGate: false,
         dryRun: false,
         out: '',
         healthTimeoutMs: 60_000,
@@ -56,6 +74,14 @@ export function parseArgs(argv = process.argv.slice(2)) {
         const arg = argv[i];
         if (arg === '--help' || arg === '-h') {
             opts.help = true;
+        } else if (arg === '--product' && argv[i + 1]) {
+            opts.product = argv[++i];
+        } else if (arg.startsWith('--product=')) {
+            opts.product = arg.slice('--product='.length);
+        } else if (arg === '--manifest' && argv[i + 1]) {
+            opts.manifest = argv[++i];
+        } else if (arg.startsWith('--manifest=')) {
+            opts.manifest = arg.slice('--manifest='.length);
         } else if (arg === '--server' && argv[i + 1]) {
             opts.server = argv[++i];
         } else if (arg.startsWith('--server=')) {
@@ -77,6 +103,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
             opts.deferWhenBusy = false;
         } else if (arg === '--remote-build' || arg === '--build-ui') {
             opts.remoteBuild = true;
+        } else if (arg === '--skip-gate') {
+            opts.skipGate = true;
         } else if (arg === '--dry-run') {
             opts.dryRun = true;
         } else if (arg === '--out' && argv[i + 1]) {
@@ -330,8 +358,8 @@ export function readReleaseVersion(repoRoot = DEFAULT_REPO_ROOT) {
 
 // 云端 updater 的真实白名单（ops/cloud-server/updater.mjs ALLOWED_PREFIXES / ALLOWED_EXACT_FILES）。
 // 在打包阶段先自检一遍：任何越界条目在这里就抛，而不是等上传后被 apply 拒掉。
-const CLOUD_PATCH_PREFIXES = ['cloud-server/', 'desktop/', 'src/', 'shared/', 'scripts/'];
-const CLOUD_PATCH_EXACT_FILES = new Set(['package.json', 'package-lock.json']);
+const CLOUD_PATCH_PREFIXES = ['cloud-server/', 'desktop/', 'src/', 'shared/', 'scripts/', 'extensions/'];
+const CLOUD_PATCH_EXACT_FILES = new Set(['package.json', 'package-lock.json', '.release-meta.json']);
 
 export function isCloudPatchPath(rel) {
     const clean = String(rel || '').replace(/\/+$/, '');
@@ -339,6 +367,159 @@ export function isCloudPatchPath(rel) {
     if (clean === '.env' || clean.startsWith('cloud-server/data/') || clean === 'cloud-server/data') return false;
     if (CLOUD_PATCH_EXACT_FILES.has(clean)) return true;
     return CLOUD_PATCH_PREFIXES.some((prefix) => clean === prefix.slice(0, -1) || clean.startsWith(prefix));
+}
+
+function readGitShaSafe(repoRoot) {
+    try {
+        return execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 3000
+        }).trim() || null;
+    } catch {
+        return null;
+    }
+}
+
+function extractStaticBaseFromGlob(pattern) {
+    const clean = String(pattern || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean) return '';
+    const segments = clean.split('/');
+    const staticSegs = [];
+    for (const seg of segments) {
+        if (/[*?[\]]/.test(seg)) break;
+        staticSegs.push(seg);
+    }
+    return staticSegs.join('/');
+}
+
+export function mapProductSourcePathToReleaseDst(srcRel, manifest) {
+    const clean = String(srcRel || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    const frontendOutDir = manifest?.frontend?.outDir
+        ? String(manifest.frontend.outDir).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+        : '';
+    if (frontendOutDir) {
+        const frontendPrefix = `fingerprint/desktop/${frontendOutDir}/`;
+        if (clean.startsWith(frontendPrefix)) {
+            return `cloud-server/public-app/${clean.slice(frontendPrefix.length)}`;
+        }
+    }
+    if (clean.startsWith('ops/cloud-server/')) {
+        return `cloud-server/${clean.slice('ops/cloud-server/'.length)}`;
+    }
+    if (clean.startsWith('fingerprint/src/')) {
+        return `src/${clean.slice('fingerprint/src/'.length)}`;
+    }
+    if (clean.startsWith('fingerprint/shared/')) {
+        return `shared/${clean.slice('fingerprint/shared/'.length)}`;
+    }
+    if (clean.startsWith('fingerprint/desktop/')) {
+        return `desktop/${clean.slice('fingerprint/desktop/'.length)}`;
+    }
+    if (clean.startsWith('extensions/')) {
+        return clean;
+    }
+    return clean;
+}
+
+/**
+ * Strictly manifest-driven collector for non-default cloud products (e.g. promo-cloud, cloud-baas).
+ * Walks ONLY subtrees explicitly declared in manifest.packaging.include — NEVER dereferences root `src/`.
+ */
+export function collectProductReleaseEntries(repoRoot = DEFAULT_REPO_ROOT, manifest) {
+    if (!manifest || typeof manifest !== 'object') {
+        throw new Error('collectProductReleaseEntries requires a valid product manifest');
+    }
+    const includes = Array.isArray(manifest.packaging?.include) ? manifest.packaging.include : [];
+    const excludes = Array.isArray(manifest.packaging?.exclude) ? manifest.packaging.exclude : [];
+    const forbiddenGlobs = Array.isArray(manifest.securityGate?.forbiddenArchiveGlobs)
+        ? manifest.securityGate.forbiddenArchiveGlobs
+        : [];
+
+    if (includes.length === 0) {
+        throw new Error(`Product "${manifest.id}" manifest has empty packaging.include`);
+    }
+
+    const realRepoRoot = fs.realpathSync(repoRoot);
+    const candidateFiles = new Set();
+
+    const walkStrictDir = (relDir) => {
+        const absDir = path.join(repoRoot, relDir);
+        if (!fs.existsSync(absDir)) return;
+        const realDir = resolveSafeIntraRepoTarget(realRepoRoot, absDir);
+        if (!realDir) return;
+        for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
+            if (ent.name === '.DS_Store' || ent.name.startsWith('._')) continue;
+            if (ent.name === '.env' || (ent.name.startsWith('.env.') && ent.name !== '.env.example')) continue;
+            if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === '__pycache__' || ent.name === 'target') continue;
+            const childRel = relDir ? `${relDir}/${ent.name}` : ent.name;
+            if (childRel === 'ops/cloud-server/data' || childRel.startsWith('ops/cloud-server/data/')) continue;
+            const absChild = path.join(absDir, ent.name);
+            let lstat;
+            try {
+                lstat = fs.lstatSync(absChild);
+            } catch {
+                continue;
+            }
+            let targetStat = lstat;
+            if (lstat.isSymbolicLink()) {
+                const safeReal = resolveSafeIntraRepoTarget(realRepoRoot, absChild);
+                if (!safeReal) continue;
+                try {
+                    targetStat = fs.statSync(safeReal);
+                } catch {
+                    continue;
+                }
+            }
+            if (targetStat.isDirectory()) {
+                walkStrictDir(childRel);
+            } else if (targetStat.isFile()) {
+                candidateFiles.add(childRel);
+            }
+        }
+    };
+
+    for (const pattern of includes) {
+        const base = extractStaticBaseFromGlob(pattern);
+        if (!base) continue;
+        // Never allow bare root `src` symlink dereferencing in strict product mode
+        if (base === 'src' || base.startsWith('src/')) {
+            throw new Error(`Strict product manifest "${manifest.id}" must reference fingerprint/src/... instead of root symlink "${pattern}"`);
+        }
+        const absBase = path.join(repoRoot, base);
+        if (!fs.existsSync(absBase)) continue;
+        const safeReal = resolveSafeIntraRepoTarget(realRepoRoot, absBase);
+        if (!safeReal) continue;
+        const st = fs.statSync(safeReal);
+        if (st.isFile()) {
+            candidateFiles.add(base);
+        } else if (st.isDirectory()) {
+            walkStrictDir(base);
+        }
+    }
+
+    const entries = new Map();
+    const add = (src, dst) => {
+        if (!entries.has(dst)) entries.set(dst, { src, dst });
+    };
+
+    for (const srcRel of [...candidateFiles].sort()) {
+        if (!includes.some((glob) => matchGlob(srcRel, glob))) continue;
+        if (excludes.some((glob) => matchGlob(srcRel, glob))) continue;
+        if (matchesForbiddenArchiveGlob(srcRel, forbiddenGlobs)) continue;
+        const dstRel = mapProductSourcePathToReleaseDst(srcRel, manifest);
+        if (matchesForbiddenArchiveGlob(dstRel, forbiddenGlobs)) continue;
+        add(srcRel, dstRel);
+    }
+
+    // Include root package.json so extracted standalone ESM modules resolve `"type": "module"` cleanly
+    const rootPkg = path.join(repoRoot, 'package.json');
+    if (fs.existsSync(rootPkg) && fs.lstatSync(rootPkg).isFile()) {
+        add('package.json', 'package.json');
+    }
+
+    return [...entries.values()].sort((a, b) => (a.dst < b.dst ? -1 : a.dst > b.dst ? 1 : 0));
 }
 
 // An on-host patch can omit dependencies only when the deployed bytes match
@@ -363,16 +544,48 @@ function selectPatchFiles(files, stageDir, { liveRoot, include }) {
     return selected;
 }
 
-export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = '', patch = null } = {}) {
-    const entries = collectReleaseEntries(repoRoot);
+export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, {
+    outPath = '',
+    patch = null,
+    product = '',
+    manifestPath = '',
+    skipGate = false
+} = {}) {
+    const explicitManifest = Boolean(manifestPath && String(manifestPath).trim());
+    const explicitProduct = Boolean(product && String(product).trim());
+
+    let loadedManifest = null;
+    let productId = 'platform-studio';
+    if (explicitManifest) {
+        loadedManifest = JSON.parse(fs.readFileSync(path.resolve(manifestPath), 'utf8'));
+        productId = String(loadedManifest?.id || 'platform-studio').trim();
+    } else if (explicitProduct) {
+        productId = resolveProductId(product, { repoRoot });
+        loadedManifest = loadProductManifest(productId, { repoRoot });
+    } else if (fs.existsSync(path.join(repoRoot, 'products', 'platform-studio', 'product.manifest.json'))) {
+        try {
+            loadedManifest = JSON.parse(
+                fs.readFileSync(path.join(repoRoot, 'products', 'platform-studio', 'product.manifest.json'), 'utf8')
+            );
+        } catch {
+            loadedManifest = null;
+        }
+    }
+
+    const useStrictManifestMode = Boolean(explicitManifest || (explicitProduct && productId !== 'platform-studio'));
+    const entries = useStrictManifestMode
+        ? collectProductReleaseEntries(repoRoot, loadedManifest)
+        : collectReleaseEntries(repoRoot);
+
     if (entries.length === 0) {
-        throw new Error('No allowlisted release files found to package');
+        throw new Error(`No allowlisted release files found to package for product "${productId}"`);
     }
     for (const entry of entries) {
         if (!isCloudPatchPath(entry.dst)) {
             throw new Error(`Release entry outside cloud updater allowlist: ${entry.dst} (source: ${entry.src})`);
         }
     }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-publish-release-'));
     const stageDir = path.join(tmpDir, 'stage');
     const listPath = path.join(tmpDir, 'files.txt');
@@ -388,6 +601,7 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
             fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
             fs.copyFileSync(srcAbs, dstAbs);
         }
+
         // Static relative-import completeness preflight across staged Cloud + Studio runtime modules:
         // prevents ever shipping a cloud release tarball that fails cold-boot in a clean directory!
         const runtimeImportCheckPrefixes = [
@@ -397,14 +611,22 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
             'src/transport/',
             'src/utils/',
             'shared/',
-            'scripts/'
+            'scripts/',
+            'extensions/'
         ];
         const staticImportRe = /(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
         const missingImports = [];
         for (const entry of entries) {
             if (!/\.(?:mjs|js)$/i.test(entry.dst)) continue;
             if (!runtimeImportCheckPrefixes.some((p) => entry.dst.startsWith(p))) continue;
-            if (entry.dst.startsWith('desktop/dist/') || entry.dst.startsWith('cloud-server/public/')) continue;
+            if (
+                entry.dst.startsWith('desktop/dist/')
+                || entry.dst.startsWith('desktop/dist-profiles/')
+                || entry.dst.startsWith('cloud-server/public/')
+                || entry.dst.startsWith('cloud-server/public-app/')
+            ) {
+                continue;
+            }
             const fileAbs = path.join(stageDir, entry.dst);
             const srcText = fs.readFileSync(fileAbs, 'utf8');
             let m;
@@ -421,8 +643,38 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
         if (missingImports.length > 0) {
             throw new Error(`Cloud release tarball failed static import completeness preflight:\n  - ${missingImports.join('\n  - ')}`);
         }
+
+        const version = useStrictManifestMode && loadedManifest?.version
+            ? String(loadedManifest.version).trim()
+            : readReleaseVersion(repoRoot);
+        const mappedCloudEntry = loadedManifest?.packaging?.cloudEntry
+            ? mapProductSourcePathToReleaseDst(loadedManifest.packaging.cloudEntry, loadedManifest)
+            : 'cloud-server/gateway.mjs';
+        const releaseMeta = {
+            schema: 1,
+            product: productId,
+            version,
+            coreVersion: readCoreVersion(repoRoot) || null,
+            gitSha: readGitShaSafe(repoRoot),
+            executionPolicy: loadedManifest?.executionPolicy || 'hybrid',
+            cloudEntry: mappedCloudEntry,
+            sourceCloudEntry: loadedManifest?.packaging?.cloudEntry || 'ops/cloud-server/gateway.mjs',
+            builtAt: new Date().toISOString()
+        };
+
         const staged = entries.map((entry) => entry.dst);
-        const files = patch ? selectPatchFiles(staged, stageDir, patch) : staged;
+        let files;
+        if (patch) {
+            files = selectPatchFiles(staged, stageDir, patch);
+        } else {
+            fs.writeFileSync(
+                path.join(stageDir, '.release-meta.json'),
+                `${JSON.stringify(releaseMeta, null, 2)}\n`,
+                'utf8'
+            );
+            files = ['.release-meta.json', ...staged];
+        }
+
         fs.mkdirSync(path.dirname(tarPath), { recursive: true });
         fs.writeFileSync(listPath, `${files.join('\n')}\n`, 'utf8');
         execFileSync(
@@ -433,9 +685,39 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
                 stdio: ['ignore', 'pipe', 'pipe']
             }
         );
+
+        // Run L4 product security gate (G1+G2+G3) by default for manifest-mode or explicit product builds
+        let gateReport = null;
+        if (!patch && !skipGate && loadedManifest && (useStrictManifestMode || explicitProduct)) {
+            const g1 = runG1ManifestInterlock({ product: productId, manifest: loadedManifest, repoRoot });
+            const g3 = runG3ArchiveAudit({ manifest: loadedManifest, artifactPath: tarPath });
+            const g2 = runG2FrontendScan({
+                manifest: loadedManifest,
+                extractedArtifactDir: stageDir,
+                repoRoot
+            });
+            const gateList = [g1, g2, g3];
+            const gatePassed = gateList.every((g) => g.passed);
+            gateReport = {
+                layer: 'L4',
+                product: productId,
+                passed: gatePassed,
+                gates: gateList
+            };
+            if (!gatePassed) {
+                if (outPath) {
+                    try { fs.rmSync(tarPath, { force: true }); } catch { /* ignore */ }
+                }
+                const failedSummary = gateList
+                    .filter((g) => !g.passed)
+                    .map((g) => `${g.gateId}: ${g.culprit?.summary || g.actual}`)
+                    .join(' | ');
+                throw new Error(`Product security gate blocked release for "${productId}": ${failedSummary}`);
+            }
+        }
+
         const buffer = fs.readFileSync(tarPath);
         const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-        const version = readReleaseVersion(repoRoot);
         return {
             buffer,
             sha256,
@@ -443,6 +725,9 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
             fileCount: files.length,
             files,
             version,
+            product: productId,
+            releaseMeta,
+            gateReport,
             savedPath: outPath ? tarPath : null
         };
     } finally {
@@ -558,8 +843,10 @@ export async function publishRelease(opts, repoRoot = DEFAULT_REPO_ROOT) {
     }
     if (opts.remoteBuild) {
         const remoteOps = path.join(repoRoot, 'ops', 'scripts', 'remote-ops.mjs');
+        const uiArgs = [remoteOps, 'build:ui'];
+        if (opts.product) uiArgs.push('--product', opts.product, '--use-product-outdir');
         console.log('[publish-release] Running incremental remote UI build on TP5...');
-        execFileSync(process.execPath, [remoteOps, 'build:ui'], {
+        execFileSync(process.execPath, uiArgs, {
             cwd: repoRoot,
             stdio: 'inherit'
         });
@@ -570,22 +857,30 @@ export async function publishRelease(opts, repoRoot = DEFAULT_REPO_ROOT) {
         if (!fs.existsSync(bumpScript)) {
             throw new Error(`Version bump script not found: ${bumpScript}`);
         }
+        const bumpArgs = [bumpScript, opts.bump];
+        if (opts.product) bumpArgs.push('--product', opts.product);
         console.log(`[publish-release] Bumping version (${opts.bump})...`);
-        execFileSync(process.execPath, [bumpScript, opts.bump], {
+        execFileSync(process.execPath, bumpArgs, {
             cwd: repoRoot,
             stdio: 'inherit'
         });
     }
 
-    console.log('[publish-release] Packaging allowlisted release files...');
-    const pkg = buildReleaseTarball(repoRoot, { outPath: opts.out, patch: opts.patch });
-    console.log(`[publish-release] Version: ${pkg.version} | Files: ${pkg.fileCount} | Size: ${(pkg.size / 1024).toFixed(1)} KB`);
+    console.log(`[publish-release] Packaging allowlisted release files${opts.product ? ` (product=${opts.product})` : ''}...`);
+    const pkg = buildReleaseTarball(repoRoot, {
+        outPath: opts.out,
+        patch: opts.patch,
+        product: opts.product || '',
+        manifestPath: opts.manifest || '',
+        skipGate: Boolean(opts.skipGate)
+    });
+    console.log(`[publish-release] Product: ${pkg.product} | Version: ${pkg.version} | Files: ${pkg.fileCount} | Size: ${(pkg.size / 1024).toFixed(1)} KB`);
     console.log(`[publish-release] SHA-256: ${pkg.sha256}`);
     if (pkg.savedPath) {
         console.log(`[publish-release] Saved archive: ${pkg.savedPath}`);
     }
 
-    if (opts.dryRun) {
+    if (opts.dryRun || (opts.out && !opts.server)) {
         return { ok: true, dryRun: true, package: pkg };
     }
 
@@ -640,6 +935,7 @@ export async function publishRelease(opts, repoRoot = DEFAULT_REPO_ROOT) {
             'Content-Type': 'application/gzip',
             'X-Release-SHA256': pkg.sha256,
             'X-Release-Version': pkg.version,
+            'X-Release-Product': pkg.product || 'platform-studio',
             'X-Release-Force': opts.force ? '1' : '0',
             'X-Release-Defer': opts.deferWhenBusy ? '1' : '0'
         },

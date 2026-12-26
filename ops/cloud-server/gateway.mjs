@@ -86,6 +86,48 @@ const {
     readSyncStreamHeader
 } = await loadZstdStreamSyncModule();
 
+let cloudBaasSessionsModule = null;
+try {
+    const baasSessionsPath = path.join(__dirname, 'core', 'cloud-baas-sessions.mjs');
+    if (fs.existsSync(baasSessionsPath)) {
+        cloudBaasSessionsModule = await import(pathToFileURL(baasSessionsPath).href);
+    }
+} catch {
+    cloudBaasSessionsModule = null;
+}
+
+function parseGatewayFrameAncestors(raw) {
+    if (cloudBaasSessionsModule && typeof cloudBaasSessionsModule.parseFrameAncestorsAllowlist === 'function') {
+        return cloudBaasSessionsModule.parseFrameAncestorsAllowlist(raw);
+    }
+    const items = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,]+/);
+    const out = [];
+    const seen = new Set();
+    for (const item of items) {
+        const norm = normalizeOrigin(item);
+        if (norm && !seen.has(norm)) {
+            seen.add(norm);
+            out.push(norm);
+        }
+    }
+    return out;
+}
+
+function buildDynamicViewerCsp(frameAncestors = [], { isPublicBaas = false } = {}) {
+    if (cloudBaasSessionsModule && typeof cloudBaasSessionsModule.buildViewerCspHeader === 'function') {
+        return cloudBaasSessionsModule.buildViewerCspHeader(frameAncestors, { isPublicBaas });
+    }
+    const ancestors = parseGatewayFrameAncestors(frameAncestors);
+    const frameDirective = ancestors.length > 0
+        ? `frame-ancestors 'self' ${ancestors.join(' ')}`
+        : "frame-ancestors 'self'";
+    return {
+        csp: `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; ${frameDirective}`,
+        frameAncestors: ancestors,
+        omitXFrameOptions: Boolean(isPublicBaas || ancestors.length > 0)
+    };
+}
+
 const DEFAULT_PLUGIN_DIR_NAME = 'extensions';
 
 function parseDisabledExtensionsSet(explicitDisabled = undefined) {
@@ -972,7 +1014,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
     res.end(body);
 }
 
-function serveStaticFile(req, res, baseDir, relPath) {
+function serveStaticFile(req, res, baseDir, relPath, { csp = null, omitXFrameOptions = false, cacheControl = null } = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         sendJson(res, 405, { error: 'Method Not Allowed' });
         return;
@@ -999,13 +1041,15 @@ function serveStaticFile(req, res, baseDir, relPath) {
     const headers = {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Content-Length': String(stat.size),
-        'Cache-Control': (ext === '.html' || ext === '.mjs') ? 'no-cache' : 'public, max-age=3600',
+        'Cache-Control': cacheControl || ((ext === '.html' || ext === '.mjs') ? 'no-cache' : 'public, max-age=3600'),
         'X-Content-Type-Options': 'nosniff',
-        'X-Frame-Options': 'SAMEORIGIN',
         'Referrer-Policy': 'no-referrer'
     };
+    if (!omitXFrameOptions) {
+        headers['X-Frame-Options'] = 'SAMEORIGIN';
+    }
     if (ext === '.html') {
-        headers['Content-Security-Policy'] = path.basename(resolved) === 'viewer.html' ? VIEWER_HTML_CSP : HTML_CSP;
+        headers['Content-Security-Policy'] = csp || (path.basename(resolved) === 'viewer.html' ? VIEWER_HTML_CSP : HTML_CSP);
     }
     res.writeHead(200, headers);
     if (req.method === 'HEAD') {
@@ -1178,6 +1222,19 @@ async function initAccountVaultFromEnv() {
 }
 
 const VALID_GATEWAY_EXECUTION_POLICIES = new Set(['cloud_only', 'local_sync', 'hybrid']);
+const VALID_GATEWAY_MODES = new Set(['internal_knock', 'public_baas']);
+
+function resolveGatewayMode(explicitMode) {
+    const raw = explicitMode !== undefined && explicitMode !== null
+        ? String(explicitMode).trim()
+        : String(process.env.CLOUD_MODE || '').trim();
+    if (!raw) return 'internal_knock';
+    const normalized = raw.toLowerCase();
+    if (!VALID_GATEWAY_MODES.has(normalized)) {
+        throw new Error(`Invalid CLOUD_MODE: "${raw}" (expected internal_knock | public_baas)`);
+    }
+    return normalized;
+}
 
 function resolveGatewayExecutionPolicy(explicitPolicy) {
     const raw = explicitPolicy !== undefined && explicitPolicy !== null
@@ -1251,23 +1308,54 @@ export function createCloudGateway({
     onIpBlacklistChange = null,
     knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || '',
     enableUpdateServer = false,
+    mode = undefined,
     executionPolicy = undefined,
     productId = undefined,
     tenantId = undefined,
     allowRawSecretReveal = undefined,
+    allowedFrameAncestors = process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
+    webDistDir = process.env.CLOUD_WEB_DIST_DIR || '',
+    s2sTokens = process.env.CLOUD_S2S_TOKENS_JSON || null,
+    enableCloudBaasApi = undefined,
+    cloudBaasOptions = null,
     cloudPlugins = null,
     pluginDirs = null,
     disabledExtensions = undefined,
     tunnelsRegistryPath = undefined
 } = {}) {
-    const gatewayExecutionPolicy = resolveGatewayExecutionPolicy(executionPolicy);
+    const gatewayMode = resolveGatewayMode(mode);
+    const isPublicBaasMode = gatewayMode === 'public_baas';
+    const gatewayExecutionPolicy = isPublicBaasMode ? 'cloud_only' : resolveGatewayExecutionPolicy(executionPolicy);
     const gatewayProductId = resolveGatewayProductId(productId);
     const gatewayTenantId = resolveGatewayTenantId(tenantId);
-    const effectiveAllowRawSecretReveal = resolveGatewayAllowRawSecretReveal(
-        allowRawSecretReveal,
-        gatewayExecutionPolicy
-    );
-    const gatewayCloudMode = gatewayExecutionPolicy === 'cloud_only' ? 'public_baas' : 'internal_knock';
+    const effectiveAllowRawSecretReveal = isPublicBaasMode
+        ? false
+        : resolveGatewayAllowRawSecretReveal(allowRawSecretReveal, gatewayExecutionPolicy);
+    const effectiveEnableUpdateServer = isPublicBaasMode ? false : enableUpdateServer;
+    const gatewayCloudMode = (isPublicBaasMode || gatewayExecutionPolicy === 'cloud_only') ? 'public_baas' : 'internal_knock';
+    const globalFrameAncestors = parseGatewayFrameAncestors(allowedFrameAncestors);
+    const resolvedPublicWebDistDir = (() => {
+        if (webDistDir && fs.existsSync(path.resolve(webDistDir))) {
+            return path.resolve(webDistDir);
+        }
+        const bundledApp = path.join(__dirname, 'public-app');
+        if (fs.existsSync(bundledApp)) return bundledApp;
+        return null;
+    })();
+    const cloudBaasSessions = (
+        cloudBaasSessionsModule
+        && typeof cloudBaasSessionsModule.createCloudBaasSessionManager === 'function'
+        && (isPublicBaasMode || enableCloudBaasApi === true || Boolean(s2sTokens) || Boolean(cloudBaasOptions))
+    )
+        ? cloudBaasSessionsModule.createCloudBaasSessionManager({
+            productId: gatewayProductId,
+            tenantId: gatewayTenantId,
+            s2sTokens,
+            allowedFrameAncestors: globalFrameAncestors,
+            trustProxy,
+            ...(cloudBaasOptions && typeof cloudBaasOptions === 'object' ? cloudBaasOptions : {})
+        })
+        : null;
     const disabledExtensionSet = parseDisabledExtensionsSet(disabledExtensions);
     const loadedPluginsMap = new Map();
     const pluginCapabilities = new Map();
@@ -1302,6 +1390,11 @@ export function createCloudGateway({
         },
         getCapability(name) {
             return pluginCapabilities.get(String(name || '').trim()) || null;
+        },
+        registerPolicyHook(fn) {
+            if (cloudBaasSessions && typeof cloudBaasSessions.addPolicyHook === 'function') {
+                cloudBaasSessions.addPolicyHook(fn);
+            }
         }
     };
 
@@ -3953,6 +4046,60 @@ export function createCloudGateway({
     async function handleApi(req, res, reqUrl) {
         const pathname = reqUrl.pathname;
         const ip = getClientIp(req, trustProxy);
+
+        // ---- Public Cloud BaaS Session Control Plane (/api/cloud/v1/*) ----
+        // Handles its own S2S Bearer / one-time ticket / memory scopedToken auth and Origin checks
+        // so cross-origin iframe embeds (which send Sec-Fetch-Site: cross-site) work safely without cookies.
+        if (pathname.startsWith('/api/cloud/v1/')) {
+            await ensureCloudPluginsReady();
+            if (!cloudBaasSessions) {
+                sendJson(res, 404, { error: 'Cloud BaaS API not enabled', code: 'cloud_baas_disabled' });
+                return;
+            }
+            await cloudBaasSessions.handleHttpRequest(req, res, reqUrl);
+            return;
+        }
+
+        if (isPublicBaasMode) {
+            await ensureCloudPluginsReady();
+            if (pathname === '/api/health' && req.method === 'GET') {
+                const upd = updater.getStatus();
+                sendJson(res, 200, {
+                    ok: true,
+                    service: 'camoufox-cloud-gateway',
+                    product: gatewayProductId,
+                    mode: 'public_baas',
+                    executionPolicy: 'cloud_only',
+                    allowRawSecretReveal: false,
+                    knockRequired: false,
+                    plugins: [...loadedPluginsMap.values()].map((p) => p.id),
+                    version: upd.version,
+                    activeStreams: getTotalActiveStreamCount() + (cloudBaasSessions?.getActiveSessionCount?.() || 0)
+                });
+                return;
+            }
+            if (pluginRoutes.length > 0 && pathname.startsWith('/api/ext/')) {
+                for (const route of pluginRoutes) {
+                    if (route.requireAuth) continue;
+                    if (route.method !== '*' && route.method !== req.method) continue;
+                    const matched = typeof route.pathOrRegex === 'string'
+                        ? pathname === route.pathOrRegex
+                        : (route.pathOrRegex instanceof RegExp ? route.pathOrRegex.test(pathname) : false);
+                    if (!matched) continue;
+                    const handled = await route.handler({ req, res, reqUrl, pathname, ip, sendJson, readJsonBody });
+                    if (handled !== false) return;
+                }
+            }
+            req.resume?.();
+            sendJson(res, 404, {
+                error: 'Not Found',
+                code: 'route_disabled_in_public_baas',
+                product: gatewayProductId,
+                mode: 'public_baas'
+            });
+            return;
+        }
+
         const isMutating = req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE';
 
         if (isMutating) {
@@ -4544,11 +4691,13 @@ export function createCloudGateway({
         // ---- Desktop Client Release Check & Download (strictly authenticated + role-scoped) ----
         if (pathname === '/api/releases/latest' && req.method === 'GET') {
             const rawEdition = String(reqUrl.searchParams.get('edition') || '').trim().toLowerCase();
+            const rawProduct = String(reqUrl.searchParams.get('product') || '').trim();
+            const productOpt = rawProduct ? { product: rawProduct } : {};
             const isAdminReq = rawEdition === 'admin' || rawEdition === 'studio';
-            const fullManifest = updater.getLatestClientRelease();
+            const fullManifest = updater.getLatestClientRelease(productOpt);
             if (legacyUpdaterBootstrap) {
                 if (rawEdition) {
-                    const legacyRelease = updater.getLatestClientRelease({ edition: rawEdition });
+                    const legacyRelease = updater.getLatestClientRelease({ edition: rawEdition, ...productOpt });
                     if (!isLegacyUpdaterVersionAllowed(legacyRelease?.version)) {
                         sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
                         return;
@@ -4607,7 +4756,7 @@ export function createCloudGateway({
                 return;
             }
             if (!isAdminUser && !memberCanFetchStudio) {
-                const clientRelease = updater.getLatestClientRelease({ edition: 'client' });
+                const clientRelease = updater.getLatestClientRelease({ edition: 'client', ...productOpt });
                 const safeEditions = {};
                 if (fullManifest?.editions?.client) {
                     safeEditions.client = fullManifest.editions.client;
@@ -4619,7 +4768,9 @@ export function createCloudGateway({
                 });
                 return;
             }
-            const editionRelease = rawEdition ? updater.getLatestClientRelease({ edition: rawEdition }) : fullManifest;
+            const editionRelease = rawEdition
+                ? updater.getLatestClientRelease({ edition: rawEdition, ...productOpt })
+                : fullManifest;
             sendJson(res, 200, {
                 ok: true,
                 release: editionRelease,
@@ -9726,7 +9877,8 @@ export function createCloudGateway({
                 sha256,
                 deferWhenBusy,
                 force,
-                actor: user.username || user.id
+                actor: user.username || user.id,
+                product: String(req.headers['x-release-product'] || '').trim()
             });
             cloudDb.appendAudit({
                 userId: user.id,
@@ -9896,13 +10048,66 @@ export function createCloudGateway({
                 return;
             }
             if (reqUrl.pathname.startsWith('/novnc/')) {
-                // Only serve noVNC assets to authenticated users
-                const token = extractSessionToken(req);
-                if (!cloudDb.verifySessionToken(token)) {
-                    sendJson(res, 401, { error: '请先登录' });
-                    return;
+                // In public_baas mode, static noVNC ES modules are public (no cookie auth in cross-origin embed);
+                // in internal_knock mode, preserve existing authenticated gate.
+                if (!isPublicBaasMode) {
+                    const token = extractSessionToken(req);
+                    if (!cloudDb.verifySessionToken(token)) {
+                        sendJson(res, 401, { error: '请先登录' });
+                        return;
+                    }
                 }
                 serveStaticFile(req, res, novncDir, reqUrl.pathname.slice('/novnc/'.length));
+                return;
+            }
+            if (reqUrl.pathname === '/viewer.html') {
+                const ancestors = cloudBaasSessions
+                    ? cloudBaasSessions.peekFrameAncestorsForRequest(reqUrl)
+                    : globalFrameAncestors;
+                const { csp, omitXFrameOptions } = buildDynamicViewerCsp(ancestors, {
+                    isPublicBaas: isPublicBaasMode
+                });
+                serveStaticFile(req, res, PUBLIC_DIR, 'viewer.html', {
+                    csp,
+                    omitXFrameOptions,
+                    cacheControl: reqUrl.searchParams.has('ticket') ? 'no-store' : 'no-cache'
+                });
+                return;
+            }
+            if (isPublicBaasMode) {
+                if (resolvedPublicWebDistDir) {
+                    const rel = reqUrl.pathname === '/' ? 'index.html' : reqUrl.pathname.slice(1);
+                    const candidate = path.resolve(resolvedPublicWebDistDir, rel);
+                    if (
+                        (candidate === resolvedPublicWebDistDir || candidate.startsWith(resolvedPublicWebDistDir + path.sep))
+                        && fs.existsSync(candidate)
+                        && fs.statSync(candidate).isFile()
+                    ) {
+                        serveStaticFile(req, res, resolvedPublicWebDistDir, rel);
+                        return;
+                    }
+                    const fallbackIndex = path.join(resolvedPublicWebDistDir, 'index.html');
+                    if (!reqUrl.pathname.includes('.') && fs.existsSync(fallbackIndex)) {
+                        serveStaticFile(req, res, resolvedPublicWebDistDir, 'index.html');
+                        return;
+                    }
+                }
+                if (reqUrl.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+                    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${gatewayProductId}</title></head><body style="margin:0;background:#0b0e14;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh"><main style="text-align:center;padding:24px"><h1 style="font-size:20px;margin:0 0 8px">${gatewayProductId}</h1><p style="color:#8b949e;font-size:13px">Cloud-Only Pure Web Gateway</p></main></body></html>`;
+                    res.writeHead(200, {
+                        'Content-Type': 'text/html; charset=utf-8',
+                        'Content-Length': String(Buffer.byteLength(html)),
+                        'Cache-Control': 'no-cache',
+                        'X-Content-Type-Options': 'nosniff',
+                        'X-Frame-Options': 'SAMEORIGIN',
+                        'Referrer-Policy': 'no-referrer',
+                        'Content-Security-Policy': HTML_CSP
+                    });
+                    if (req.method === 'HEAD') res.end();
+                    else res.end(html);
+                    return;
+                }
+                sendJson(res, 404, { error: 'Not found' });
                 return;
             }
             if (reqUrl.pathname === '/shared/proxy-qr.mjs') {
@@ -9998,7 +10203,7 @@ export function createCloudGateway({
         }
     };
 
-    const updateServer = enableUpdateServer
+    const updateServer = effectiveEnableUpdateServer
         ? (useTls
             ? https.createServer({
                 cert: fs.readFileSync(tlsCertPath),
@@ -10035,6 +10240,25 @@ export function createCloudGateway({
                 return;
             }
             const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+            if (reqUrl.pathname.startsWith('/ws/cloud-vnc/')) {
+                if (!cloudBaasSessions) {
+                    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+                    socket.destroy();
+                    return;
+                }
+                await ensureCloudPluginsReady();
+                const handled = await cloudBaasSessions.handleCloudVncUpgrade(req, socket, head);
+                if (!handled) {
+                    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+                    socket.destroy();
+                }
+                return;
+            }
+            if (isPublicBaasMode) {
+                socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+                return;
+            }
             const match = reqUrl.pathname.match(/^\/ws\/vnc\/([^/]+)$/);
             const vaultVncMatch = reqUrl.pathname.match(/^\/ws\/vault-vnc\/([^/]+)$/);
             if (!match && !vaultVncMatch) {
@@ -10388,6 +10612,9 @@ export function createCloudGateway({
         if (inFlightAntigravityRefreshes.size > 0) {
             await Promise.allSettled([...inFlightAntigravityRefreshes.values()]);
         }
+        if (cloudBaasSessions && typeof cloudBaasSessions.close === 'function') {
+            await cloudBaasSessions.close();
+        }
         await streams.shutdownAll();
         if (vaultRunnerInstance && typeof vaultRunnerInstance.shutdownAll === 'function') {
             await vaultRunnerInstance.shutdownAll();
@@ -10427,8 +10654,10 @@ export function createCloudGateway({
         telemetryDuplex,
         boot,
         product: gatewayProductId,
+        mode: gatewayMode,
         executionPolicy: gatewayExecutionPolicy,
         allowRawSecretReveal: effectiveAllowRawSecretReveal,
+        cloudBaasSessions,
         registerCloudPlugin,
         getLoadedPlugins: () => [...loadedPluginsMap.values()].map((p) => p.id),
         ensureCloudPluginsReady,
