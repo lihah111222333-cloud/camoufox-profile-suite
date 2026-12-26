@@ -79,7 +79,8 @@ export const VAULT_MIGRATION_FILES = Object.freeze([
     '002-device-identity-and-resource-leases.sql',
     '003-account-grants-and-cloud-sessions.sql',
     '004-grant-proxy-overrides.sql',
-    '005-execution-policy-and-tenants.sql'
+    '005-execution-policy-and-tenants.sql',
+    '006-generic-tenant-payload.sql'
 ]);
 const VALID_EXECUTION_POLICY_SET = new Set(VAULT_EXECUTION_POLICIES);
 const DEFAULT_TENANT_ID = 'default';
@@ -1144,6 +1145,8 @@ export function createAccountVaultStore({
         let v4Ready = false;
         let v5Ready = false;
         let v5ProbeSupported = true;
+        let v6Ready = false;
+        let v6ProbeSupported = true;
         try {
             const probe = await db.query(
                 `SELECT
@@ -1207,7 +1210,23 @@ export function createAccountVaultStore({
                               AND table_name = 'cloud_stream_sessions'
                               AND column_name = 'tenant_id'
                         )
-                    ) AS v5_ready`
+                    ) AS v5_ready,
+                    (
+                        EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_schema = 'vault'
+                              AND table_name = 'accounts'
+                              AND column_name = 'platform_type'
+                        )
+                        AND EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_schema = 'vault'
+                              AND table_name = 'accounts'
+                              AND column_name = 'payload_jsonb'
+                        )
+                    ) AS v6_ready`
             );
             const probeRow = probe.rows[0] || {};
             v1Ready = probeRow.v1_ready === true;
@@ -1216,12 +1235,16 @@ export function createAccountVaultStore({
             v4Ready = probeRow.v4_ready === true;
             v5ProbeSupported = Object.prototype.hasOwnProperty.call(probeRow, 'v5_ready');
             v5Ready = v5ProbeSupported ? probeRow.v5_ready === true : true;
+            v6ProbeSupported = Object.prototype.hasOwnProperty.call(probeRow, 'v6_ready');
+            v6Ready = v6ProbeSupported ? probeRow.v6_ready === true : true;
         } catch {
             // Fall through to full migration on fresh databases
             v5ProbeSupported = true;
             v5Ready = false;
+            v6ProbeSupported = true;
+            v6Ready = false;
         }
-        if (v1Ready && v2Ready && v3Ready && v4Ready && v5Ready) {
+        if (v1Ready && v2Ready && v3Ready && v4Ready && v5Ready && v6Ready) {
             await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
             await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
             await db.query('SELECT 1 FROM vault.account_grants LIMIT 0');
@@ -1229,6 +1252,9 @@ export function createAccountVaultStore({
             await db.query('SELECT 1 FROM vault.cloud_stream_sessions LIMIT 0');
             if (v5ProbeSupported) {
                 await db.query('SELECT execution_policy, tenant_id, product_id FROM vault.account_grants LIMIT 0');
+            }
+            if (v6ProbeSupported) {
+                await db.query('SELECT platform_type, payload_jsonb FROM vault.accounts LIMIT 0');
             }
             return { ok: true, skippedExisting: true };
         }
@@ -1263,6 +1289,13 @@ export function createAccountVaultStore({
                 'utf8'
             );
             await db.query(sql005);
+        }
+        if (!v6Ready) {
+            const sql006 = fs.readFileSync(
+                new URL('./migrations/006-generic-tenant-payload.sql', import.meta.url),
+                'utf8'
+            );
+            await db.query(sql006);
         }
         return { ok: true };
     }

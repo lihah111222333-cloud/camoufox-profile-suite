@@ -5,6 +5,16 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Camoufox Studio native desktop shell"
 
+[features]
+default = ["core-shell", "product-platform-studio", "sidecar-camoufox", "sidecar-netd", "updater-ota"]
+core-shell = []
+product-platform-studio = ["core-shell"]
+product-operator-client = ["core-shell"]
+sidecar-camoufox = []
+sidecar-netd = []
+firefox-menu = []
+updater-ota = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -1,7 +1,7 @@
 {
   "name": "@code-root/gmail-account-creator",
-  "version": "1.0.196",
-  "mainVersion": "1.0.196",
+  "version": "1.0.197",
+  "mainVersion": "1.0.197",
   "description": "Automated Gmail signup with antidetect (GPM/Dolphin), Puppeteer, OMO Captcha & SMS APIs — proxies and human-like flows to reduce ban risk.",
   "main": "farm/src/index.js",
   "type": "module",
@@ -143,7 +143,10 @@
     "test:phase0": "node ops/scripts/remote-ops.mjs test tests/cloud-only-policy.test.mjs tests/product-manifests-and-boundaries.test.mjs tests/product-build-infra.test.mjs",
     "gate:product": "node ops/scripts/remote-ops.mjs exec -- node ops/scripts/product-security-gate.mjs",
     "gate:product:self-test": "node ops/scripts/remote-ops.mjs exec -- node ops/scripts/product-security-gate.mjs --self-test",
-    "test:phase2": "node ops/scripts/remote-ops.mjs test tests/cloud-baas-embed.test.mjs tests/product-security-gate-and-cloud-pack.test.mjs tests/vite-product-pruning.test.mjs"
+    "test:phase2": "node ops/scripts/remote-ops.mjs test tests/cloud-baas-embed.test.mjs tests/product-security-gate-and-cloud-pack.test.mjs tests/vite-product-pruning.test.mjs",
+    "product:build": "node ops/scripts/product-build.mjs",
+    "product:pack:sdk": "node ops/scripts/remote-ops.mjs exec -- node ops/scripts/pack-sdk.mjs",
+    "test:phase3": "node ops/scripts/remote-ops.mjs test tests/ephemeral-oauth-cloud-browser.test.mjs tests/project-sdks.test.mjs tests/phase3-sdk-pack-and-product-build.test.mjs tests/desktop-compile-tag-interlock.test.mjs"
   },
   "keywords": [
     "gmail",

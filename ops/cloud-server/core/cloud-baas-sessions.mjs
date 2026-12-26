@@ -27,7 +27,10 @@ import net from 'node:net';
 import path from 'node:path';
 import { pipeline } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createLocalStreamNodeAdapter } from './cloud-browser-runtime.mjs';
+import {
+    createCamoufoxEphemeralLauncher,
+    createLocalStreamNodeAdapter
+} from './cloud-browser-runtime.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,8 +44,11 @@ export const DEFAULT_TICKET_TTL_SEC = 60;
 export const DEFAULT_MAX_DURATION_SEC = 1800;
 export const MAX_ALLOWED_DURATION_SEC = 14400;
 export const VALID_CLIPBOARD_MODES = Object.freeze(['both', 'to_remote_only', 'disabled']);
+export const VALID_SESSION_MODES = Object.freeze(['ephemeral', 'persistent']);
 
 const VALID_CLIPBOARD_MODE_SET = new Set(VALID_CLIPBOARD_MODES);
+const VALID_SESSION_MODE_SET = new Set(VALID_SESSION_MODES);
+const DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS = 1500;
 const DEFAULT_PLUGIN_DIR_NAME = 'extensions';
 const WS_HIGH_WATERMARK = 512 * 1024;
 const WS_LOW_WATERMARK = 128 * 1024;
@@ -315,6 +321,118 @@ export function validateWebhookUrl(rawUrl, { allowPrivateHosts = false } = {}) {
     return trimmed;
 }
 
+export function validateStartUrl(rawUrl) {
+    if (rawUrl === undefined || rawUrl === null || String(rawUrl).trim() === '') return null;
+    const trimmed = String(rawUrl).trim();
+    if (/[\r\n\0]/.test(trimmed) || trimmed.length > 4096) {
+        throw Object.assign(new Error('Invalid startUrl format'), {
+            status: 400,
+            code: 'invalid_start_url'
+        });
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw Object.assign(new Error('startUrl must be a valid http(s) URL'), {
+            status: 400,
+            code: 'invalid_start_url'
+        });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw Object.assign(new Error(`Disallowed startUrl protocol "${parsed.protocol}" (only http/https allowed)`), {
+            status: 400,
+            code: 'invalid_start_url'
+        });
+    }
+    return {
+        raw: parsed.href,
+        redacted: `${parsed.origin}${parsed.pathname}`
+    };
+}
+
+export function normalizeCaptureCallbackConfig(rawConfig) {
+    if (rawConfig === undefined || rawConfig === null) return null;
+    if (typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+        throw Object.assign(new Error('captureCallback must be an object'), {
+            status: 400,
+            code: 'invalid_capture_callback'
+        });
+    }
+    const rawPattern = rawConfig.urlPattern ?? rawConfig.callbackPattern ?? '';
+    const urlPattern = typeof rawPattern === 'string' && rawPattern.trim()
+        ? rawPattern.trim().slice(0, 512)
+        : null;
+
+    const redirectHosts = [];
+    if (rawConfig.redirectHosts !== undefined && rawConfig.redirectHosts !== null) {
+        if (!Array.isArray(rawConfig.redirectHosts)) {
+            throw Object.assign(new Error('captureCallback.redirectHosts must be an array'), {
+                status: 400,
+                code: 'invalid_capture_callback'
+            });
+        }
+        for (const h of rawConfig.redirectHosts) {
+            const clean = String(h || '').trim().toLowerCase();
+            if (!clean || /[\s\r\n\0/\\]/.test(clean) || clean.length > 255) {
+                throw Object.assign(new Error(`Invalid redirectHost: "${h}"`), {
+                    status: 400,
+                    code: 'invalid_capture_callback'
+                });
+            }
+            if (!redirectHosts.includes(clean)) redirectHosts.push(clean);
+        }
+    }
+
+    const loopbackPorts = [];
+    if (rawConfig.loopbackPorts !== undefined && rawConfig.loopbackPorts !== null) {
+        if (!Array.isArray(rawConfig.loopbackPorts)) {
+            throw Object.assign(new Error('captureCallback.loopbackPorts must be an array'), {
+                status: 400,
+                code: 'invalid_capture_callback'
+            });
+        }
+        for (const p of rawConfig.loopbackPorts) {
+            const num = Number(p);
+            if (!Number.isInteger(num) || num < 1 || num > 65535) {
+                throw Object.assign(new Error(`Invalid loopbackPort: "${p}" (must be 1..65535)`), {
+                    status: 400,
+                    code: 'invalid_capture_callback'
+                });
+            }
+            if (!loopbackPorts.includes(num)) loopbackPorts.push(num);
+        }
+    }
+
+    if (!urlPattern && redirectHosts.length === 0 && loopbackPorts.length === 0) {
+        throw Object.assign(
+            new Error('captureCallback requires at least one of urlPattern, redirectHosts, or loopbackPorts'),
+            { status: 400, code: 'invalid_capture_callback' }
+        );
+    }
+
+    return {
+        urlPattern,
+        redirectHosts,
+        loopbackPorts,
+        autoCloseOnCallback: Boolean(rawConfig.autoCloseOnCallback)
+    };
+}
+
+export function redactCallbackForViewer(payload, { autoClosing = false } = {}) {
+    if (!payload || typeof payload !== 'object') return null;
+    return {
+        captured: true,
+        capturedAt: payload.capturedAt || null,
+        state: payload.state ?? null,
+        origin: payload.origin || null,
+        pathname: payload.pathname || null,
+        hasCode: Boolean(payload.code),
+        hasError: Boolean(payload.error),
+        autoClosing: Boolean(autoClosing)
+    };
+}
+
 export function redactProxyForSummary(proxyOverride) {
     if (!proxyOverride) return null;
     if (typeof proxyOverride === 'string') {
@@ -546,6 +664,7 @@ export function createCloudBaasSessionManager({
     webhookSecret = process.env.CLOUD_WEBHOOK_SECRET || '',
     webhookTimeoutMs = 5000,
     allowPrivateWebhookHosts = false,
+    callbackAutoCloseDelayMs = DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS,
     trustProxy = process.env.CLOUD_TRUST_PROXY === '1',
     policyHooks = [],
     fetchImpl = globalThis.fetch,
@@ -568,6 +687,10 @@ export function createCloudBaasSessionManager({
     );
     const effectiveTicketTtlMs = Math.max(5, Math.min(600, Number(ticketTtlSec) || DEFAULT_TICKET_TTL_SEC)) * 1000;
     const effectiveIdleTimeoutMs = Number(idleTimeoutSec) > 0 ? Math.floor(Number(idleTimeoutSec) * 1000) : 0;
+    const effectiveAutoCloseDelayMs = Math.max(
+        10,
+        Math.min(30_000, Number.isFinite(Number(callbackAutoCloseDelayMs)) ? Number(callbackAutoCloseDelayMs) : DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS)
+    );
     const cleanPublicBaseUrl = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
 
     const s2sEntries = parseS2sTokensConfig(s2sTokens);
@@ -747,19 +870,37 @@ export function createCloudBaasSessionManager({
         return parseFrameAncestorsAllowlist(merged);
     }
 
-    function serializeSessionSummary(session) {
+    function serializeSessionSummary(session, { includeSensitiveCallback = false } = {}) {
         const now = nowImpl();
         const remainingSec = session.status === 'running'
             ? Math.max(0, Math.ceil((session.expiresAtMs - now) / 1000))
             : 0;
+        const callbackEvent = session.callbackPayload
+            ? (includeSensitiveCallback
+                ? {
+                    ...session.callbackPayload,
+                    captured: true,
+                    autoClosing: Boolean(session.callbackAutoClosing)
+                }
+                : redactCallbackForViewer(session.callbackPayload, {
+                    autoClosing: Boolean(session.callbackAutoClosing)
+                }))
+            : null;
+
         return {
             sessionId: session.sessionId,
             tenantId: session.tenantId,
             productId: session.productId,
+            sessionMode: session.sessionMode || 'persistent',
             subjectId: session.subjectId,
             subjectLabel: session.subjectLabel,
             operatorId: session.operatorId,
             executionPolicy: 'cloud_only',
+            startUrl: session.startUrlRedacted || null,
+            callbackCaptureEnabled: Boolean(session.captureCallback),
+            callbackCaptured: Boolean(session.callbackCaptured),
+            callbackEvent,
+            promoteOnClose: Boolean(session.promoteOnClose),
             status: session.status,
             viewers: session.wsClients.size,
             clipboardMode: session.clipboardMode,
@@ -775,26 +916,13 @@ export function createCloudBaasSessionManager({
         };
     }
 
-    function scheduleWebhook(session, reason) {
+    function dispatchSignedWebhook(session, eventName, payload) {
         if (!session.webhookUrl || typeof fetchImpl !== 'function') return false;
-        const payload = {
-            event: 'session.stopped',
-            sessionId: session.sessionId,
-            tenantId: session.tenantId,
-            productId: session.productId,
-            subjectId: session.subjectId,
-            operatorId: session.operatorId,
-            executionPolicy: 'cloud_only',
-            status: 'stopped',
-            reason: String(reason || 'stopped'),
-            revision: session.revision,
-            stoppedAt: session.stoppedAt
-        };
         const rawBody = JSON.stringify(payload);
         const timestamp = String(Math.floor(nowImpl() / 1000));
         const headers = {
             'Content-Type': 'application/json; charset=utf-8',
-            'X-Camoufox-Event': 'session.stopped',
+            'X-Camoufox-Event': eventName,
             'X-Camoufox-Timestamp': timestamp,
             'X-Camoufox-Product': cleanProductId
         };
@@ -829,6 +957,105 @@ export function createCloudBaasSessionManager({
         return true;
     }
 
+    function scheduleWebhook(session, reason) {
+        return dispatchSignedWebhook(session, 'session.stopped', {
+            event: 'session.stopped',
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            productId: session.productId,
+            sessionMode: session.sessionMode || 'persistent',
+            subjectId: session.subjectId,
+            operatorId: session.operatorId,
+            executionPolicy: 'cloud_only',
+            status: 'stopped',
+            reason: String(reason || 'stopped'),
+            callbackCaptured: Boolean(session.callbackCaptured),
+            revision: session.revision,
+            stoppedAt: session.stoppedAt
+        });
+    }
+
+    function recordSessionCallback(sessionId, rawPayload = {}) {
+        const session = sessions.get(String(sessionId || '').trim());
+        if (!session) {
+            return { recorded: false, reason: 'session_not_found' };
+        }
+        if (session.callbackCaptured) {
+            return { recorded: false, duplicate: true, sessionId: session.sessionId };
+        }
+        const capturedAt = rawPayload?.capturedAt || new Date(nowImpl()).toISOString();
+        const normalizedPayload = {
+            url: typeof rawPayload?.url === 'string' ? rawPayload.url : null,
+            origin: typeof rawPayload?.origin === 'string' ? rawPayload.origin : null,
+            pathname: typeof rawPayload?.pathname === 'string' ? rawPayload.pathname : null,
+            code: typeof rawPayload?.code === 'string' && rawPayload.code.length > 0 ? rawPayload.code : null,
+            state: typeof rawPayload?.state === 'string' && rawPayload.state.length > 0 ? rawPayload.state : null,
+            error: typeof rawPayload?.error === 'string' && rawPayload.error.length > 0 ? rawPayload.error : null,
+            errorDescription: typeof rawPayload?.errorDescription === 'string' && rawPayload.errorDescription.length > 0
+                ? rawPayload.errorDescription
+                : null,
+            params: rawPayload?.params && typeof rawPayload.params === 'object' && !Array.isArray(rawPayload.params)
+                ? { ...rawPayload.params }
+                : {},
+            capturedAt
+        };
+        const shouldAutoClose = Boolean(
+            session.captureCallback?.autoCloseOnCallback || rawPayload?.autoCloseOnCallback
+        );
+
+        session.callbackCaptured = true;
+        session.callbackPayload = normalizedPayload;
+        session.callbackAutoClosing = shouldAutoClose;
+
+        const webhookScheduled = dispatchSignedWebhook(session, 'callback.captured', {
+            event: 'callback.captured',
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            productId: session.productId,
+            sessionMode: session.sessionMode || 'persistent',
+            subjectId: session.subjectId,
+            operatorId: session.operatorId,
+            executionPolicy: 'cloud_only',
+            callback: normalizedPayload,
+            autoClosing: shouldAutoClose
+        });
+
+        emitAudit('cloud_baas.callback.captured', {
+            sessionId: session.sessionId,
+            tenantId: session.tenantId,
+            sessionMode: session.sessionMode,
+            pathname: normalizedPayload.pathname,
+            hasCode: Boolean(normalizedPayload.code),
+            hasError: Boolean(normalizedPayload.error),
+            autoClosing: shouldAutoClose
+        });
+
+        if (shouldAutoClose && session.status === 'running') {
+            if (session.autoCloseTimer) {
+                clearTimeout(session.autoCloseTimer);
+                session.autoCloseTimer = null;
+            }
+            session.autoCloseTimer = setTimeout(() => {
+                session.autoCloseTimer = null;
+                if (session.status === 'running') {
+                    stopSession(session.sessionId, {
+                        reason: 'oauth_callback_captured',
+                        closeCode: 4003
+                    }).catch(() => {});
+                }
+            }, effectiveAutoCloseDelayMs);
+            session.autoCloseTimer.unref?.();
+        }
+
+        return {
+            recorded: true,
+            sessionId: session.sessionId,
+            webhookScheduled,
+            autoClosing: shouldAutoClose,
+            callbackEvent: redactCallbackForViewer(normalizedPayload, { autoClosing: shouldAutoClose })
+        };
+    }
+
     function clearSessionTimers(session) {
         if (session.expiryTimer) {
             clearTimeout(session.expiryTimer);
@@ -837,6 +1064,10 @@ export function createCloudBaasSessionManager({
         if (session.idleTimer) {
             clearTimeout(session.idleTimer);
             session.idleTimer = null;
+        }
+        if (session.autoCloseTimer) {
+            clearTimeout(session.autoCloseTimer);
+            session.autoCloseTimer = null;
         }
     }
 
@@ -1012,16 +1243,52 @@ export function createCloudBaasSessionManager({
             });
         }
 
-        const subjectId = String(body?.subjectId || '').trim();
-        if (!subjectId || subjectId.length > 160) {
-            throw Object.assign(new Error('subjectId is required (1..160 chars)'), {
+        const rawSubjectId = typeof body?.subjectId === 'string' ? body.subjectId.trim() : '';
+        let sessionMode;
+        if (body?.sessionMode !== undefined && body?.sessionMode !== null && String(body.sessionMode).trim() !== '') {
+            sessionMode = String(body.sessionMode).trim().toLowerCase();
+            if (!VALID_SESSION_MODE_SET.has(sessionMode)) {
+                throw Object.assign(
+                    new Error(`Invalid sessionMode "${sessionMode}" (expected ephemeral | persistent)`),
+                    { status: 400, code: 'invalid_session_mode' }
+                );
+            }
+        } else {
+            sessionMode = rawSubjectId ? 'persistent' : 'ephemeral';
+        }
+
+        if (sessionMode === 'persistent' && (!rawSubjectId || rawSubjectId.length > 160)) {
+            throw Object.assign(new Error('subjectId is required for persistent sessions (1..160 chars)'), {
                 status: 400,
                 code: 'invalid_subject_id'
             });
         }
+        if (rawSubjectId.length > 160) {
+            throw Object.assign(new Error('subjectId exceeds max length (160 chars)'), {
+                status: 400,
+                code: 'invalid_subject_id'
+            });
+        }
+        const subjectId = rawSubjectId || `eph_${crypto.randomBytes(6).toString('hex')}`;
         const operatorId = String(body?.operatorId || 'operator').trim().slice(0, 128) || 'operator';
-        const subjectLabel = String(body?.subjectLabel || subjectId).trim().slice(0, 160);
+        const subjectLabel = String(
+            body?.subjectLabel || (sessionMode === 'ephemeral' && !rawSubjectId ? '无痕浏览器' : subjectId)
+        ).trim().slice(0, 160);
         const channel = String(body?.channel || requestedTenantId).trim().slice(0, 64);
+
+        const validatedStartUrl = validateStartUrl(body?.startUrl);
+        const captureCallback = normalizeCaptureCallbackConfig(body?.captureCallback);
+        const rawProxy = body?.proxy ?? body?.proxyOverride ?? null;
+        const fingerprintPreset = (
+            (body?.fingerprintPreset && typeof body.fingerprintPreset === 'object' && !Array.isArray(body.fingerprintPreset))
+            || (typeof body?.fingerprintPreset === 'string' && body.fingerprintPreset.trim())
+        )
+            ? body.fingerprintPreset
+            : null;
+        const promoteOnClose = body?.promoteOnClose === true
+            || (body?.promoteOnClose && typeof body.promoteOnClose === 'object' && !Array.isArray(body.promoteOnClose))
+            ? body.promoteOnClose
+            : false;
 
         let clipboardMode = body?.clipboardMode !== undefined && body?.clipboardMode !== null
             ? String(body.clipboardMode).trim().toLowerCase()
@@ -1101,9 +1368,12 @@ export function createCloudBaasSessionManager({
             });
         }
 
-        // Check existing session for (tenantId, subjectId)
+        // Check existing session for (tenantId, subjectId) — persistent sessions reuse/lease-lock;
+        // ephemeral sessions always spawn fresh isolated incognito environments unless reuseExisting === true.
         const subjectKey = `${requestedTenantId}:${subjectId}`;
-        const existingId = subjectIndex.get(subjectKey);
+        const existingId = sessionMode === 'persistent' || body?.reuseExisting === true
+            ? subjectIndex.get(subjectKey)
+            : null;
         if (existingId) {
             const existing = sessions.get(existingId);
             if (existing && existing.status === 'running') {
@@ -1129,21 +1399,28 @@ export function createCloudBaasSessionManager({
         const now = nowImpl();
         const expiresAtMs = now + (maxDurationSec * 1000);
         const sessionId = sessionIdPreview;
-        const proxyRedacted = redactProxyForSummary(body?.proxyOverride);
+        const proxyRedacted = redactProxyForSummary(rawProxy);
 
         const launchSpec = {
             sessionId,
             tenantId: requestedTenantId,
             productId: cleanProductId,
+            sessionMode,
             subjectId,
             subjectLabel,
             operatorId,
             executionPolicy: 'cloud_only',
-            proxyOverride: body?.proxyOverride || null,
+            startUrl: validatedStartUrl?.raw || null,
+            proxy: rawProxy,
+            proxyOverride: rawProxy,
+            fingerprintPreset,
+            captureCallback,
+            promoteOnClose,
             clipboardMode,
             width: Number(body?.width) || 1440,
             height: Number(body?.height) || 900,
-            maxDurationSec
+            maxDurationSec,
+            onCallbackCaptured: (payload) => recordSessionCallback(sessionId, payload)
         };
 
         let streamHandle = null;
@@ -1159,10 +1436,17 @@ export function createCloudBaasSessionManager({
             sessionId,
             tenantId: requestedTenantId,
             productId: cleanProductId,
+            sessionMode,
             subjectId,
             subjectLabel,
             operatorId,
             executionPolicy: 'cloud_only',
+            startUrlRedacted: validatedStartUrl?.redacted || null,
+            captureCallback,
+            callbackCaptured: false,
+            callbackPayload: null,
+            callbackAutoClosing: false,
+            promoteOnClose,
             status: 'running',
             clipboardMode,
             watermarkText,
@@ -1187,6 +1471,7 @@ export function createCloudBaasSessionManager({
             usedAdapter,
             expiryTimer: null,
             idleTimer: null,
+            autoCloseTimer: null,
             stoppingPromise: null
         };
 
@@ -1196,15 +1481,20 @@ export function createCloudBaasSessionManager({
         session.expiryTimer.unref?.();
 
         sessions.set(sessionId, session);
-        subjectIndex.set(subjectKey, sessionId);
+        if (sessionMode === 'persistent') {
+            subjectIndex.set(subjectKey, sessionId);
+        }
         resetIdleTimer(session);
 
         const ticketInfo = issueTicketForSession(session, { embed });
         emitAudit('cloud_baas.session.created', {
             sessionId,
             tenantId: requestedTenantId,
+            sessionMode,
             subjectId,
             operatorId,
+            startUrl: session.startUrlRedacted,
+            callbackCaptureEnabled: Boolean(captureCallback),
             clipboardMode,
             embed,
             maxDurationSec
@@ -1290,8 +1580,17 @@ export function createCloudBaasSessionManager({
                 sessionId: session.sessionId,
                 tenantId: session.tenantId,
                 productId: session.productId,
+                sessionMode: session.sessionMode || 'persistent',
                 subjectId: session.subjectId,
                 subjectLabel: session.subjectLabel,
+                startUrl: session.startUrlRedacted || null,
+                callbackCaptureEnabled: Boolean(session.captureCallback),
+                callbackCaptured: Boolean(session.callbackCaptured),
+                callbackEvent: session.callbackPayload
+                    ? redactCallbackForViewer(session.callbackPayload, {
+                        autoClosing: Boolean(session.callbackAutoClosing)
+                    })
+                    : null,
                 watermarkText: session.watermarkText,
                 clipboardMode: session.clipboardMode,
                 embed: Boolean(tRec.embed),
@@ -1322,7 +1621,11 @@ export function createCloudBaasSessionManager({
                 sessionId: result.session.sessionId,
                 tenantId: result.session.tenantId,
                 productId: result.session.productId,
+                sessionMode: result.session.sessionMode || 'persistent',
                 subjectId: result.session.subjectId,
+                startUrl: result.session.startUrlRedacted || null,
+                callbackCaptureEnabled: Boolean(result.session.captureCallback),
+                promoteOnClose: Boolean(result.session.promoteOnClose),
                 status: result.session.status,
                 executionPolicy: 'cloud_only',
                 launchTicket: result.launchTicket,
@@ -1395,7 +1698,9 @@ export function createCloudBaasSessionManager({
 
             const bearer = extractBearerToken(req);
             let session = null;
+            let isS2sCaller = false;
             if (bearer.startsWith(S2S_TOKEN_PREFIX)) {
+                isS2sCaller = true;
                 const principal = authenticateS2s(req);
                 if (!principal) {
                     sendBaasJson(res, 401, { error: 'Invalid S2S token', code: 's2s_auth_required' });
@@ -1430,14 +1735,17 @@ export function createCloudBaasSessionManager({
             if (req.method === 'GET') {
                 sendBaasJson(res, 200, {
                     ok: true,
-                    session: serializeSessionSummary(session)
+                    session: serializeSessionSummary(session, { includeSensitiveCallback: isS2sCaller })
                 });
                 return true;
             }
 
             const body = await readBaasJsonBody(req).catch(() => ({}));
-            const reason = typeof body?.reason === 'string' && body.reason.trim()
-                ? body.reason.trim().slice(0, 80)
+            const rawReason = (typeof body?.reason === 'string' && body.reason.trim())
+                ? body.reason.trim()
+                : String(reqUrl.searchParams.get('reason') || '').trim();
+            const reason = rawReason
+                ? rawReason.slice(0, 80)
                 : 'client_requested_stop';
             const stopOut = await stopSession(session.sessionId, { reason, closeCode: 4003 });
             sendBaasJson(res, 200, {
@@ -1636,9 +1944,9 @@ export function createCloudBaasSessionManager({
         return count;
     }
 
-    function getSessionSummary(sessionId) {
+    function getSessionSummary(sessionId, { includeSensitiveCallback = false } = {}) {
         const s = sessions.get(String(sessionId || '').trim());
-        return s ? serializeSessionSummary(s) : null;
+        return s ? serializeSessionSummary(s, { includeSensitiveCallback }) : null;
     }
 
     async function waitForPendingWebhooks() {
@@ -1666,6 +1974,7 @@ export function createCloudBaasSessionManager({
         addS2sToken,
         handleHttpRequest,
         handleCloudVncUpgrade,
+        recordSessionCallback,
         stopSession,
         forceKickSession,
         peekFrameAncestorsForRequest,
@@ -1931,6 +2240,7 @@ export function createPublicBaasServer({
     publicBaseUrl = process.env.CLOUD_PUBLIC_BASE_URL || '',
     webhookSecret = process.env.CLOUD_WEBHOOK_SECRET || '',
     allowPrivateWebhookHosts = false,
+    callbackAutoCloseDelayMs = DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS,
     trustProxy = process.env.CLOUD_TRUST_PROXY === '1',
     allowedExtensions = [],
     pluginDirs = null,
@@ -1938,6 +2248,7 @@ export function createPublicBaasServer({
     disabledExtensions = process.env.CAMOUFOX_DISABLED_EXTENSIONS || '',
     streamNodeAdapter = null,
     sessionLauncher = null,
+    ephemeralLauncherOptions = null,
     fetchImpl = globalThis.fetch,
     nowImpl = () => Date.now(),
     onAudit = null
@@ -1969,10 +2280,21 @@ export function createPublicBaasServer({
         return candidates.find((d) => fs.existsSync(d)) || path.join(publicDir, 'novnc');
     })();
 
+    const effectiveStreamNodeAdapter = streamNodeAdapter
+        || (typeof sessionLauncher === 'function'
+            ? null
+            : createLocalStreamNodeAdapter({
+                launchBrowserImpl: createCamoufoxEphemeralLauncher(
+                    ephemeralLauncherOptions && typeof ephemeralLauncherOptions === 'object'
+                        ? ephemeralLauncherOptions
+                        : {}
+                )
+            }));
+
     const sessionManager = createCloudBaasSessionManager({
         productId,
         s2sTokens,
-        streamNodeAdapter,
+        streamNodeAdapter: effectiveStreamNodeAdapter,
         sessionLauncher,
         allowedFrameAncestors,
         defaultClipboardMode,
@@ -1985,6 +2307,7 @@ export function createPublicBaasServer({
         publicBaseUrl,
         webhookSecret,
         allowPrivateWebhookHosts,
+        callbackAutoCloseDelayMs,
         trustProxy,
         fetchImpl,
         nowImpl,

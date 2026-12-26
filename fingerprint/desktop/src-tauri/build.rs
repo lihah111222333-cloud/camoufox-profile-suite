@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod build_frontend;
+mod build_policy;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -62,14 +65,18 @@ fn link_xfrpc_ios_if_present(node_bin: &str) {
 }
 
 fn main() {
+    build_policy::emit_and_verify();
+    build_frontend::verify_if_present();
+
     let profile = std::env::var("PROFILE").unwrap_or_default();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let has_sidecar_netd = std::env::var_os("CARGO_FEATURE_SIDECAR_NETD").is_some();
     if let Some(node_bin) = detect_build_node() {
         // Never leak build-host absolute Node path into release binaries (P2 #29).
         if profile == "debug" {
             println!("cargo:rustc-env=BUILD_NODE_BIN={}", node_bin);
         }
-        if target_os != "windows" {
+        if target_os != "windows" && has_sidecar_netd {
             link_xfrpc_ios_if_present(&node_bin);
         }
     }

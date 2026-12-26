@@ -22,6 +22,10 @@ mod firefox_menu;
 #[cfg(target_os = "macos")]
 mod firefox_workspaces;
 
+mod product_policy {
+    include!(concat!(env!("OUT_DIR"), "/product_policy.rs"));
+}
+
 struct BridgeProcess {
     child: Arc<Mutex<Option<Child>>>,
     shutting_down: Arc<AtomicBool>,
@@ -43,16 +47,26 @@ fn generate_health_nonce() -> String {
     format!("{hi:016x}{lo:016x}")
 }
 
-fn is_cloud_client_edition(identifier: &str) -> bool {
-    identifier.contains("cloud-client") || identifier.ends_with(".cloud")
+fn is_client_edition_effective() -> bool {
+    if product_policy::IS_OPERATOR_CLIENT {
+        return true;
+    }
+    matches!(
+        std::env::var("CAMOUFOX_EDITION")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("client")
+    )
 }
 
 fn pick_free_port(is_client: bool) -> Result<u16, String> {
-    // Prefer a distinct deterministic loopback port range per edition so Admin
-    // (17420..=17435) and Client (17440..=17455) each preserve their own
-    // WKWebView origin/localStorage across restarts without colliding when
-    // installed and launched side-by-side.
-    let range = if is_client {
+    // Prefer a distinct deterministic loopback port range per product/edition so
+    // platform-studio (17420..=17435) and operator-client (17440..=17455) each
+    // preserve their own WKWebView origin/localStorage without colliding side-by-side.
+    let range = if is_client == product_policy::IS_OPERATOR_CLIENT {
+        product_policy::PORT_RANGE_START..=product_policy::PORT_RANGE_END
+    } else if is_client {
         17440..=17455u16
     } else {
         17420..=17435u16
@@ -238,8 +252,11 @@ fn resolve_node_binary(suite_root: Option<&Path>) -> Option<PathBuf> {
 
 fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let product_suite_rel = format!("suites/{}", product_policy::PRODUCT_ID);
 
     if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("resources").join(&product_suite_rel));
+        candidates.push(res_dir.join(&product_suite_rel));
         candidates.push(res_dir.join("resources").join("suite"));
         candidates.push(res_dir.join("suite"));
     }
@@ -258,8 +275,12 @@ fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, S
         for exe in exe_variants {
             if let Some(exe_dir) = exe.parent() {
                 let macos_res = exe_dir.join("..").join("Resources");
+                candidates.push(macos_res.join("resources").join(&product_suite_rel));
+                candidates.push(macos_res.join(&product_suite_rel));
                 candidates.push(macos_res.join("resources").join("suite"));
                 candidates.push(macos_res.join("suite"));
+                candidates.push(exe_dir.join("resources").join(&product_suite_rel));
+                candidates.push(exe_dir.join(&product_suite_rel));
                 candidates.push(exe_dir.join("resources").join("suite"));
                 candidates.push(exe_dir.join("suite"));
             }
@@ -285,12 +306,18 @@ fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, S
         if !seen.insert(root.clone()) {
             continue;
         }
-        if root.join("desktop").join("server.mjs").is_file() {
+        let has_entry = if product_policy::IS_OPERATOR_CLIENT {
+            root.join("desktop").join("client-entry.mjs").is_file()
+                || root.join("desktop").join("server.mjs").is_file()
+        } else {
+            root.join("desktop").join("server.mjs").is_file()
+        };
+        if has_entry {
             return Ok(normalize_resolved_path(root));
         }
     }
 
-    Err(format!("Could not locate {product_name} runtime (desktop/server.mjs)."))
+    Err(format!("Could not locate {product_name} runtime (desktop bridge entry)."))
 }
 
 fn terminate_child_gracefully(mut child: Child) {
@@ -413,17 +440,22 @@ fn default_user_state_base() -> Option<PathBuf> {
 
 fn spawn_bridge_stderr_log(is_client: bool) -> (Stdio, Option<PathBuf>) {
     let base = if is_client {
+        let fallback_dir_name = if product_policy::IS_OPERATOR_CLIENT {
+            product_policy::STATE_DIR_NAME
+        } else {
+            "camoufox-cloud-client"
+        };
         std::env::var("CAMOUFOX_CLOUD_CLIENT_STATE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| default_user_state_base().map(|b| b.join("camoufox-cloud-client")))
+            .or_else(|| default_user_state_base().map(|b| b.join(fallback_dir_name)))
     } else {
         std::env::var("GMAIL_CREATOR_STATE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| default_user_state_base().map(|b| b.join("gmail-account-creator")))
+            .or_else(|| default_user_state_base().map(|b| b.join(product_policy::STATE_DIR_NAME)))
     };
     if let Some(state_dir) = base {
         let log_dir = state_dir.join("logs");
@@ -462,19 +494,29 @@ fn spawn_bridge(
     is_client: bool,
     bundle_identifier: &str,
 ) -> Result<(Child, Option<PathBuf>), String> {
-    let script = suite_root.join("desktop").join("server.mjs");
+    let client_entry = suite_root.join("desktop").join("client-entry.mjs");
+    let script = if product_policy::IS_OPERATOR_CLIENT && client_entry.is_file() {
+        client_entry
+    } else {
+        suite_root.join("desktop").join("server.mjs")
+    };
     let (stderr_io, log_path) = spawn_bridge_stderr_log(is_client);
     let mut cmd = Command::new(node_bin);
     cmd.env_remove("CAMOUFOX_FIREFOX_MENU");
     cmd.env_remove("CAMOUFOX_FIREFOX_WORKSPACES");
     #[cfg(target_os = "macos")]
-    if firefox_menu::WORKSPACES.load(Ordering::Acquire) {
+    if product_policy::ALLOW_FIREFOX_MENU && firefox_menu::WORKSPACES.load(Ordering::Acquire) {
         cmd.env("CAMOUFOX_FIREFOX_WORKSPACES", "1");
     }
     #[cfg(target_os = "macos")]
-    if firefox_menu::INSTALLED.load(Ordering::Acquire) {
+    if product_policy::ALLOW_FIREFOX_MENU && firefox_menu::INSTALLED.load(Ordering::Acquire) {
         cmd.env("CAMOUFOX_FIREFOX_MENU", "1");
     }
+    let effective_edition = if is_client {
+        "client"
+    } else {
+        product_policy::DEFAULT_EDITION
+    };
     cmd.arg(&script)
         .current_dir(suite_root)
         .env("CAMOUFOX_UI_HOST", "127.0.0.1")
@@ -484,7 +526,8 @@ fn spawn_bridge(
         .env("CAMOUFOX_UI_HEALTH_NONCE", nonce)
         .env("CAMOUFOX_SUPERVISED_RESTART", "1")
         .env("CAMOUFOX_BUNDLE_IDENTIFIER", bundle_identifier)
-        .env("CAMOUFOX_EDITION", if is_client { "client" } else { "admin" })
+        .env("CAMOUFOX_PRODUCT", product_policy::PRODUCT_ID)
+        .env("CAMOUFOX_EDITION", effective_edition)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_io);
@@ -574,14 +617,16 @@ fn main() {
 
             let handle = app.handle().clone();
             let bundle_identifier = app.config().identifier.clone();
-            let is_client = is_cloud_client_edition(&bundle_identifier);
+            let is_client = is_client_edition_effective();
             let product_name = app
                 .config()
                 .product_name
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| {
-                    if is_client {
+                    if product_policy::IS_OPERATOR_CLIENT {
+                        "Camoufox Operator".to_string()
+                    } else if is_client {
                         "Camoufox Cloud".to_string()
                     } else {
                         "Camoufox Studio".to_string()
@@ -589,8 +634,9 @@ fn main() {
                 });
             let suite_root_res = resolve_suite_root(app, &product_name);
             #[cfg(target_os = "macos")]
-            // Independent legacy Firefox workspaces are opt-in, not Camoufox profiles.
-            if std::env::var("CAMOUFOX_ENABLE_FIREFOX_MENU").as_deref() == Ok("1")
+            // Independent legacy Firefox workspaces are opt-in and compiled out on operator-client.
+            if product_policy::ALLOW_FIREFOX_MENU
+                && std::env::var("CAMOUFOX_ENABLE_FIREFOX_MENU").as_deref() == Ok("1")
                 && std::env::var("CAMOUFOX_CLOUD_MODE").as_deref() != Ok("1")
                 && std::env::var("CAMOUFOX_DISABLE_DIRECT_EGRESS").as_deref() != Ok("1")
                 && suite_root_res.as_ref().is_ok_and(|root| root.join("desktop/browsing-labels.mjs").is_file())

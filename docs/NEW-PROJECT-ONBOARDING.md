@@ -1,0 +1,137 @@
+# 新项目 4 步零改基座接入指南（Camoufox 浏览器公共基座）
+
+> 本指南面向需要在 Camoufox 浏览器基座上接入新业务（例如新平台号池、渠道地推、外包审核、第三方 SaaS 嵌页等）的工程团队。遵循以下 4 步即可**零修改核心基座代码**，自动继承全部 L0 反检测/会话保活优化、依赖边界门禁与 L4 产物防泄漏门禁。
+
+---
+
+## 接入前先选定交付形态
+
+| 业务诉求 | 推荐交付组合 | 需装 App？ | 需敲门？ |
+| :--- | :--- | :-: | :-: |
+| 业务后台调 API 拉起云端可视无痕/持久化浏览器（新开页或 `iframe` 嵌入） | 复用公网 `cloud-baas`（或独立 `<biz>-cloud` 网关） + 新增专属轻 SDK `sdk-<biz>` | **否** | **否** |
+| 业务有独立云端策略（强制水印、专属剪贴板限制、专属 `/api/ext/<biz>/*` 路由） | 新增 `extensions/<biz>/cloud-plugin.mjs` + `products/<biz>-cloud` + `products/sdk-<biz>` | **否** | **否** |
+| 业务需要操作员在本地零延迟运行浏览器或自定义桌面 HUD | 新增 `products/<biz>-client`（含 `tauri.overlay.json` 与独立 Cargo feature） | **是** | 按需 |
+
+---
+
+## 第 1 步：创建业务隔离扩展目录 `extensions/<project>/`
+
+所有新项目专属代码必须放在 `extensions/<project>/` 下（`<project>` 为 kebab-case，例如 `acme-ops`）：
+
+```text
+extensions/acme-ops/
+├── cloud-plugin.mjs   # [可选] L1 云端路由与会话策略插件（符合 CloudRoutePlugin 契约）
+├── bridge-plugin.mjs  # [可选] L2 桌面桥 RPC 与 HUD 声明式动作插件（符合 BridgeRpcPlugin 契约）
+└── sdk/
+    └── index.mjs      # [推荐] 该项目专属轻 SDK（仅导入公共底座 ../../../fingerprint/shared/sdk-core/index.mjs）
+```
+
+### 架构边界铁律（由 `dep-boundary-guard.mjs --strict` 强制检查）
+1. **允许向下依赖公共层**：`extensions/<project>/**` 可以引用 `fingerprint/shared/**`、`fingerprint/src/**`、`ops/cloud-server/core/**`。
+2. **严禁横向引用兄弟扩展**：`extensions/<project>/**` 绝不能引用 `extensions/<other>/**`（例如绝不能从 `extensions/acme-ops/` 导入 `extensions/promo-channel/` 或 `extensions/pool-platform/`）。
+3. **严禁业务倒灌公共层**：严禁往 `fingerprint/shared/**` 或 `fingerprint/src/**` 添加含业务专属逻辑的文件或引用。
+4. **轻 SDK 保持 0 外部重依赖**：`extensions/<project>/sdk/index.mjs` 统一通过 `../../../fingerprint/shared/sdk-core/index.mjs` 引入底座（`pack-sdk.mjs` 打包时会自动重写为包内相对路径 `../sdk-core/index.mjs`），严禁引入 `node:*` 私有路径、React/Vite/Tauri 或其他项目的标识符。
+
+---
+
+## 第 2 步：新增产品配置清单 `products/<product-id>/product.manifest.json`
+
+以新增项目专属轻 SDK（`products/sdk-acme-ops/product.manifest.json`）为例：
+
+```json
+{
+  "schema": 1,
+  "id": "sdk-acme-ops",
+  "displayName": "Camoufox Acme Ops Browser SDK",
+  "description": "Project-dedicated lightweight ESM SDK for Acme Ops cloud browser workflows.",
+  "npmPackageName": "@camoufox-suite/sdk-acme-ops",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": ["npm-sdk"],
+  "executionPolicy": "cloud_only",
+  "networkAccess": "public_domain_https",
+  "extensions": ["acme-ops"],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": true,
+    "localProfiles": false,
+    "cloudSyncProfiles": false,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": false,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": false,
+    "netdSidecar": false
+  },
+  "cloud": null,
+  "desktop": null,
+  "frontend": null,
+  "packaging": {
+    "sdkEntry": "extensions/acme-ops/sdk/index.mjs",
+    "include": [
+      "fingerprint/shared/sdk-core/**",
+      "extensions/acme-ops/sdk/**"
+    ],
+    "exclude": [
+      "fingerprint/desktop/**",
+      "ops/cloud-server/**",
+      "extensions/pool-platform/**",
+      "extensions/promo-channel/**",
+      "farm/**",
+      "biz/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": ["__TAURI__", "@tauri-apps", "AdminGateLogin", "/api/admin/users", "farm/core"],
+    "forbiddenSdkMarkers": ["pool-platform", "promo-channel", "openOAuthOnboarding", "fetchPromoPolicy", "AdminGateLogin", "farm/core", "@tauri-apps", "__TAURI__"],
+    "forbiddenArchiveGlobs": ["**/src-tauri/**", "**/desktop/**", "**/cloud-server/**", "**/farm/**", "**/biz/**", "**/.env", "**/sources.json"],
+    "expectedExports": ["SDK_PRODUCT_ID", "createAcmeOpsBrowserSdk"],
+    "disabledRouteProbes": []
+  }
+}
+```
+
+如果同时需要独立云端网关包（如 `products/acme-cloud/product.manifest.json`），可复制 `products/promo-cloud/product.manifest.json` 并修改 `id`、`extensions`、`cloud`、`frontend.outDir`、`packaging` 与 `securityGate`。
+
+---
+
+## 第 3 步：在 `products/registry.json` 登记新产品
+
+在 `products/registry.json` 的 `"products"` 映射下追加条目（保持 `targets`、`executionPolicy`、`networkAccess`、`displayName` 与对应 `product.manifest.json` 一致）：
+
+```json
+"sdk-acme-ops": {
+  "id": "sdk-acme-ops",
+  "displayName": "Camoufox Acme Ops Browser SDK",
+  "manifest": "products/sdk-acme-ops/product.manifest.json",
+  "targets": ["npm-sdk"],
+  "executionPolicy": "cloud_only",
+  "networkAccess": "public_domain_https"
+}
+```
+
+---
+
+## 第 4 步：在 `tp5` 远端执行校验、打包与 L4 门禁探活
+
+> 遵循仓库根 `AGENTS.md §1` 铁律：**严禁在本机 macOS 直接运行全量测试、Vite 构建或 SDK/云端打包**，所有命令统一经 `ops/scripts/remote-ops.mjs` 在 `tp5` 执行。
+
+```bash
+# 1. 校验全部产品清单与 Schema
+node ops/scripts/remote-ops.mjs exec -- node ops/scripts/product-manifest.mjs
+
+# 2. 校验源码依赖方向严格归零（0 违规）
+node ops/scripts/remote-ops.mjs exec -- node ops/scripts/dep-boundary-guard.mjs --strict
+
+# 3. 预览统一构建编排计划（--dry-run）
+node ops/scripts/remote-ops.mjs exec -- node ops/scripts/product-build.mjs --product sdk-acme-ops --dry-run
+
+# 4. 在 tp5 真实打包项目专属轻 SDK（自动执行 G1/G3/G4 0-node_modules 隔离 import() 与跨项目零泄漏审计）
+node ops/scripts/remote-ops.mjs exec -- node ops/scripts/pack-sdk.mjs --product sdk-acme-ops --out /tmp/acme-sdk-out
+
+# 5. 发版时递增产品独立版本并校验 Git Tag
+node fingerprint/desktop/scripts/bump-version.mjs patch --product sdk-acme-ops
+node ops/scripts/remote-ops.mjs exec -- node ops/scripts/check-distribution.mjs tag sdk-acme-ops-v1.0.1
+```
+
+完成以上 4 步后，提交代码由 `.githooks` 自动追加 `Sub-Scopes: ext:acme-ops,product:sdk-acme-ops`，并将产出的 `@camoufox-suite/sdk-acme-ops-<ver>.tgz` 交付给对应业务方直接 `npm install` 使用。

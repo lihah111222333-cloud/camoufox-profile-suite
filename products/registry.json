@@ -49,15 +49,25 @@
       "executionPolicy": "cloud_only",
       "networkAccess": "public_domain_https"
     },
-    "pool-worker": {
-      "id": "pool-worker",
-      "displayName": "Camoufox Pool Worker SDK",
-      "manifest": "products/pool-worker/product.manifest.json",
+    "sdk-pool-platform": {
+      "id": "sdk-pool-platform",
+      "displayName": "Camoufox Pool Platform Browser SDK",
+      "manifest": "products/sdk-pool-platform/product.manifest.json",
       "targets": [
         "npm-sdk"
       ],
-      "executionPolicy": "headless_worker",
-      "networkAccess": "internal_sdk"
+      "executionPolicy": "cloud_only",
+      "networkAccess": "public_domain_https"
+    },
+    "sdk-promo": {
+      "id": "sdk-promo",
+      "displayName": "Camoufox Promo Channel Browser SDK",
+      "manifest": "products/sdk-promo/product.manifest.json",
+      "targets": [
+        "npm-sdk"
+      ],
+      "executionPolicy": "cloud_only",
+      "networkAccess": "public_domain_https"
     }
   }
 }

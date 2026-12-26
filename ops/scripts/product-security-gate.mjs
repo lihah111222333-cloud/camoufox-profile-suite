@@ -34,6 +34,11 @@ export const REPO_ROOT = (
 
 export const DEFAULT_G4_PROBE_TIMEOUT_MS = 10_000;
 const DEV_SERVER_MARKERS = Object.freeze(['/@vite/client', '/@react-refresh']);
+const NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+
+export function isNpmSdkProduct(manifest) {
+    return Boolean(Array.isArray(manifest?.targets) && manifest.targets.includes('npm-sdk'));
+}
 
 // ---------------------------------------------------------------------------
 // Glob matching helpers (zero external deps)
@@ -86,12 +91,18 @@ export function matchesForbiddenArchiveGlob(relPath, globs = []) {
     const norm = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
     if (!norm) return null;
     const candidates = [norm];
-    // Tarballs flatten ops/cloud-server/* -> cloud-server/* and fingerprint/{desktop,src,shared}/* -> {desktop,src,shared}/*
-    if (norm.startsWith('desktop/') || norm.startsWith('src/') || norm.startsWith('shared/')) {
-        candidates.push(`fingerprint/${norm}`);
+    const strippedPkg = norm.startsWith('package/') ? norm.slice('package/'.length) : null;
+    if (strippedPkg) {
+        candidates.push(strippedPkg);
     }
-    if (norm.startsWith('cloud-server/')) {
-        candidates.push(`ops/${norm}`);
+    for (const base of [norm, ...(strippedPkg ? [strippedPkg] : [])]) {
+        // Tarballs flatten ops/cloud-server/* -> cloud-server/* and fingerprint/{desktop,src,shared}/* -> {desktop,src,shared}/*
+        if (base.startsWith('desktop/') || base.startsWith('src/') || base.startsWith('shared/')) {
+            candidates.push(`fingerprint/${base}`);
+        }
+        if (base.startsWith('cloud-server/')) {
+            candidates.push(`ops/${base}`);
+        }
     }
     for (const pattern of globs) {
         for (const cand of candidates) {
@@ -154,8 +165,45 @@ export function runG1ManifestInterlock({
         }
     }
 
-    // Strict G1 cloud_only interlock
-    if (resolvedManifest?.executionPolicy === 'cloud_only') {
+    const isSdk = isNpmSdkProduct(resolvedManifest);
+
+    // Strict G1 npm-sdk interlock (zero desktop/cloud runtime, single project extension, valid npm package name)
+    if (isSdk) {
+        const pkgName = String(resolvedManifest?.npmPackageName || '').trim();
+        if (!pkgName || !NPM_PACKAGE_NAME_RE.test(pkgName)) {
+            violations.push(`npm-sdk interlock violation: invalid or missing npmPackageName (${JSON.stringify(resolvedManifest?.npmPackageName)})`);
+        }
+        if (resolvedManifest.desktop !== null) {
+            violations.push('npm-sdk interlock violation: desktop must be null');
+        }
+        if (resolvedManifest.cloud !== null) {
+            violations.push('npm-sdk interlock violation: cloud must be null');
+        }
+        if (resolvedManifest.frontend !== null) {
+            violations.push('npm-sdk interlock violation: frontend must be null');
+        }
+        const exts = Array.isArray(resolvedManifest.extensions) ? resolvedManifest.extensions : [];
+        if (exts.length !== 1) {
+            violations.push(`npm-sdk interlock violation: extensions must contain exactly 1 project extension (found ${exts.length})`);
+        }
+        if (resolvedManifest.executionPolicy !== 'cloud_only') {
+            violations.push(`npm-sdk interlock violation: executionPolicy must be "cloud_only" (got ${JSON.stringify(resolvedManifest.executionPolicy)})`);
+        }
+        const features = resolvedManifest.features || {};
+        if (features.localProfiles !== false) {
+            violations.push('npm-sdk interlock violation: features.localProfiles must be false');
+        }
+        if (features.adminConsole !== false) {
+            violations.push('npm-sdk interlock violation: features.adminConsole must be false');
+        }
+        if (features.rawSecretReveal !== false) {
+            violations.push('npm-sdk interlock violation: features.rawSecretReveal must be false');
+        }
+        if (features.farmAutomation !== false) {
+            violations.push('npm-sdk interlock violation: features.farmAutomation must be false');
+        }
+    } else if (resolvedManifest?.executionPolicy === 'cloud_only') {
+        // Strict G1 cloud_only interlock (cloud-bundle)
         const cloud = resolvedManifest.cloud || {};
         const features = resolvedManifest.features || {};
         if (cloud.mountAdminRoutes !== false) {
@@ -423,15 +471,21 @@ export function runG3ArchiveAudit({
         };
     }
 
+    const isSdk = isNpmSdkProduct(manifest);
     const forbiddenGlobs = Array.isArray(manifest.securityGate?.forbiddenArchiveGlobs)
         ? manifest.securityGate.forbiddenArchiveGlobs
         : [];
+    const forbiddenSdkMarkers = Array.from(new Set([
+        ...(Array.isArray(manifest.securityGate?.forbiddenSdkMarkers) ? manifest.securityGate.forbiddenSdkMarkers : []),
+        ...(isSdk && Array.isArray(manifest.securityGate?.forbiddenFrontendMarkers) ? manifest.securityGate.forbiddenFrontendMarkers : [])
+    ])).filter((m) => typeof m === 'string' && m.length > 0);
     const violations = [];
     let ownTmpDir = null;
     let inspectRoot = null;
     let fileCount = 0;
     let syntaxCheckedCount = 0;
     let releaseMeta = null;
+    let sdkMeta = null;
 
     try {
         const st = fs.lstatSync(resolvedArtifact);
@@ -498,7 +552,7 @@ export function runG3ArchiveAudit({
             violations.push(`Unsupported artifact type (expected .tar.gz/.tgz or directory): ${resolvedArtifact}`);
         }
 
-        // Verify .release-meta.json & Node syntax on extracted/directory files
+        // Verify .release-meta.json / .sdk-meta.json, SDK byte markers, & Node syntax on extracted/directory files
         if (inspectRoot && fs.existsSync(inspectRoot)) {
             const metaPath = path.join(inspectRoot, '.release-meta.json');
             if (fs.existsSync(metaPath)) {
@@ -514,9 +568,82 @@ export function runG3ArchiveAudit({
                 }
             }
 
+            if (isSdk) {
+                const sdkMetaCandidates = [
+                    path.join(inspectRoot, 'package', '.sdk-meta.json'),
+                    path.join(inspectRoot, '.sdk-meta.json')
+                ];
+                const sdkMetaPath = sdkMetaCandidates.find((p) => fs.existsSync(p));
+                if (!sdkMetaPath) {
+                    violations.push('missing package/.sdk-meta.json in npm-sdk archive');
+                } else {
+                    try {
+                        sdkMeta = JSON.parse(fs.readFileSync(sdkMetaPath, 'utf8'));
+                        if (sdkMeta?.product !== manifest.id) {
+                            violations.push(
+                                `.sdk-meta.json product mismatch: expected "${manifest.id}", got "${String(sdkMeta?.product)}"`
+                            );
+                        }
+                        if (manifest.npmPackageName && sdkMeta?.npmPackageName && sdkMeta.npmPackageName !== manifest.npmPackageName) {
+                            violations.push(
+                                `.sdk-meta.json npmPackageName mismatch: expected "${manifest.npmPackageName}", got "${String(sdkMeta.npmPackageName)}"`
+                            );
+                        }
+                    } catch (err) {
+                        violations.push(`invalid .sdk-meta.json: ${err?.message || err}`);
+                    }
+                }
+
+                const pkgJsonPath = [
+                    path.join(inspectRoot, 'package', 'package.json'),
+                    path.join(inspectRoot, 'package.json')
+                ].find((p) => fs.existsSync(p));
+                if (!pkgJsonPath) {
+                    violations.push('missing package/package.json in npm-sdk archive');
+                } else {
+                    try {
+                        const sdkPkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+                        if (sdkPkg.type !== 'module') {
+                            violations.push(`npm-sdk package.json must set "type": "module" (got ${JSON.stringify(sdkPkg.type)})`);
+                        }
+                        if (manifest.npmPackageName && sdkPkg.name !== manifest.npmPackageName) {
+                            violations.push(`npm-sdk package.json name mismatch: expected "${manifest.npmPackageName}", got "${String(sdkPkg.name)}"`);
+                        }
+                        const depKeys = Object.keys(sdkPkg.dependencies || {});
+                        if (depKeys.length > 0) {
+                            violations.push(`npm-sdk package.json must have 0 external dependencies (found: ${depKeys.join(', ')})`);
+                        }
+                    } catch (err) {
+                        violations.push(`invalid package.json in npm-sdk archive: ${err?.message || err}`);
+                    }
+                }
+            }
+
             const extractedWalk = walkDirWithSymlinks(inspectRoot);
             for (const item of extractedWalk) {
                 if (item.type !== 'file') continue;
+
+                // Full-file byte scan for npm-sdk archives (zero cross-project leaks / zero dev markers / zero sourcemaps)
+                if (isSdk || forbiddenSdkMarkers.length > 0) {
+                    if (isSdk && item.rel.toLowerCase().endsWith('.map')) {
+                        violations.push(`sourcemap forbidden in npm-sdk archive: ${item.rel}`);
+                    }
+                    const buf = fs.readFileSync(item.full);
+                    const text = buf.toString('utf8');
+                    if (isSdk) {
+                        for (const devMarker of DEV_SERVER_MARKERS) {
+                            if (text.includes(devMarker)) {
+                                violations.push(`dev-server marker "${devMarker}" found in ${item.rel}`);
+                            }
+                        }
+                    }
+                    for (const marker of forbiddenSdkMarkers) {
+                        if (text.includes(marker) || buf.includes(Buffer.from(marker, 'utf8'))) {
+                            violations.push(`forbidden SDK marker "${marker}" found in ${item.rel}`);
+                        }
+                    }
+                }
+
                 if (!/\.(?:mjs|js)$/i.test(item.rel)) continue;
                 // Skip browser-only static bundles / vendored noVNC
                 if (
@@ -558,7 +685,8 @@ export function runG3ArchiveAudit({
             artifactPath: resolvedArtifact,
             fileCount,
             syntaxCheckedCount,
-            releaseMetaProduct: releaseMeta?.product || null,
+            releaseMetaProduct: releaseMeta?.product || sdkMeta?.product || null,
+            sdkMetaProduct: sdkMeta?.product || null,
             violations,
             summary: passed
                 ? `${manifest.id}: ${fileCount} archive file(s) audited, ${syntaxCheckedCount} JS/MJS syntax-checked, 0 violations`
@@ -639,6 +767,217 @@ function resolveCloudEntryInsideProbeDir(probeDir, manifest) {
     return candidates[0] || null;
 }
 
+function copyTreeRegularFiles(srcDir, dstDir) {
+    fs.mkdirSync(dstDir, { recursive: true });
+    for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        const srcFull = path.join(srcDir, ent.name);
+        const dstFull = path.join(dstDir, ent.name);
+        const lstat = fs.lstatSync(srcFull);
+        if (lstat.isSymbolicLink()) continue;
+        if (lstat.isDirectory()) {
+            if (ent.name === 'node_modules') continue;
+            copyTreeRegularFiles(srcFull, dstFull);
+        } else if (lstat.isFile()) {
+            fs.copyFileSync(srcFull, dstFull);
+        }
+    }
+}
+
+export async function runG4SdkImportProbe({
+    manifest,
+    artifactPath = null,
+    extractedDir = null,
+    timeoutMs = DEFAULT_G4_PROBE_TIMEOUT_MS
+} = {}) {
+    if (!manifest) {
+        throw new Error('runG4SdkImportProbe requires a loaded product manifest');
+    }
+    if (!artifactPath && !extractedDir) {
+        return {
+            layer: 'L4',
+            gateId: 'g4_cold_start_probe',
+            passed: true,
+            skipped: true,
+            actual: 'skipped (no --artifact)',
+            threshold: 'isolated import() succeeds with 0 node_modules & all expectedExports present',
+            culprit: {
+                product: manifest.id,
+                summary: `${manifest.id}: no SDK artifact specified, G4 probe skipped`
+            }
+        };
+    }
+
+    const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), `cfx-g4-sdk-probe-${manifest.id}-`));
+    const violations = [];
+
+    try {
+        if (artifactPath) {
+            const resolved = path.resolve(artifactPath);
+            if (!fs.existsSync(resolved)) {
+                throw new Error(`SDK artifact not found for G4 probe: ${resolved}`);
+            }
+            if (fs.statSync(resolved).isFile() && isTarballPath(resolved)) {
+                execFileSync('tar', ['-xzf', resolved, '-C', probeRoot], {
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    maxBuffer: 16 * 1024 * 1024
+                });
+            } else if (fs.statSync(resolved).isDirectory()) {
+                copyTreeRegularFiles(resolved, probeRoot);
+            } else {
+                throw new Error(`Unsupported SDK artifact for G4 probe: ${resolved}`);
+            }
+        } else if (extractedDir && fs.existsSync(extractedDir)) {
+            copyTreeRegularFiles(path.resolve(extractedDir), probeRoot);
+        }
+
+        // Verify zero node_modules in isolated probe sandbox
+        if (
+            fs.existsSync(path.join(probeRoot, 'node_modules'))
+            || fs.existsSync(path.join(probeRoot, 'package', 'node_modules'))
+        ) {
+            violations.push('SDK archive must not bundle node_modules');
+        }
+
+        const entryCandidates = [
+            path.join(probeRoot, 'package', 'index.mjs'),
+            path.join(probeRoot, 'index.mjs')
+        ];
+        const entryAbs = entryCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+        if (!entryAbs) {
+            violations.push('SDK entry package/index.mjs not found inside isolated probe directory');
+        }
+
+        const expectedExports = Array.isArray(manifest.securityGate?.expectedExports)
+            ? manifest.securityGate.expectedExports.filter((k) => typeof k === 'string' && k.length > 0)
+            : [];
+
+        let probeResult = null;
+        if (entryAbs && violations.length === 0) {
+            const probeCode = `
+import { pathToFileURL } from 'node:url';
+const entryAbs = process.env.CFX_PROBE_ENTRY;
+const expected = JSON.parse(process.env.CFX_PROBE_EXPECTED_EXPORTS || '[]');
+const mod = await import(pathToFileURL(entryAbs).href);
+const keys = Object.keys(mod).sort();
+const missing = expected.filter((k) => !(k in mod) || mod[k] === undefined);
+const exportTypes = {};
+for (const k of expected) {
+    if (k in mod) exportTypes[k] = typeof mod[k];
+}
+const smoke = [];
+for (const k of keys) {
+    if (typeof mod[k] === 'function' && /^create[A-Z].*(?:Sdk|Client)$/.test(k)) {
+        const inst = mod[k]({
+            baseUrl: 'https://probe.camoufox.invalid',
+            s2sToken: 'probe-s2s-token',
+            tenantId: 'probe-tenant',
+            channelId: 'probe-channel',
+            webhookSecret: 'probe-secret',
+            fetchImpl: async () => ({
+                ok: true,
+                status: 200,
+                headers: new Map([['content-type', 'application/json']]),
+                text: async () => JSON.stringify({ ok: true }),
+                json: async () => ({ ok: true })
+            })
+        });
+        if (!inst || typeof inst !== 'object') {
+            throw new Error(\`\${k}() did not return an SDK object\`);
+        }
+        smoke.push({ factory: k, methods: Object.keys(inst).sort() });
+    }
+}
+console.log(JSON.stringify({ ok: missing.length === 0, keys, missing, exportTypes, smoke }));
+process.exit(missing.length === 0 ? 0 : 2);
+`;
+            const t0 = Date.now();
+            const child = spawnSync(
+                process.execPath,
+                ['--input-type=module', '-e', probeCode],
+                {
+                    cwd: probeRoot,
+                    encoding: 'utf8',
+                    timeout: timeoutMs,
+                    env: {
+                        PATH: process.env.PATH || '',
+                        HOME: probeRoot,
+                        NODE_ENV: 'production',
+                        CFX_PROBE_ENTRY: entryAbs,
+                        CFX_PROBE_EXPECTED_EXPORTS: JSON.stringify(expectedExports)
+                    }
+                }
+            );
+            const probeMs = Date.now() - t0;
+            const stdoutText = String(child.stdout || '').trim();
+            const stderrText = String(child.stderr || '').trim();
+
+            if (stdoutText) {
+                try {
+                    const lastLine = stdoutText.split(/\r?\n/).pop();
+                    probeResult = JSON.parse(lastLine);
+                } catch {
+                    probeResult = null;
+                }
+            }
+
+            if (child.error) {
+                violations.push(`isolated import() spawn error: ${child.error.message}`);
+            } else if (child.status !== 0) {
+                if (probeResult && Array.isArray(probeResult.missing) && probeResult.missing.length > 0) {
+                    violations.push(`missing expectedExports: ${probeResult.missing.join(', ')}`);
+                } else {
+                    const errHead = stderrText.split(/\r?\n/).slice(0, 6).join(' | ');
+                    violations.push(`isolated import() exited with status ${child.status}${errHead ? `: ${errHead}` : ''}`);
+                }
+            } else if (!probeResult || !probeResult.ok) {
+                violations.push('isolated import() did not return valid probe report');
+            } else if (probeResult.keys.length === 0) {
+                violations.push('SDK entry exported 0 symbols');
+            }
+
+            const passed = violations.length === 0;
+            return {
+                layer: 'L4',
+                gateId: 'g4_cold_start_probe',
+                passed,
+                actual: passed
+                    ? `import() OK in ${probeMs}ms (${probeResult.keys.length} exports, ${expectedExports.length} verified, 0 node_modules)`
+                    : `${violations.length} violation(s)`,
+                threshold: 'isolated import() succeeds with 0 node_modules & all expectedExports present',
+                culprit: {
+                    product: manifest.id,
+                    probeMs,
+                    entry: path.relative(probeRoot, entryAbs).replace(/\\/g, '/'),
+                    exportedKeys: probeResult?.keys || [],
+                    missingExports: probeResult?.missing || [],
+                    factorySmoke: probeResult?.smoke || [],
+                    violations,
+                    summary: passed
+                        ? `${manifest.id}: isolated import() OK in ${probeMs}ms (0 node_modules, ${expectedExports.length}/${expectedExports.length} expectedExports verified)`
+                        : violations.slice(0, 5).join('; ')
+                }
+            };
+        }
+    } catch (err) {
+        violations.push(err?.message || String(err));
+    } finally {
+        fs.rmSync(probeRoot, { recursive: true, force: true });
+    }
+
+    return {
+        layer: 'L4',
+        gateId: 'g4_cold_start_probe',
+        passed: false,
+        actual: `${violations.length} violation(s)`,
+        threshold: 'isolated import() succeeds with 0 node_modules & all expectedExports present',
+        culprit: {
+            product: manifest.id,
+            violations,
+            summary: violations.slice(0, 5).join('; ')
+        }
+    };
+}
+
 export async function runG4ColdStartProbe({
     manifest,
     artifactPath = null,
@@ -648,6 +987,14 @@ export async function runG4ColdStartProbe({
 } = {}) {
     if (!manifest) {
         throw new Error('runG4ColdStartProbe requires a loaded product manifest');
+    }
+    if (isNpmSdkProduct(manifest)) {
+        return runG4SdkImportProbe({
+            manifest,
+            artifactPath,
+            extractedDir,
+            timeoutMs
+        });
     }
     if (!manifest.packaging?.cloudEntry) {
         return {
@@ -969,7 +1316,7 @@ function createTarGzFromFiles(baseDir, relFiles, outTarPath) {
     }
 }
 
-export async function runProductSecurityGateSelfTest({ repoRoot = REPO_ROOT } = {}) {
+export async function runProductSecurityGateSelfTest({ repoRoot = REPO_ROOT, includeSdk = false } = {}) {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-l4-selftest-'));
     try {
         const promoManifest = loadProductManifest('promo-cloud', { repoRoot });
@@ -1075,6 +1422,50 @@ export async function runProductSecurityGateSelfTest({ repoRoot = REPO_ROOT } = 
             rawGate: g3BadSecrets
         });
 
+        if (includeSdk && fs.existsSync(path.join(repoRoot, 'products', 'sdk-promo', 'product.manifest.json'))) {
+            // Mutation 5: Inject pool-platform cross-project leak into simulated sdk-promo tarball -> G3 MUST FAIL
+            const sdkPromoManifest = loadProductManifest('sdk-promo', { repoRoot });
+            const badSdkStage = path.join(tmpRoot, 'bad-sdk-promo-stage');
+            fs.mkdirSync(path.join(badSdkStage, 'package'), { recursive: true });
+            fs.writeFileSync(
+                path.join(badSdkStage, 'package', 'package.json'),
+                JSON.stringify({ name: sdkPromoManifest.npmPackageName, version: sdkPromoManifest.version, type: 'module', dependencies: {} }, null, 2),
+                'utf8'
+            );
+            fs.writeFileSync(
+                path.join(badSdkStage, 'package', '.sdk-meta.json'),
+                JSON.stringify({ schema: 1, product: 'sdk-promo', npmPackageName: sdkPromoManifest.npmPackageName, version: sdkPromoManifest.version }, null, 2),
+                'utf8'
+            );
+            fs.writeFileSync(
+                path.join(badSdkStage, 'package', 'index.mjs'),
+                'export function openOAuthOnboarding() { return "pool-platform"; }\n',
+                'utf8'
+            );
+            const badSdkTar = path.join(tmpRoot, 'bad-sdk-promo.tgz');
+            createTarGzFromFiles(
+                badSdkStage,
+                ['package/package.json', 'package/.sdk-meta.json', 'package/index.mjs'],
+                badSdkTar
+            );
+            const g3BadSdk = runG3ArchiveAudit({ manifest: sdkPromoManifest, artifactPath: badSdkTar });
+            const c5Hit = Boolean(
+                !g3BadSdk.passed
+                && g3BadSdk.gateId === 'g3_archive_audit'
+                && (g3BadSdk.culprit?.violations || []).some((v) => v.includes('openOAuthOnboarding') || v.includes('pool-platform'))
+            );
+            cases.push({
+                id: 5,
+                name: 'l4_g3_sdk_cross_project_leak',
+                expectedGateId: 'g3_archive_audit',
+                detected: c5Hit,
+                gatePassed: g3BadSdk.passed,
+                actual: g3BadSdk.actual,
+                culprit: g3BadSdk.culprit?.summary || null,
+                rawGate: g3BadSdk
+            });
+        }
+
         const detectedCount = cases.filter((c) => c.detected).length;
         return {
             mode: 'product-security-self-test',
@@ -1107,7 +1498,7 @@ export function formatProductGateReport(report) {
 
 export function formatProductSelfTestReport(res) {
     const lines = [
-        '=== Product Security Gate Self-Test (4 Negative Mutations) ===',
+        `=== Product Security Gate Self-Test (${res.totalCount} Negative Mutations) ===`,
         `Result: ${res.passed ? 'PASS' : 'FAIL'} (${res.detectedCount}/${res.totalCount} bad mutations blocked)`
     ];
     for (const c of res.cases || []) {
@@ -1166,7 +1557,7 @@ if (isMain) {
             process.exit(0);
         }
         if (opts.selfTest) {
-            const res = await runProductSecurityGateSelfTest({ repoRoot: REPO_ROOT });
+            const res = await runProductSecurityGateSelfTest({ repoRoot: REPO_ROOT, includeSdk: true });
             if (opts.json) console.log(JSON.stringify(res, null, 2));
             else console.log(formatProductSelfTestReport(res));
             process.exit(res.passed ? 0 : 1);

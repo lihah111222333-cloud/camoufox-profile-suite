@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "id": "sdk-pool-platform",
+  "displayName": "Camoufox Pool Platform Browser SDK",
+  "description": "Project-dedicated lightweight ESM SDK for account pool platforms (visual ephemeral OAuth onboarding with callback capture + persistent cloud account viewing).",
+  "npmPackageName": "@camoufox-suite/sdk-pool-platform",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "npm-sdk"
+  ],
+  "executionPolicy": "cloud_only",
+  "networkAccess": "public_domain_https",
+  "extensions": [
+    "pool-platform"
+  ],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": true,
+    "localProfiles": false,
+    "cloudSyncProfiles": false,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": false,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": false,
+    "netdSidecar": false
+  },
+  "cloud": null,
+  "desktop": null,
+  "frontend": null,
+  "packaging": {
+    "sdkEntry": "extensions/pool-platform/sdk/index.mjs",
+    "include": [
+      "fingerprint/shared/sdk-core/**",
+      "extensions/pool-platform/sdk/**"
+    ],
+    "exclude": [
+      "fingerprint/desktop/**",
+      "ops/cloud-server/**",
+      "extensions/promo-channel/**",
+      "extensions/google-antigravity/**",
+      "extensions/account-vault/**",
+      "extensions/phone-edge-transport/**",
+      "farm/**",
+      "biz/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [
+      "__TAURI__",
+      "@tauri-apps",
+      "AdminGateLogin",
+      "/api/admin/users",
+      "farm/core"
+    ],
+    "forbiddenSdkMarkers": [
+      "promo-channel",
+      "fetchPromoPolicy",
+      "createPromoBrowserSdk",
+      "mountPromoBrowserModal",
+      "AdminGateLogin",
+      "farm/core",
+      "@tauri-apps",
+      "__TAURI__"
+    ],
+    "forbiddenArchiveGlobs": [
+      "**/src-tauri/**",
+      "**/desktop/**",
+      "**/cloud-server/**",
+      "**/promo-channel/**",
+      "**/google-antigravity/**",
+      "**/account-vault/**",
+      "**/farm/**",
+      "**/biz/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "expectedExports": [
+      "SDK_PRODUCT_ID",
+      "createPoolPlatformBrowserSdk",
+      "mountOAuthOnboardingModal",
+      "openOAuthOnboardingTab"
+    ],
+    "disabledRouteProbes": []
+  }
+}

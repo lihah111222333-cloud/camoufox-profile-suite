@@ -21,6 +21,278 @@ const repoRoot = (!fs.existsSync(path.join(_parentOfDesktop, 'package.json')) &&
     ? _grandParentOfDesktop
     : _parentOfDesktop;
 const stageRoot = path.join(desktopDir, 'src-tauri', 'resources', 'suite');
+const DEFAULT_PRODUCT_ID = 'platform-studio';
+const DEFAULT_PRODUCT_ALIASES = Object.freeze({
+    admin: 'platform-studio',
+    client: 'operator-client'
+});
+
+const RESTRICTED_DESKTOP_ALWAYS_EXCLUDE_GLOBS = Object.freeze([
+    '**/account-manager-store.mjs',
+    '**/account-ops-runner.mjs',
+    '**/account-vault/**',
+    'extensions/account-vault/**',
+    'farm/**',
+    'biz/**',
+    'ops/cloud-server/**',
+    '**/.env',
+    '**/sources.json',
+    '**/*.map',
+    '**/__pycache__/**',
+    '**/.DS_Store',
+    '**/.download-*',
+    '**/node_modules/**'
+]);
+
+function toPosixPath(p) {
+    return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function globToRegExp(glob) {
+    const clean = toPosixPath(glob);
+    let out = '^';
+    let i = 0;
+    while (i < clean.length) {
+        const ch = clean[i];
+        if (ch === '*' && clean[i + 1] === '*') {
+            if (clean[i + 2] === '/') {
+                out += '(?:.*/)?';
+                i += 3;
+            } else {
+                out += '.*';
+                i += 2;
+            }
+            continue;
+        }
+        if (ch === '*') {
+            out += '[^/]*';
+            i += 1;
+            continue;
+        }
+        if (ch === '?') {
+            out += '[^/]';
+            i += 1;
+            continue;
+        }
+        if ('\\^$+?.()|[]{}'.includes(ch)) {
+            out += `\\${ch}`;
+        } else {
+            out += ch;
+        }
+        i += 1;
+    }
+    out += '$';
+    return new RegExp(out);
+}
+
+function matchesAnyGlob(relPosix, regexes) {
+    return regexes.some((re) => re.test(relPosix));
+}
+
+function resolveStageProductManifest(rawProduct, customRepoRoot = repoRoot) {
+    let aliases = { ...DEFAULT_PRODUCT_ALIASES };
+    let defaultId = DEFAULT_PRODUCT_ID;
+    const registryPath = path.join(customRepoRoot, 'products', 'registry.json');
+    if (fs.existsSync(registryPath)) {
+        try {
+            const reg = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+            if (reg?.defaultProduct) defaultId = String(reg.defaultProduct).trim().toLowerCase();
+            if (reg?.aliases && typeof reg.aliases === 'object') {
+                aliases = { ...aliases, ...reg.aliases };
+            }
+        } catch {
+            // fallback to defaults
+        }
+    }
+    const cleanRaw = String(rawProduct || '').trim().toLowerCase();
+    const productId = cleanRaw ? (aliases[cleanRaw] || cleanRaw) : defaultId;
+    const manifestPath = path.join(customRepoRoot, 'products', productId, 'product.manifest.json');
+    let manifest = null;
+    if (fs.existsSync(manifestPath)) {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } else if (cleanRaw && productId !== defaultId) {
+        throw new Error(`[stage-resources] Product manifest not found for "${productId}": ${manifestPath}`);
+    }
+    return { productId, defaultId, manifest, manifestPath };
+}
+
+function mapRepoRelToStagedRel(srcRelPosix, productId) {
+    const productDistPrefix = `fingerprint/desktop/dist-profiles/${productId}/`;
+    if (srcRelPosix.startsWith(productDistPrefix)) {
+        return `desktop/dist/${srcRelPosix.slice(productDistPrefix.length)}`;
+    }
+    if (srcRelPosix.startsWith('fingerprint/desktop/')) {
+        return `desktop/${srcRelPosix.slice('fingerprint/desktop/'.length)}`;
+    }
+    if (srcRelPosix.startsWith('fingerprint/src/')) {
+        return `src/${srcRelPosix.slice('fingerprint/src/'.length)}`;
+    }
+    if (srcRelPosix.startsWith('fingerprint/shared/')) {
+        return `shared/${srcRelPosix.slice('fingerprint/shared/'.length)}`;
+    }
+    return srcRelPosix;
+}
+
+function collectFilesMatchingPattern(customRepoRoot, pattern, excludeRegexes) {
+    const cleanPattern = toPosixPath(pattern);
+    const wildcardIdx = cleanPattern.search(/[*?]/);
+    const files = [];
+    let matchedBase = false;
+
+    if (wildcardIdx === -1) {
+        const abs = path.join(customRepoRoot, cleanPattern);
+        if (fs.existsSync(abs)) {
+            const st = fs.lstatSync(abs);
+            if (st.isFile() && !st.isSymbolicLink()) {
+                matchedBase = true;
+                if (!matchesAnyGlob(cleanPattern, excludeRegexes)) {
+                    files.push(cleanPattern);
+                }
+            }
+        }
+        return { files, matchedBase };
+    }
+
+    const prefixBeforeWildcard = cleanPattern.slice(0, wildcardIdx).replace(/\/+$/, '');
+    const baseDirAbs = prefixBeforeWildcard
+        ? path.join(customRepoRoot, prefixBeforeWildcard)
+        : customRepoRoot;
+    if (!fs.existsSync(baseDirAbs)) {
+        return { files, matchedBase: false };
+    }
+    matchedBase = true;
+    const includeRe = globToRegExp(cleanPattern);
+
+    const walk = (dirAbs, dirRel) => {
+        for (const entry of fs.readdirSync(dirAbs, { withFileTypes: true })) {
+            if (shouldSkipStagingEntry(entry.name) || entry.name === 'node_modules' || entry.name === '.git' || entry.name === '__pycache__') {
+                continue;
+            }
+            const childAbs = path.join(dirAbs, entry.name);
+            const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+            let st;
+            try {
+                st = fs.lstatSync(childAbs);
+            } catch {
+                continue;
+            }
+            if (st.isSymbolicLink()) continue;
+            if (st.isDirectory()) {
+                if (matchesAnyGlob(`${childRel}/`, excludeRegexes)) continue;
+                walk(childAbs, childRel);
+            } else if (st.isFile()) {
+                if (includeRe.test(childRel) && !matchesAnyGlob(childRel, excludeRegexes)) {
+                    files.push(childRel);
+                }
+            }
+        }
+    };
+
+    walk(baseDirAbs, prefixBeforeWildcard);
+    return { files, matchedBase };
+}
+
+export function parseStageCliArgs(argv = process.argv.slice(2), env = process.env) {
+    let product = '';
+    let useProductDir = false;
+    let dryRun = false;
+    let json = false;
+    for (let i = 0; i < argv.length; i += 1) {
+        const arg = String(argv[i] || '');
+        if (arg === '--product' && i + 1 < argv.length) {
+            product = String(argv[i + 1] || '').trim();
+            i += 1;
+        } else if (arg.startsWith('--product=')) {
+            product = arg.slice('--product='.length).trim();
+        } else if (arg === '--use-product-dir') {
+            useProductDir = true;
+        } else if (arg === '--dry-run') {
+            dryRun = true;
+        } else if (arg === '--json') {
+            json = true;
+        }
+    }
+    if (!product && env?.CAMOUFOX_PRODUCT && String(env.CAMOUFOX_PRODUCT).trim()) {
+        product = String(env.CAMOUFOX_PRODUCT).trim();
+    }
+    return { product, useProductDir, dryRun, json };
+}
+
+export function planProductStaging({
+    product = '',
+    useProductDir = false,
+    repoRoot: customRepoRoot = repoRoot,
+    desktopDir: customDesktopDir = desktopDir
+} = {}) {
+    const { productId, defaultId, manifest, manifestPath } = resolveStageProductManifest(product, customRepoRoot);
+    const isLegacyDefault = productId === defaultId && !useProductDir;
+    const targetDir = isLegacyDefault
+        ? path.join(customDesktopDir, 'src-tauri', 'resources', 'suite')
+        : path.join(customDesktopDir, 'src-tauri', 'resources', 'suites', productId);
+    const targetDirRel = toPosixPath(path.relative(customRepoRoot, targetDir));
+
+    if (isLegacyDefault) {
+        return {
+            productId,
+            mode: 'legacy-studio',
+            targetDir,
+            targetDirRel,
+            manifestPath: manifest ? toPosixPath(path.relative(customRepoRoot, manifestPath)) : null,
+            manifestVersion: manifest?.version || null,
+            desktopEntry: manifest?.packaging?.desktopEntry || 'fingerprint/desktop/server.mjs',
+            files: [],
+            missingIncludeGlobs: []
+        };
+    }
+
+    if (!manifest) {
+        throw new Error(`[stage-resources] Cannot stage product "${productId}" without product.manifest.json`);
+    }
+    if (!manifest.desktop) {
+        throw new Error(`[stage-resources] Product "${productId}" has desktop=null and is not a desktop target.`);
+    }
+
+    const includeGlobs = Array.isArray(manifest.packaging?.include) ? manifest.packaging.include : [];
+    const excludeGlobs = [
+        ...(Array.isArray(manifest.packaging?.exclude) ? manifest.packaging.exclude : []),
+        ...(productId === 'operator-client' ? RESTRICTED_DESKTOP_ALWAYS_EXCLUDE_GLOBS : [])
+    ];
+    const excludeRegexes = excludeGlobs.map(globToRegExp);
+
+    const seenDst = new Set();
+    const files = [];
+    const missingIncludeGlobs = [];
+
+    for (const pattern of includeGlobs) {
+        const { files: matched, matchedBase } = collectFilesMatchingPattern(customRepoRoot, pattern, excludeRegexes);
+        if (!matchedBase) {
+            missingIncludeGlobs.push(pattern);
+            continue;
+        }
+        for (const srcRel of matched) {
+            const dstRel = mapRepoRelToStagedRel(srcRel, productId);
+            if (seenDst.has(dstRel)) continue;
+            seenDst.add(dstRel);
+            files.push({ srcRel, dstRel });
+        }
+    }
+
+    files.sort((a, b) => (a.dstRel < b.dstRel ? -1 : a.dstRel > b.dstRel ? 1 : 0));
+
+    return {
+        productId,
+        mode: 'manifest-allowlist',
+        targetDir,
+        targetDirRel,
+        manifestPath: toPosixPath(path.relative(customRepoRoot, manifestPath)),
+        manifestVersion: manifest.version || '1.0.0',
+        desktopEntry: manifest.packaging?.desktopEntry || 'fingerprint/desktop/client-entry.mjs',
+        includeGlobs,
+        excludeGlobs,
+        files,
+        missingIncludeGlobs
+    };
+}
 
 /**
  * Purge legacy app-global / distribution `google-qr-sms-helper*.xpi` copies and
@@ -269,7 +541,85 @@ function copyFile(rel) {
     fs.copyFileSync(src, dst);
 }
 
-function runStageResources() {
+function runProductAllowlistStaging(plan, { dryRun = false, json = false } = {}) {
+    if (dryRun) {
+        if (json) {
+            console.log(JSON.stringify(plan, null, 2));
+        } else {
+            console.log(`[stage-resources] DRY-RUN product=${plan.productId} -> ${plan.targetDirRel} (${plan.files.length} files)`);
+        }
+        return plan;
+    }
+
+    const targetRoot = plan.targetDir;
+    fs.rmSync(targetRoot, { recursive: true, force: true });
+    fs.mkdirSync(targetRoot, { recursive: true });
+
+    fs.writeFileSync(
+        path.join(targetRoot, 'package.json'),
+        JSON.stringify({
+            name: `camoufox-${plan.productId}-runtime`,
+            version: plan.manifestVersion || '1.0.0',
+            private: true,
+            type: 'module'
+        }, null, 2) + '\n'
+    );
+
+    for (const { srcRel, dstRel } of plan.files) {
+        const srcAbs = path.join(repoRoot, srcRel);
+        const dstAbs = path.join(targetRoot, dstRel);
+        fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+        fs.copyFileSync(srcAbs, dstAbs);
+    }
+
+    // Ship desktop/package.json so runtime version detection remains consistent
+    const dstDesktopPkg = path.join(targetRoot, 'desktop', 'package.json');
+    fs.mkdirSync(path.dirname(dstDesktopPkg), { recursive: true });
+    fs.copyFileSync(path.join(desktopDir, 'package.json'), dstDesktopPkg);
+
+    fs.writeFileSync(
+        path.join(targetRoot, '.stage-meta.json'),
+        JSON.stringify({
+            schema: 1,
+            product: plan.productId,
+            version: plan.manifestVersion,
+            desktopEntry: plan.desktopEntry,
+            stagedFiles: plan.files.length,
+            stagedAt: new Date().toISOString()
+        }, null, 2) + '\n'
+    );
+
+    normalizeStagedPermissions(targetRoot);
+    verifyStagedMachOMinos(targetRoot, getConfiguredMinSystemVersion());
+    verifyStagedEsmImports(targetRoot);
+
+    if (json) {
+        console.log(JSON.stringify(plan, null, 2));
+    } else {
+        console.log(`Staged product runtime (${plan.productId}) -> ${targetRoot} (${plan.files.length} files)`);
+    }
+    return plan;
+}
+
+export function runStageResources(cliOpts = null) {
+const opts = cliOpts || parseStageCliArgs();
+const plan = planProductStaging({
+    product: opts.product,
+    useProductDir: opts.useProductDir
+});
+
+if (plan.mode === 'manifest-allowlist') {
+    return runProductAllowlistStaging(plan, { dryRun: opts.dryRun, json: opts.json });
+}
+if (opts.dryRun) {
+    if (opts.json) {
+        console.log(JSON.stringify(plan, null, 2));
+    } else {
+        console.log(`[stage-resources] DRY-RUN product=${plan.productId} (legacy-studio) -> ${plan.targetDirRel}`);
+    }
+    return plan;
+}
+
 // Automatically compile (when stale) & link sibling xfrpc-ios native netd + plugins + nexus-doh
 linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
 packageGoogleQrSmsHelper({ repoRoot });

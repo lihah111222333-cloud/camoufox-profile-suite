@@ -1,0 +1,37 @@
+{
+  "$schema": "../../fingerprint/desktop/node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Camoufox Operator",
+  "mainBinaryName": "camoufox-operator",
+  "version": "1.0.0",
+  "identifier": "dev.camoufox.operator",
+  "build": {
+    "frontendDist": "../dist-profiles/operator-client",
+    "beforeBuildCommand": null
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Camoufox Operator",
+        "width": 1200,
+        "height": 780,
+        "minWidth": 900,
+        "minHeight": 580,
+        "resizable": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; frame-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'self'",
+      "capabilities": ["operator-default"]
+    }
+  },
+  "bundle": {
+    "resources": [
+      "resources/suites/operator-client/**/*"
+    ],
+    "copyright": "Camoufox Operator (AGPL-3.0-or-later)",
+    "shortDescription": "Camoufox Operator restricted client with local browser launch and cloud profile sync",
+    "longDescription": "Restricted operator desktop client for assigned browser workspaces with zero administrator, vault management, or automation modules."
+  }
+}

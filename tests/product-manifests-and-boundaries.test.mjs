@@ -175,7 +175,7 @@ test('P0.3a: validateAllProducts passes for repository and alias resolution work
     assert.equal(registry.defaultProduct, 'platform-studio');
     assert.deepEqual(
         Object.keys(registry.products).sort(),
-        ['cloud-baas', 'operator-client', 'platform-studio', 'pool-worker', 'promo-cloud']
+        ['cloud-baas', 'operator-client', 'platform-studio', 'promo-cloud', 'sdk-pool-platform', 'sdk-promo']
     );
     assert.equal(registry.aliases.admin, 'platform-studio');
     assert.equal(registry.aliases.client, 'operator-client');
@@ -199,12 +199,19 @@ test('P0.3a: validateAllProducts passes for repository and alias resolution work
 
     // Verify expected versions and minCoreVersion
     assert.equal(all.products['platform-studio'].version, '1.1.95');
-    for (const id of ['cloud-baas', 'promo-cloud', 'pool-worker', 'operator-client']) {
+    for (const id of ['cloud-baas', 'promo-cloud', 'operator-client', 'sdk-pool-platform', 'sdk-promo']) {
         assert.equal(all.products[id].version, '1.0.0', `${id} must start at 1.0.0`);
     }
     for (const [id, manifest] of Object.entries(all.products)) {
         assert.equal(manifest.minCoreVersion, '1.0.192', `${id} minCoreVersion must be 1.0.192`);
     }
+
+    // Verify retired pool-worker is removed and dedicated project SDKs carry npmPackageName & sdkEntry
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'products', 'pool-worker', 'product.manifest.json')), false);
+    assert.equal(all.products['sdk-pool-platform'].npmPackageName, '@camoufox-suite/sdk-pool-platform');
+    assert.equal(all.products['sdk-pool-platform'].packaging.sdkEntry, 'extensions/pool-platform/sdk/index.mjs');
+    assert.equal(all.products['sdk-promo'].npmPackageName, '@camoufox-suite/sdk-promo');
+    assert.equal(all.products['sdk-promo'].packaging.sdkEntry, 'extensions/promo-channel/sdk/index.mjs');
 
     // Loading by alias returns the canonical manifest
     const adminManifest = loadProductManifest('admin', { repoRoot: REPO_ROOT });
@@ -244,7 +251,7 @@ test('P0.3a: validateProductManifest & validateAllProducts reject malformed or p
     assert.equal(resBadClient.ok, false);
     assert.ok(resBadClient.errors.some((e) => e.includes('features.adminConsole')));
 
-    // 4. Bad schema & bad SemVer
+    // 4. Bad schema, bad SemVer & invalid npm-sdk fields
     const badSchema = structuredClone(promo);
     badSchema.schema = 99;
     badSchema.version = 'not-semver';
@@ -252,6 +259,16 @@ test('P0.3a: validateProductManifest & validateAllProducts reject malformed or p
     assert.equal(resBadSchema.ok, false);
     assert.ok(resBadSchema.errors.some((e) => e.includes('schema')));
     assert.ok(resBadSchema.errors.some((e) => e.includes('version')));
+
+    const badSdk = structuredClone(loadProductManifest('sdk-pool-platform', { repoRoot: REPO_ROOT }));
+    badSdk.npmPackageName = 'INVALID PACKAGE NAME';
+    badSdk.packaging.sdkEntry = '';
+    badSdk.cloud = { productEnvId: 'sdk-pool-platform' };
+    const resBadSdk = validateProductManifest(badSdk);
+    assert.equal(resBadSdk.ok, false);
+    assert.ok(resBadSdk.errors.some((e) => e.includes('npmPackageName')));
+    assert.ok(resBadSdk.errors.some((e) => e.includes('sdkEntry')));
+    assert.ok(resBadSdk.errors.some((e) => e.includes('cloud = null')));
 
     // 5. Orphan unregistered manifest & duplicate desktop identifier caught by validateAllProducts
     const tmpRepo = makeTempDir('cfx-products-bad-');

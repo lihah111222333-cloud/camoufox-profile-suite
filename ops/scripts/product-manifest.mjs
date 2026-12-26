@@ -58,6 +58,7 @@ const PRODUCT_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const CORE_VERSION_RE = /^\d+\.\d+\.\d{2,}$/;
 const REVERSE_DNS_RE = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
+const NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 const VALID_TARGET_SET = new Set(VALID_TARGETS);
 const VALID_EXECUTION_POLICY_SET = new Set(VALID_EXECUTION_POLICIES);
@@ -342,6 +343,17 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
     const hasCloudTarget = targetSet.has('cloud-bundle');
     const hasDesktopTarget = targetSet.has('macos-dmg') || targetSet.has('windows-nsis');
     const hasSdkTarget = targetSet.has('npm-sdk');
+    const isPureSdk = hasSdkTarget && !hasCloudTarget && !hasDesktopTarget;
+
+    if (hasSdkTarget) {
+        if (!isNonEmptyString(manifest.npmPackageName) || !NPM_PACKAGE_NAME_RE.test(manifest.npmPackageName.trim())) {
+            errors.push(`npmPackageName must be a valid npm package name when targets includes "npm-sdk" (got ${JSON.stringify(manifest.npmPackageName)})`);
+        }
+    } else if (manifest.npmPackageName !== undefined && manifest.npmPackageName !== null) {
+        if (!isNonEmptyString(manifest.npmPackageName) || !NPM_PACKAGE_NAME_RE.test(manifest.npmPackageName.trim())) {
+            errors.push(`npmPackageName must be a valid npm package name (got ${JSON.stringify(manifest.npmPackageName)})`);
+        }
+    }
 
     // Validate cloud block
     if (manifest.cloud !== null && manifest.cloud !== undefined) {
@@ -449,8 +461,11 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
         if (hasCloudTarget && !isNonEmptyString(p.cloudEntry)) {
             errors.push('packaging.cloudEntry is required when targets includes "cloud-bundle"');
         }
-        if (hasSdkTarget && !isNonEmptyString(p.runtimeEntry)) {
-            errors.push('packaging.runtimeEntry is required when targets includes "npm-sdk"');
+        if (hasSdkTarget && !isNonEmptyString(p.sdkEntry) && !isNonEmptyString(p.runtimeEntry)) {
+            errors.push('packaging.sdkEntry (or runtimeEntry) is required when targets includes "npm-sdk"');
+        }
+        if (p.sdkEntry !== undefined && p.sdkEntry !== null && !isNonEmptyString(p.sdkEntry)) {
+            errors.push('packaging.sdkEntry must be a non-empty relative path when provided');
         }
         if (hasDesktopTarget && !isNonEmptyString(p.desktopEntry)) {
             errors.push('packaging.desktopEntry is required when targets includes desktop targets');
@@ -468,6 +483,12 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
         if (!isStringArray(sg.forbiddenArchiveGlobs)) {
             errors.push('securityGate.forbiddenArchiveGlobs must be an array of strings');
         }
+        if (sg.forbiddenSdkMarkers !== undefined && !isStringArray(sg.forbiddenSdkMarkers)) {
+            errors.push('securityGate.forbiddenSdkMarkers must be an array of strings when provided');
+        }
+        if (sg.expectedExports !== undefined && !isStringArray(sg.expectedExports)) {
+            errors.push('securityGate.expectedExports must be an array of strings when provided');
+        }
         if (sg.disabledRouteProbes !== undefined && !isStringArray(sg.disabledRouteProbes)) {
             errors.push('securityGate.disabledRouteProbes must be an array of strings when provided');
         }
@@ -475,6 +496,18 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
 
     // Cross-field security invariants
     const feats = isPlainObject(manifest.features) ? manifest.features : {};
+
+    if (isPureSdk) {
+        if (manifest.cloud !== null && manifest.cloud !== undefined) {
+            errors.push('npm-sdk products must set cloud = null');
+        }
+        if (manifest.desktop !== null && manifest.desktop !== undefined) {
+            errors.push('npm-sdk products must set desktop = null');
+        }
+        if (manifest.frontend !== null && manifest.frontend !== undefined) {
+            errors.push('npm-sdk products must set frontend = null');
+        }
+    }
 
     if (manifest.executionPolicy === 'cloud_only') {
         if (manifest.desktop !== null && manifest.desktop !== undefined) {
@@ -497,25 +530,27 @@ export function validateProductManifest(manifest, { expectedId = null, coreVersi
                 errors.push(`cloud_only products cannot enable features.${forbiddenFeat}`);
             }
         }
-        if (!isPlainObject(manifest.cloud)) {
-            errors.push('cloud_only products must define a cloud configuration block');
-        } else {
-            if (manifest.cloud.mountAdminRoutes !== false) {
-                errors.push('cloud_only products must set cloud.mountAdminRoutes = false');
+        if (!isPureSdk) {
+            if (!isPlainObject(manifest.cloud)) {
+                errors.push('cloud_only products must define a cloud configuration block');
+            } else {
+                if (manifest.cloud.mountAdminRoutes !== false) {
+                    errors.push('cloud_only products must set cloud.mountAdminRoutes = false');
+                }
+                if (manifest.cloud.mountLocalSyncRoutes !== false) {
+                    errors.push('cloud_only products must set cloud.mountLocalSyncRoutes = false');
+                }
+                if (manifest.cloud.allowRawSecretReveal !== false) {
+                    errors.push('cloud_only products must set cloud.allowRawSecretReveal = false');
+                }
             }
-            if (manifest.cloud.mountLocalSyncRoutes !== false) {
-                errors.push('cloud_only products must set cloud.mountLocalSyncRoutes = false');
+            if (isPlainObject(manifest.frontend) && manifest.frontend.mode !== 'web-only') {
+                errors.push('cloud_only products with frontend must use frontend.mode = "web-only"');
             }
-            if (manifest.cloud.allowRawSecretReveal !== false) {
-                errors.push('cloud_only products must set cloud.allowRawSecretReveal = false');
-            }
-        }
-        if (isPlainObject(manifest.frontend) && manifest.frontend.mode !== 'web-only') {
-            errors.push('cloud_only products with frontend must use frontend.mode = "web-only"');
         }
     }
 
-    if (manifest.networkAccess === 'public_domain_https') {
+    if (manifest.networkAccess === 'public_domain_https' && !isPureSdk) {
         if (!isPlainObject(manifest.cloud)) {
             errors.push('public_domain_https products must define a cloud configuration block');
         } else {
@@ -609,6 +644,7 @@ export function validateAllProducts({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
     const products = {};
     const desktopIdentifiers = new Map();
     const frontendOutDirs = new Map();
+    const npmPackageNames = new Map();
 
     // Check every registered product
     for (const [id, entry] of Object.entries(registry.products)) {
@@ -663,6 +699,16 @@ export function validateAllProducts({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
                 errors.push(`${id}: duplicate frontend.outDir "${normalizedOutDir}" (already used by "${existing}")`);
             } else {
                 frontendOutDirs.set(normalizedOutDir, id);
+            }
+        }
+
+        if (manifest.npmPackageName) {
+            const pkgName = String(manifest.npmPackageName).trim().toLowerCase();
+            const existing = npmPackageNames.get(pkgName);
+            if (existing) {
+                errors.push(`${id}: duplicate npmPackageName "${manifest.npmPackageName}" (already used by "${existing}")`);
+            } else {
+                npmPackageNames.set(pkgName, id);
             }
         }
 

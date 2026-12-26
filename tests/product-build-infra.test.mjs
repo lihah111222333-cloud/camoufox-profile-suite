@@ -135,9 +135,16 @@ test('remote-ops isolates UI cache paths per (ws_key, product) and resolves mani
             version: '1.0.0',
             frontend: { outDir: 'dist-profiles/promo-cloud' }
         });
-        writeJson(path.join(tmpRepo, 'products', 'pool-worker', 'product.manifest.json'), {
-            id: 'pool-worker',
+        writeJson(path.join(tmpRepo, 'products', 'sdk-pool-platform', 'product.manifest.json'), {
+            id: 'sdk-pool-platform',
             version: '1.0.0',
+            targets: ['npm-sdk'],
+            frontend: null
+        });
+        writeJson(path.join(tmpRepo, 'products', 'sdk-promo', 'product.manifest.json'), {
+            id: 'sdk-promo',
+            version: '1.0.0',
+            targets: ['npm-sdk'],
             frontend: null
         });
         writeJson(path.join(tmpRepo, 'products', 'bad-out', 'product.manifest.json'), {
@@ -168,9 +175,11 @@ test('remote-ops isolates UI cache paths per (ws_key, product) and resolves mani
         assert.equal(promoOut.repoOutDirRel, 'fingerprint/desktop/dist-profiles/promo-cloud');
         assert.equal(promoOut.hasFrontend, true);
 
-        // Headless product reports hasFrontend: false
-        const workerOut = resolveProductUiOutDir({ product: 'pool-worker', repoRoot: tmpRepo, env: {} });
-        assert.equal(workerOut.hasFrontend, false);
+        // Pure npm-sdk products report hasFrontend: false
+        const poolSdkOut = resolveProductUiOutDir({ product: 'sdk-pool-platform', repoRoot: tmpRepo, env: {} });
+        assert.equal(poolSdkOut.hasFrontend, false);
+        const promoSdkOut = resolveProductUiOutDir({ product: 'sdk-promo', repoRoot: tmpRepo, env: {} });
+        assert.equal(promoSdkOut.hasFrontend, false);
 
         // Path traversal outDir is rejected
         assert.throws(

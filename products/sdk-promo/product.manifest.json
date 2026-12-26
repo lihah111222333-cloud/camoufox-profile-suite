@@ -1,0 +1,86 @@
+{
+  "schema": 1,
+  "id": "sdk-promo",
+  "displayName": "Camoufox Promo Channel Browser SDK",
+  "description": "Project-dedicated lightweight ESM SDK for field promotion channels (forced watermark, to_remote_only clipboard, promo policy query, ephemeral cloud browser).",
+  "npmPackageName": "@camoufox-suite/sdk-promo",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "npm-sdk"
+  ],
+  "executionPolicy": "cloud_only",
+  "networkAccess": "public_domain_https",
+  "extensions": [
+    "promo-channel"
+  ],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": true,
+    "localProfiles": false,
+    "cloudSyncProfiles": false,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": false,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": false,
+    "netdSidecar": false
+  },
+  "cloud": null,
+  "desktop": null,
+  "frontend": null,
+  "packaging": {
+    "sdkEntry": "extensions/promo-channel/sdk/index.mjs",
+    "include": [
+      "fingerprint/shared/sdk-core/**",
+      "extensions/promo-channel/sdk/**"
+    ],
+    "exclude": [
+      "fingerprint/desktop/**",
+      "ops/cloud-server/**",
+      "extensions/pool-platform/**",
+      "extensions/google-antigravity/**",
+      "extensions/account-vault/**",
+      "extensions/phone-edge-transport/**",
+      "farm/**",
+      "biz/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [
+      "__TAURI__",
+      "@tauri-apps",
+      "AdminGateLogin",
+      "/api/admin/users",
+      "farm/core"
+    ],
+    "forbiddenSdkMarkers": [
+      "pool-platform",
+      "openOAuthOnboarding",
+      "createPoolPlatformBrowserSdk",
+      "account-vault",
+      "AdminGateLogin",
+      "farm/core",
+      "@tauri-apps",
+      "__TAURI__"
+    ],
+    "forbiddenArchiveGlobs": [
+      "**/src-tauri/**",
+      "**/desktop/**",
+      "**/cloud-server/**",
+      "**/pool-platform/**",
+      "**/google-antigravity/**",
+      "**/account-vault/**",
+      "**/farm/**",
+      "**/biz/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "expectedExports": [
+      "SDK_PRODUCT_ID",
+      "createPromoBrowserSdk",
+      "mountPromoBrowserModal"
+    ],
+    "disabledRouteProbes": []
+  }
+}

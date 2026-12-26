@@ -41,6 +41,7 @@
     .badge.countdown { background: rgba(34,197,94,.14); color: #86efac; border-color: rgba(34,197,94,.32); font-variant-numeric: tabular-nums; }
     .badge.countdown.warn { background: rgba(245,158,11,.18); color: #fcd34d; border-color: rgba(245,158,11,.42); }
     .badge.countdown.expired { background: rgba(239,68,68,.18); color: #fca5a5; border-color: rgba(239,68,68,.42); }
+    .badge.ephemeral { background: rgba(168,85,247,.18); color: #d8b4fe; border-color: rgba(168,85,247,.42); }
     button {
       background: #1f2937;
       color: var(--text);
@@ -190,6 +191,7 @@
       <strong id="title">云端浏览器</strong>
       <span id="statusText" style="color:var(--muted)">正在连接云端画面...</span>
       <span id="policyBadge" class="badge">数据零落地 · 仅画面推流</span>
+      <span id="ephemeralBadge" class="badge ephemeral hidden" title="无痕临时环境：会话关闭后自动销毁">无痕模式 · 关闭即焚</span>
       <span id="countdownBadge" class="badge countdown hidden" title="当前云端会话剩余时长"></span>
     </div>
     <div class="right">
@@ -268,6 +270,7 @@
     const dot = document.getElementById('dot');
     const titleEl = document.getElementById('title');
     const statusEl = document.getElementById('statusText');
+    const ephemeralBadge = document.getElementById('ephemeralBadge');
     const countdownBadge = document.getElementById('countdownBadge');
     const screenEl = document.getElementById('screen');
     const watermarkLayer = document.getElementById('watermarkLayer');
@@ -294,12 +297,27 @@
     let baasScopedToken = null;
     let baasSessionId = '';
     let baasProductId = '';
+    let baasSessionMode = 'persistent';
     let baasWsPath = '';
     let baasWsProtocol = 'cfx-vnc-v1';
     let baasClipboardMode = 'both';
     let baasExpiresAtMs = 0;
     let countdownTimer = null;
+    let callbackPollTimer = null;
+    let callbackPollInFlight = false;
+    let callbackDelivered = false;
     let expiredEmitted = false;
+
+    const rawParentOriginParam = (params.get('parentOrigin') || '').trim();
+    const postMessageTargetOrigin = (() => {
+      if (rawParentOriginParam) {
+        try {
+          const u = new URL(rawParentOriginParam);
+          if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
+        } catch {}
+      }
+      return '*';
+    })();
 
     function emitParentLifecycle(eventType, detail = {}) {
       if (!(isEmbedMode || isFramed)) return;
@@ -310,11 +328,68 @@
           source: 'camoufox-cloud-viewer',
           sessionId: baasSessionId || vaultSession || profileId || null,
           productId: baasProductId || null,
+          sessionMode: baasSessionMode || null,
           embed: isEmbedMode,
           timestamp: new Date().toISOString(),
           ...detail
-        }, '*');
+        }, postMessageTargetOrigin);
       } catch {}
+    }
+
+    function stopCallbackPolling() {
+      if (callbackPollTimer) {
+        clearInterval(callbackPollTimer);
+        callbackPollTimer = null;
+      }
+      callbackPollInFlight = false;
+    }
+
+    function handleCapturedCallbackEvent(callbackEvent) {
+      if (!callbackEvent || callbackDelivered) return;
+      callbackDelivered = true;
+      stopCallbackPolling();
+      emitParentLifecycle('cfx:oauth-callback', { callback: callbackEvent });
+      if (callbackEvent.autoClosing) {
+        statusEl.textContent = 'OAuth 回调已捕获，正在安全回传并自动关闭无痕浏览器...';
+        showToast('OAuth 回调已捕获并安全回传，窗口即将自动关闭', 'ok', 5000);
+      } else {
+        statusEl.textContent = 'OAuth 回调已捕获并安全回传业务平台';
+        showToast('OAuth 回调已捕获并安全回传业务平台', 'ok', 4500);
+      }
+    }
+
+    function startCallbackPolling() {
+      stopCallbackPolling();
+      if (!baasSessionId || !baasScopedToken || callbackDelivered) return;
+      const pollOnce = async () => {
+        if (callbackDelivered || callbackPollInFlight || !baasSessionId || !baasScopedToken) return;
+        callbackPollInFlight = true;
+        try {
+          const res = await fetch(`${basePrefix}/api/cloud/v1/sessions/${encodeURIComponent(baasSessionId)}`, {
+            method: 'GET',
+            credentials: 'omit',
+            headers: { Authorization: `Bearer ${baasScopedToken}` }
+          });
+          if (!res.ok) {
+            if (res.status === 401 || res.status === 403 || res.status === 404) {
+              stopCallbackPolling();
+            }
+            return;
+          }
+          const body = await res.json().catch(() => null);
+          const sess = body?.session;
+          if (sess?.callbackCaptured && sess?.callbackEvent) {
+            handleCapturedCallbackEvent(sess.callbackEvent);
+          } else if (sess?.status === 'stopped') {
+            stopCallbackPolling();
+          }
+        } catch {
+          // ignore transient network errors
+        } finally {
+          callbackPollInFlight = false;
+        }
+      };
+      callbackPollTimer = setInterval(pollOnce, 2000);
     }
 
     function applyEmbedChrome() {
@@ -584,6 +659,7 @@
 
         if (isExpiredClose) {
           baasScopedToken = null;
+          stopCallbackPolling();
           statusEl.textContent = '云端会话已超时过期 (4003)';
           showOverlay('会话已到期', '当前云端浏览器会话已达到最大时长并自动安全关闭。');
           if (!expiredEmitted) {
@@ -594,16 +670,26 @@
         }
         if (closeCode === 4003) {
           baasScopedToken = null;
-          statusEl.textContent = '访问权限已收回或会话已停止 (4003)';
-          showOverlay(
-            '访问权限已收回或会话已停止 (4003)',
-            closeReason || '管理员已收回此账号的访问权限、授权已过期，或云端会话已被停止。'
-          );
+          stopCallbackPolling();
+          if (closeReason === 'oauth_callback_captured') {
+            statusEl.textContent = 'OAuth 授权已完成，无痕浏览器已自动关闭 (4003)';
+            showOverlay(
+              '授权已完成并自动关闭',
+              'OAuth 回调结果已加密回传至业务平台，无痕云端环境已安全销毁。'
+            );
+          } else {
+            statusEl.textContent = '访问权限已收回或会话已停止 (4003)';
+            showOverlay(
+              '访问权限已收回或会话已停止 (4003)',
+              closeReason || '管理员已收回此账号的访问权限、授权已过期，或云端会话已被停止。'
+            );
+          }
           emitParentLifecycle('cfx:stopped', { code: 4003, reason: closeReason || 'session_stopped' });
           return;
         }
         if (closeCode === 4001) {
           baasScopedToken = null;
+          stopCallbackPolling();
           statusEl.textContent = '登录会话已失效 (4001)';
           showOverlay(
             '登录会话已失效 (4001)',
@@ -676,14 +762,19 @@
       baasScopedToken = String(data.scopedToken);
       baasSessionId = String(data.sessionId);
       baasProductId = String(data.productId || '');
+      baasSessionMode = data.sessionMode === 'ephemeral' ? 'ephemeral' : 'persistent';
       baasWsPath = String(data.wsPath || `/ws/cloud-vnc/${encodeURIComponent(baasSessionId)}`);
       baasWsProtocol = String(data.wsProtocol || 'cfx-vnc-v1');
+      if (ephemeralBadge) {
+        if (baasSessionMode === 'ephemeral') ephemeralBadge.classList.remove('hidden');
+        else ephemeralBadge.classList.add('hidden');
+      }
       if (data.embed === true) {
         isEmbedMode = true;
         applyEmbedChrome();
       }
       const label = String(data.subjectLabel || data.subjectId || baasSessionId);
-      titleEl.textContent = `会话：${label}`;
+      titleEl.textContent = baasSessionMode === 'ephemeral' ? `无痕会话：${label}` : `会话：${label}`;
       document.title = `${label} — Camoufox 云端浏览器`;
 
       applyClipboardPolicy(data.clipboardMode || 'both');
@@ -694,9 +785,17 @@
 
       emitParentLifecycle('cfx:ready', {
         subjectId: data.subjectId || null,
+        sessionMode: baasSessionMode,
+        callbackCaptureEnabled: Boolean(data.callbackCaptureEnabled),
         clipboardMode: baasClipboardMode,
         expiresAt: data.expiresAt || null
       });
+
+      if (data.callbackEvent?.captured) {
+        handleCapturedCallbackEvent(data.callbackEvent);
+      } else if (data.callbackCaptureEnabled) {
+        startCallbackPolling();
+      }
 
       connectTicketWs();
     }
@@ -762,6 +861,7 @@
             return;
           }
           baasScopedToken = null;
+          stopCallbackPolling();
           if (countdownTimer) {
             clearInterval(countdownTimer);
             countdownTimer = null;
@@ -921,6 +1021,7 @@
     btnReturn.addEventListener('click', () => requestCloseViewer());
 
     window.addEventListener('beforeunload', () => {
+      stopCallbackPolling();
       if (countdownTimer) {
         clearInterval(countdownTimer);
         countdownTimer = null;

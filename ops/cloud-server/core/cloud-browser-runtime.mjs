@@ -9,9 +9,14 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __runtimeFilename = fileURLToPath(import.meta.url);
+const __runtimeDirname = path.dirname(__runtimeFilename);
 
 export const DEFAULT_DISPLAY_START = 40;
 export const DEFAULT_DISPLAY_END = 199;
@@ -586,6 +591,7 @@ export function createLocalStreamNodeAdapter({
         const session = {
             nodeId,
             sessionId,
+            sessionMode: req.sessionMode === 'ephemeral' ? 'ephemeral' : 'persistent',
             subjectId: req.subjectId || req.accountId || req.profileId || null,
             tenantId: req.tenantId || 'default',
             productId: req.productId || 'platform-studio',
@@ -597,6 +603,8 @@ export function createLocalStreamNodeAdapter({
             width,
             height,
             workDir: displayCtx.workDir,
+            ephemeralRoot: browserHandle?.ephemeralRoot || null,
+            exitSummary: browserHandle?.exitSummary || null,
             xvncProc: displayCtx.xvncProc,
             openboxProc: displayCtx.openboxProc,
             browserHandle,
@@ -762,11 +770,493 @@ export function createLocalStreamNodeAdapter({
     };
 }
 
+// ---------------------------------------------------------------------------
+// OAuth Callback URL Matching, Payload Extraction & Ephemeral Camoufox Launcher
+// ---------------------------------------------------------------------------
+
+function isLoopbackHostname(hostname) {
+    const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h.startsWith('127.');
+}
+
+function redactRuntimeProxySummary(rawProxy) {
+    if (!rawProxy) return null;
+    if (typeof rawProxy === 'string') {
+        const clean = rawProxy
+            .trim()
+            .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s@"'<>]+)@/gi, '$1[REDACTED]@')
+            .slice(0, 160);
+        return clean ? { proxy: clean } : null;
+    }
+    if (typeof rawProxy === 'object' && !Array.isArray(rawProxy)) {
+        if (typeof rawProxy.server === 'string' && rawProxy.server.trim()) {
+            return redactRuntimeProxySummary(rawProxy.server);
+        }
+        const scheme = String(rawProxy.type || rawProxy.kind || 'socks5').trim().toLowerCase();
+        const host = String(rawProxy.host || '').trim();
+        const port = Number(rawProxy.port);
+        if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+            return { proxy: `${scheme}://${host}:${port}` };
+        }
+    }
+    return null;
+}
+
+function normalizeRuntimeProxyForEngine(rawProxy) {
+    if (!rawProxy) return null;
+    if (typeof rawProxy === 'string') {
+        const trimmed = rawProxy.trim();
+        return trimmed ? trimmed.replace(/^socks5h:\/\//i, 'socks5://') : null;
+    }
+    if (typeof rawProxy === 'object' && !Array.isArray(rawProxy)) {
+        if (typeof rawProxy.server === 'string' && rawProxy.server.trim()) {
+            return {
+                server: rawProxy.server.trim().replace(/^socks5h:\/\//i, 'socks5://'),
+                ...(rawProxy.username !== undefined ? { username: String(rawProxy.username) } : {}),
+                ...(rawProxy.password !== undefined ? { password: String(rawProxy.password) } : {})
+            };
+        }
+        const host = String(rawProxy.host || '').trim();
+        const port = Number(rawProxy.port);
+        if (host && Number.isInteger(port) && port > 0 && port <= 65535) {
+            const scheme = String(rawProxy.type || rawProxy.kind || 'socks5').trim().toLowerCase().replace(/^socks5h$/i, 'socks5');
+            const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+            return {
+                server: `${scheme}://${bracketed}:${port}`,
+                ...(rawProxy.username !== undefined ? { username: String(rawProxy.username) } : {}),
+                ...(rawProxy.password !== undefined ? { password: String(rawProxy.password) } : {})
+            };
+        }
+    }
+    return null;
+}
+
+function compilePatternMatcher(rawPattern) {
+    const pattern = String(rawPattern || '').trim();
+    if (!pattern) return null;
+    if (pattern.length >= 2 && pattern.startsWith('/') && pattern.endsWith('/')) {
+        const body = pattern.slice(1, -1);
+        if (body.length > 0 && body.length <= 256) {
+            try {
+                const re = new RegExp(body, 'i');
+                return (urlStr, parsed) => re.test(urlStr) || re.test(`${parsed.origin}${parsed.pathname}`);
+            } catch {
+                // fall back to literal/glob matching
+            }
+        }
+    }
+    if (pattern.includes('*')) {
+        const escaped = pattern
+            .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+            .replace(/\*/g, '.*');
+        try {
+            const re = new RegExp(`^${escaped}$`, 'i');
+            return (urlStr, parsed) => re.test(urlStr) || re.test(`${parsed.origin}${parsed.pathname}`) || re.test(parsed.pathname);
+        } catch {
+            return null;
+        }
+    }
+    const lower = pattern.toLowerCase();
+    return (urlStr, parsed) => {
+        const fullLower = urlStr.toLowerCase();
+        const baseLower = `${parsed.origin}${parsed.pathname}`.toLowerCase();
+        return fullLower.startsWith(lower)
+            || baseLower === lower
+            || baseLower.startsWith(lower)
+            || parsed.pathname.toLowerCase() === lower
+            || parsed.pathname.toLowerCase().startsWith(lower);
+    };
+}
+
+export function matchCallbackUrl(rawUrl, captureCallback) {
+    if (!rawUrl || !captureCallback || typeof captureCallback !== 'object') return false;
+    let parsed;
+    try {
+        parsed = new URL(String(rawUrl));
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+
+    const rawPattern = captureCallback.urlPattern || captureCallback.callbackPattern || '';
+    const patternMatcher = compilePatternMatcher(rawPattern);
+    const redirectHosts = Array.isArray(captureCallback.redirectHosts)
+        ? captureCallback.redirectHosts.map((h) => String(h || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+    const loopbackPorts = Array.isArray(captureCallback.loopbackPorts)
+        ? captureCallback.loopbackPorts.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+        : [];
+
+    if (!patternMatcher && redirectHosts.length === 0 && loopbackPorts.length === 0) {
+        return false;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    const hostWithPort = parsed.host.toLowerCase();
+    const effectivePort = parsed.port
+        ? Number(parsed.port)
+        : (parsed.protocol === 'https:' ? 443 : 80);
+
+    if (loopbackPorts.length > 0 && isLoopbackHostname(hostname) && loopbackPorts.includes(effectivePort)) {
+        if (!patternMatcher) return true;
+        const patternPinsExternalHost = /^https?:\/\/(?!127\.|localhost\b|\[::1\])/i.test(String(rawPattern).trim());
+        if (patternPinsExternalHost) return true;
+        return patternMatcher(parsed.href, parsed);
+    }
+
+    if (redirectHosts.length > 0) {
+        const hostMatched = redirectHosts.some((allowed) => allowed === hostname || allowed === hostWithPort);
+        if (hostMatched) {
+            return patternMatcher ? patternMatcher(parsed.href, parsed) : true;
+        }
+        return false;
+    }
+
+    return patternMatcher ? patternMatcher(parsed.href, parsed) : false;
+}
+
+export function extractCallbackPayload(rawUrl, { nowImpl = () => Date.now() } = {}) {
+    const parsed = new URL(String(rawUrl));
+    const params = {};
+    for (const [k, v] of parsed.searchParams.entries()) {
+        params[k] = v;
+    }
+    // Support OAuth implicit/hybrid hash fragment parameters when present (without clobbering query params)
+    if (parsed.hash && parsed.hash.length > 1) {
+        const rawFrag = parsed.hash.slice(1);
+        if (rawFrag.includes('=')) {
+            const fragParams = new URLSearchParams(rawFrag);
+            for (const [k, v] of fragParams.entries()) {
+                if (!(k in params)) params[k] = v;
+            }
+        }
+    }
+    return {
+        url: parsed.href,
+        origin: parsed.origin,
+        pathname: parsed.pathname,
+        code: typeof params.code === 'string' && params.code.length > 0 ? params.code : null,
+        state: typeof params.state === 'string' && params.state.length > 0 ? params.state : null,
+        error: typeof params.error === 'string' && params.error.length > 0 ? params.error : null,
+        errorDescription: typeof params.error_description === 'string' && params.error_description.length > 0
+            ? params.error_description
+            : null,
+        params,
+        capturedAt: new Date(nowImpl()).toISOString()
+    };
+}
+
+async function loadDefaultBrowserSessionEngine() {
+    const candidates = [
+        path.resolve(__runtimeDirname, '..', '..', '..', 'fingerprint', 'src', 'camoufox', 'browser-session-engine.mjs'),
+        path.resolve(__runtimeDirname, '..', '..', 'src', 'camoufox', 'browser-session-engine.mjs'),
+        path.resolve(__runtimeDirname, '..', '..', '..', 'src', 'camoufox', 'browser-session-engine.mjs')
+    ];
+    for (const cand of candidates) {
+        if (!fs.existsSync(cand)) continue;
+        const mod = await import(pathToFileURL(cand).href);
+        if (typeof mod?.createBrowserSessionEngine === 'function') {
+            return mod.createBrowserSessionEngine();
+        }
+    }
+    throw new Error(`Unable to locate L0 browser-session-engine.mjs from ${__runtimeDirname}`);
+}
+
+async function startLoopbackCallbackListeners(ports, captureCallback, onHit, { host = '127.0.0.1' } = {}) {
+    const servers = [];
+    const openSockets = new Set();
+    const seenPorts = new Set();
+
+    for (const rawPort of ports) {
+        const port = Number(rawPort);
+        if (!Number.isInteger(port) || port < 1 || port > 65535 || seenPorts.has(port)) continue;
+        seenPorts.add(port);
+
+        const srv = http.createServer((req, res) => {
+            const reqUrl = `http://${req.headers.host || `${host}:${port}`}${req.url || '/'}`;
+            if (matchCallbackUrl(reqUrl, captureCallback)) {
+                onHit(reqUrl);
+                const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OAuth 回调已捕获</title></head><body style="margin:0;background:#0b0e14;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh"><main style="text-align:center;padding:24px"><h2 style="margin:0 0 8px;color:#4ade80">授权回调已安全捕获</h2><p style="color:#94a3b8;font-size:13px">回调结果已加密回传至业务平台，可等待窗口自动关闭。</p></main></body></html>';
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'no-store'
+                });
+                res.end(html);
+                return;
+            }
+            res.writeHead(204);
+            res.end();
+        });
+        srv.on('connection', (sock) => {
+            openSockets.add(sock);
+            sock.on('error', () => {});
+            sock.once('close', () => openSockets.delete(sock));
+        });
+        srv.on('error', () => {});
+
+        try {
+            await new Promise((resolve, reject) => {
+                srv.once('error', reject);
+                srv.listen(port, host, () => {
+                    srv.removeListener('error', reject);
+                    resolve();
+                });
+            });
+            servers.push(srv);
+        } catch {
+            try { srv.close(); } catch {}
+        }
+    }
+
+    return {
+        servers,
+        async closeAll() {
+            for (const sock of [...openSockets]) {
+                try { sock.destroy(); } catch {}
+            }
+            openSockets.clear();
+            await Promise.allSettled(
+                servers.map((srv) => new Promise((resolve) => {
+                    try { srv.closeAllConnections?.(); } catch {}
+                    srv.close(() => resolve());
+                }))
+            );
+        }
+    };
+}
+
+/**
+ * Real visual Camoufox browser launcher for Cloud BaaS sessions supporting:
+ *   - sessionMode: 'ephemeral' (0o700 tmp profile dir, burned on gracefulStop) | 'persistent'
+ *   - Direct navigation to validated startUrl
+ *   - OAuth callback URL capture (Playwright frame navigation + optional loopback HTTP listener)
+ *   - Optional onPromoteSnapshot hook before ephemeral destruction
+ *   - Strictly graceful browser shutdown (AGENTS.md §5: never SIGKILL active Camoufox)
+ */
+export function createCamoufoxEphemeralLauncher({
+    sessionEngine = null,
+    loadSessionEngineImpl = loadDefaultBrowserSessionEngine,
+    tmpRoot = null,
+    persistentProfilesDir = null,
+    onCallbackCaptured: defaultOnCallback = null,
+    onPromoteSnapshot: defaultOnPromote = null,
+    loopbackHost = '127.0.0.1',
+    nowImpl = () => Date.now()
+} = {}) {
+    return async function launchCamoufoxSession(ctx = {}) {
+        const sessionId = String(ctx.sessionId || crypto.randomUUID()).trim();
+        const sessionMode = ctx.sessionMode === 'persistent' ? 'persistent' : 'ephemeral';
+        const isEphemeral = sessionMode === 'ephemeral';
+        const profileId = String(
+            ctx.profileId || ctx.subjectId || (isEphemeral ? `eph-${sessionId.slice(0, 12)}` : `acct-${sessionId.slice(0, 12)}`)
+        ).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || `eph-${sessionId.slice(0, 12)}`;
+
+        let ephemeralRoot = null;
+        let profilesDir = persistentProfilesDir || ctx.profilesDir || null;
+        if (isEphemeral) {
+            const baseTmp = tmpRoot ? path.resolve(tmpRoot) : os.tmpdir();
+            fs.mkdirSync(baseTmp, { recursive: true });
+            ephemeralRoot = fs.mkdtempSync(path.join(baseTmp, 'cfx-ephemeral-'));
+            fs.chmodSync(ephemeralRoot, 0o700);
+            profilesDir = ephemeralRoot;
+        }
+
+        const captureCallback = ctx.captureCallback && typeof ctx.captureCallback === 'object'
+            ? ctx.captureCallback
+            : null;
+        const onCallback = typeof ctx.onCallbackCaptured === 'function'
+            ? ctx.onCallbackCaptured
+            : defaultOnCallback;
+        const onPromote = typeof ctx.onPromoteSnapshot === 'function'
+            ? ctx.onPromoteSnapshot
+            : defaultOnPromote;
+        const promoteOnClose = Boolean(ctx.promoteOnClose);
+
+        let callbackCaptured = false;
+        const capturedCallbacks = [];
+        const handlePotentialCallbackUrl = (candidateUrl) => {
+            if (!captureCallback || callbackCaptured) return false;
+            if (!matchCallbackUrl(candidateUrl, captureCallback)) return false;
+            callbackCaptured = true;
+            const payload = extractCallbackPayload(candidateUrl, { nowImpl });
+            payload.autoCloseOnCallback = Boolean(captureCallback.autoCloseOnCallback);
+            capturedCallbacks.push(payload);
+            if (typeof onCallback === 'function') {
+                try {
+                    Promise.resolve(onCallback(payload)).catch(() => {});
+                } catch {
+                    // callback handler error must not crash browser runtime
+                }
+            }
+            return true;
+        };
+
+        let loopbackGroup = null;
+        let managed = null;
+
+        try {
+            if (captureCallback && Array.isArray(captureCallback.loopbackPorts) && captureCallback.loopbackPorts.length > 0) {
+                loopbackGroup = await startLoopbackCallbackListeners(
+                    captureCallback.loopbackPorts,
+                    captureCallback,
+                    handlePotentialCallbackUrl,
+                    { host: loopbackHost }
+                );
+            }
+
+            const engine = sessionEngine || await loadSessionEngineImpl();
+            const rawProxy = ctx.proxy ?? ctx.proxyOverride ?? null;
+            const normalizedProxy = normalizeRuntimeProxyForEngine(rawProxy);
+            const preset = ctx.fingerprintPreset && typeof ctx.fingerprintPreset === 'object'
+                ? ctx.fingerprintPreset
+                : (typeof ctx.fingerprintPreset === 'string' && ctx.fingerprintPreset.trim()
+                    ? { presetId: ctx.fingerprintPreset.trim() }
+                    : {});
+
+            const width = Math.max(800, Math.min(3840, Number(ctx.width || preset.width) || 1440));
+            const height = Math.max(600, Math.min(2160, Number(ctx.height || preset.height) || 900));
+
+            const launchSpec = {
+                id: profileId,
+                profileId,
+                key: ctx.subjectId || sessionId,
+                proxy: normalizedProxy,
+                options: {
+                    ...(preset.os ? { os: preset.os } : {}),
+                    ...(preset.country ? { country: preset.country } : {}),
+                    ...(preset.locale ? { locale: preset.locale } : {}),
+                    ...(preset.timezone ? { timezone: preset.timezone } : {}),
+                    ...(preset.presetId ? { presetId: preset.presetId } : {}),
+                    window: [width, height],
+                    ...(ctx.display ? { env: { ...process.env, DISPLAY: ctx.display } } : {})
+                }
+            };
+
+            managed = await engine.launch(launchSpec, {
+                displayMode: ctx.display ? 'headed' : 'xvfb',
+                profilesDir,
+                proxy: normalizedProxy,
+                browserExtensions: Array.isArray(ctx.browserExtensions) ? ctx.browserExtensions : []
+            });
+
+            const playwrightCtx = typeof managed?.getPlaywrightContext === 'function'
+                ? managed.getPlaywrightContext()
+                : null;
+
+            const attachPageCapture = (page) => {
+                if (!page || !captureCallback) return;
+                page.on?.('framenavigated', (frame) => {
+                    try {
+                        const frameUrl = typeof frame?.url === 'function' ? frame.url() : '';
+                        if (frameUrl) handlePotentialCallbackUrl(frameUrl);
+                    } catch {}
+                });
+                page.on?.('request', (req) => {
+                    try {
+                        const reqUrl = typeof req?.url === 'function' ? req.url() : '';
+                        if (reqUrl) handlePotentialCallbackUrl(reqUrl);
+                    } catch {}
+                });
+            };
+
+            if (playwrightCtx) {
+                const existingPages = typeof playwrightCtx.pages === 'function' ? playwrightCtx.pages() : [];
+                for (const p of existingPages) attachPageCapture(p);
+                playwrightCtx.on?.('page', attachPageCapture);
+
+                if (ctx.startUrl) {
+                    const targetPage = existingPages[0]
+                        || (typeof playwrightCtx.newPage === 'function' ? await playwrightCtx.newPage() : null);
+                    if (targetPage) {
+                        attachPageCapture(targetPage);
+                        if (typeof targetPage.goto === 'function') {
+                            await targetPage.goto(ctx.startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+                            const finalUrl = typeof targetPage.url === 'function' ? targetPage.url() : '';
+                            if (finalUrl) handlePotentialCallbackUrl(finalUrl);
+                        }
+                    }
+                }
+            }
+
+            let stopped = false;
+            return {
+                sessionId,
+                profileId: managed?.profileId || profileId,
+                sessionMode,
+                ephemeralRoot,
+                specHash: managed?.specHash || null,
+                exitSummary: redactRuntimeProxySummary(rawProxy),
+                capturedCallbacks,
+                managed,
+                async gracefulStop(reason = 'stopped') {
+                    if (stopped) {
+                        return { stateSaved: false, revision: null, ephemeralDestroyed: isEphemeral, promoted: false };
+                    }
+                    stopped = true;
+                    let stopOut = { stateSaved: false, revision: null };
+                    let promoted = false;
+                    try {
+                        if (loopbackGroup) {
+                            await loopbackGroup.closeAll();
+                            loopbackGroup = null;
+                        }
+                        if (managed && typeof managed.gracefulStop === 'function') {
+                            stopOut = (await managed.gracefulStop(reason)) || stopOut;
+                        }
+                        if (isEphemeral && promoteOnClose && typeof onPromote === 'function' && ephemeralRoot) {
+                            const promRes = await onPromote({
+                                sessionId,
+                                profileId: managed?.profileId || profileId,
+                                profileDir: ephemeralRoot,
+                                reason,
+                                specHash: managed?.specHash || null,
+                                promoteConfig: ctx.promoteOnClose
+                            });
+                            promoted = promRes !== false;
+                            if (promRes && promRes.revision !== undefined) {
+                                stopOut = { ...stopOut, revision: promRes.revision };
+                            }
+                        }
+                    } finally {
+                        if (isEphemeral && ephemeralRoot) {
+                            try {
+                                fs.rmSync(ephemeralRoot, { recursive: true, force: true });
+                            } catch {
+                                // best-effort cleanup
+                            }
+                        }
+                    }
+                    return {
+                        stateSaved: Boolean(stopOut?.stateSaved),
+                        revision: stopOut?.revision ?? null,
+                        ephemeralDestroyed: isEphemeral,
+                        promoted
+                    };
+                }
+            };
+        } catch (err) {
+            if (loopbackGroup) {
+                try { await loopbackGroup.closeAll(); } catch {}
+            }
+            if (managed && typeof managed.gracefulStop === 'function') {
+                try { await managed.gracefulStop('launch_failed'); } catch {}
+            }
+            if (isEphemeral && ephemeralRoot) {
+                try { fs.rmSync(ephemeralRoot, { recursive: true, force: true }); } catch {}
+            }
+            throw err;
+        }
+    };
+}
+
 export function createCloudBrowserRuntime(opts = {}) {
     const defaultAdapter = createLocalStreamNodeAdapter(opts);
     return {
         defaultAdapter,
         createLocalStreamNodeAdapter,
+        createCamoufoxEphemeralLauncher,
+        matchCallbackUrl,
+        extractCallbackPayload,
         allocateDisplaySlot,
         buildLockedOpenboxMenuXml,
         buildLockedOpenboxRcXml,
