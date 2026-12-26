@@ -73,6 +73,18 @@ const GOOGLE_LOGIN_COOKIE_NAMES = new Set([
 const VALID_SCOPE_SET = new Set(ALL_VAULT_SCOPES);
 const VALID_GRANT_PERM_SET = new Set(VAULT_GRANT_PERMS);
 const VALID_GRANT_EXECUTION_MODE_SET = new Set(VAULT_GRANT_EXECUTION_MODES);
+export const VAULT_EXECUTION_POLICIES = Object.freeze(['cloud_only', 'local_sync', 'hybrid']);
+export const VAULT_MIGRATION_FILES = Object.freeze([
+    '001-account-vault.sql',
+    '002-device-identity-and-resource-leases.sql',
+    '003-account-grants-and-cloud-sessions.sql',
+    '004-grant-proxy-overrides.sql',
+    '005-execution-policy-and-tenants.sql'
+]);
+const VALID_EXECUTION_POLICY_SET = new Set(VAULT_EXECUTION_POLICIES);
+const DEFAULT_TENANT_ID = 'default';
+const DEFAULT_PRODUCT_ID = 'platform-studio';
+const DEFAULT_GRANT_PERMS_LEAST_PRIV = Object.freeze(['view', 'launch_cloud']);
 const VALID_WORKSPACE_REVEAL_FIELD_SET = new Set(VAULT_WORKSPACE_REVEAL_FIELDS);
 const VALID_CLOUD_STREAM_STATUS_SET = new Set(['starting', 'running', 'stopping', 'stopped', 'failed']);
 const PROXY_GCM_IV_LEN = 12;
@@ -972,7 +984,11 @@ export function createAccountVaultStore({
     kekRing,
     blobStore,
     nowFn = null,
-    logger = null
+    logger = null,
+    defaultExecutionPolicy = 'cloud_only',
+    defaultTenantId = DEFAULT_TENANT_ID,
+    defaultProductId = DEFAULT_PRODUCT_ID,
+    defaultIncludeRevealCredentials = false
 }) {
     if (!db || typeof db.query !== 'function') {
         throw new Error('createAccountVaultStore requires a db client with query()');
@@ -983,6 +999,32 @@ export function createAccountVaultStore({
     if (!blobStore || typeof blobStore.putBlob !== 'function' || typeof blobStore.getBlob !== 'function') {
         throw new Error('createAccountVaultStore requires blobStore');
     }
+
+    const normalizeExecutionPolicyInput = (raw, fallback = 'cloud_only') => {
+        assertNoNullByte(raw, 'executionPolicy');
+        if (raw === null || raw === undefined || String(raw).trim() === '') return fallback;
+        const clean = String(raw).trim().toLowerCase();
+        if (!VALID_EXECUTION_POLICY_SET.has(clean)) {
+            throw makeError(`Invalid executionPolicy: ${clean}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return clean;
+    };
+
+    const normalizeScopeIdentifier = (raw, fallback, label) => {
+        assertNoNullByte(raw, label);
+        if (raw === null || raw === undefined) return fallback;
+        const clean = String(raw).trim();
+        if (!clean) return fallback;
+        if (clean.length > 128 || !/^[a-zA-Z0-9._:@/-]{1,128}$/.test(clean)) {
+            throw makeError(`Invalid ${label}: ${clean}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return clean;
+    };
+
+    const storeDefaultExecutionPolicy = normalizeExecutionPolicyInput(defaultExecutionPolicy, 'cloud_only');
+    const storeDefaultTenantId = normalizeScopeIdentifier(defaultTenantId, DEFAULT_TENANT_ID, 'tenantId');
+    const storeDefaultProductId = normalizeScopeIdentifier(defaultProductId, DEFAULT_PRODUCT_ID, 'productId');
+    const storeDefaultIncludeReveal = Boolean(defaultIncludeRevealCredentials);
 
     const useDbClock = typeof nowFn !== 'function';
     const clockFn = typeof nowFn === 'function' ? nowFn : () => new Date();
@@ -1100,6 +1142,8 @@ export function createAccountVaultStore({
         let v2Ready = false;
         let v3Ready = false;
         let v4Ready = false;
+        let v5Ready = false;
+        let v5ProbeSupported = true;
         try {
             const probe = await db.query(
                 `SELECT
@@ -1140,21 +1184,52 @@ export function createAccountVaultStore({
                               AND table_name = 'account_grants'
                               AND column_name = 'proxy_override_meta_json'
                         )
-                    ) AS v4_ready`
+                    ) AS v4_ready,
+                    (
+                        EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_schema = 'vault'
+                              AND table_name = 'account_grants'
+                              AND column_name = 'execution_policy'
+                        )
+                        AND EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_schema = 'vault'
+                              AND table_name = 'accounts'
+                              AND column_name = 'tenant_id'
+                        )
+                        AND EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_schema = 'vault'
+                              AND table_name = 'cloud_stream_sessions'
+                              AND column_name = 'tenant_id'
+                        )
+                    ) AS v5_ready`
             );
-            v1Ready = probe.rows[0]?.v1_ready === true;
-            v2Ready = probe.rows[0]?.v2_ready === true;
-            v3Ready = probe.rows[0]?.v3_ready === true;
-            v4Ready = probe.rows[0]?.v4_ready === true;
+            const probeRow = probe.rows[0] || {};
+            v1Ready = probeRow.v1_ready === true;
+            v2Ready = probeRow.v2_ready === true;
+            v3Ready = probeRow.v3_ready === true;
+            v4Ready = probeRow.v4_ready === true;
+            v5ProbeSupported = Object.prototype.hasOwnProperty.call(probeRow, 'v5_ready');
+            v5Ready = v5ProbeSupported ? probeRow.v5_ready === true : true;
         } catch {
             // Fall through to full migration on fresh databases
+            v5ProbeSupported = true;
+            v5Ready = false;
         }
-        if (v1Ready && v2Ready && v3Ready && v4Ready) {
+        if (v1Ready && v2Ready && v3Ready && v4Ready && v5Ready) {
             await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
             await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
             await db.query('SELECT 1 FROM vault.account_grants LIMIT 0');
             await db.query('SELECT proxy_override_meta_json FROM vault.account_grants LIMIT 0');
             await db.query('SELECT 1 FROM vault.cloud_stream_sessions LIMIT 0');
+            if (v5ProbeSupported) {
+                await db.query('SELECT execution_policy, tenant_id, product_id FROM vault.account_grants LIMIT 0');
+            }
             return { ok: true, skippedExisting: true };
         }
         if (!v1Ready) {
@@ -1181,6 +1256,13 @@ export function createAccountVaultStore({
                 'utf8'
             );
             await db.query(sql004);
+        }
+        if (!v5Ready) {
+            const sql005 = fs.readFileSync(
+                new URL('./migrations/005-execution-policy-and-tenants.sql', import.meta.url),
+                'utf8'
+            );
+            await db.query(sql005);
         }
         return { ok: true };
     }
@@ -4424,6 +4506,9 @@ export function createAccountVaultStore({
     }
 
     function mapGrantRow(row) {
+        const rawPolicy = typeof row.execution_policy === 'string'
+            ? row.execution_policy.trim().toLowerCase()
+            : '';
         return {
             id: row.id,
             userId: row.user_id,
@@ -4436,8 +4521,11 @@ export function createAccountVaultStore({
             exitSn: row.exit_sn || null,
             exitCity: row.exit_city || null,
             exitCountry: row.exit_country || null,
-            perms: Array.isArray(row.perms) ? [...row.perms] : [...VAULT_GRANT_PERMS],
+            perms: Array.isArray(row.perms) ? [...row.perms] : [...DEFAULT_GRANT_PERMS_LEAST_PRIV],
             executionMode: row.execution_mode || 'cloud_stream',
+            executionPolicy: VALID_EXECUTION_POLICY_SET.has(rawPolicy) ? rawPolicy : 'hybrid',
+            tenantId: row.tenant_id || DEFAULT_TENANT_ID,
+            productId: row.product_id || DEFAULT_PRODUCT_ID,
             maxSessionMinutes: Number(row.max_session_minutes || DEFAULT_GRANT_MAX_SESSION_MINUTES),
             allowProxyGeoMismatch: Boolean(row.allow_proxy_geo_mismatch),
             proxyOverride: mapSafeProxyOverrideSummary(
@@ -4468,7 +4556,9 @@ export function createAccountVaultStore({
             exitCity: acctRow.exit_city || null,
             exitOrg: acctRow.exit_org || null,
             stage: acctRow.stage || null,
-            cooldownUntil: toIso(acctRow.cooldown_until)
+            cooldownUntil: toIso(acctRow.cooldown_until),
+            tenantId: acctRow.tenant_id || DEFAULT_TENANT_ID,
+            productId: acctRow.product_id || DEFAULT_PRODUCT_ID
         };
     }
 
@@ -4490,7 +4580,9 @@ export function createAccountVaultStore({
                 : Number(row.snapshot_revision_in),
             snapshotRevisionOut: row.snapshot_revision_out === null || row.snapshot_revision_out === undefined
                 ? null
-                : Number(row.snapshot_revision_out)
+                : Number(row.snapshot_revision_out),
+            tenantId: row.tenant_id || DEFAULT_TENANT_ID,
+            productId: row.product_id || DEFAULT_PRODUCT_ID
         };
     }
 
@@ -4498,8 +4590,12 @@ export function createAccountVaultStore({
         userId,
         usernameSnapshot = '',
         accountIds = [],
-        perms = ['view', 'launch_cloud', 'reveal_credentials'],
+        perms = undefined,
         executionMode = 'cloud_stream',
+        executionPolicy = undefined,
+        tenantId = undefined,
+        productId = undefined,
+        allowRevealCredentials = undefined,
         maxSessionMinutes = DEFAULT_GRANT_MAX_SESSION_MINUTES,
         expiresAt = null,
         note = undefined,
@@ -4510,6 +4606,9 @@ export function createAccountVaultStore({
         assertNoNullByte(userId, 'userId');
         assertNoNullByte(usernameSnapshot, 'usernameSnapshot');
         assertNoNullByte(executionMode, 'executionMode');
+        assertNoNullByte(executionPolicy, 'executionPolicy');
+        assertNoNullByte(tenantId, 'tenantId');
+        assertNoNullByte(productId, 'productId');
         assertNoNullByte(note, 'note');
         assertNoNullByte(actor, 'actor');
 
@@ -4534,8 +4633,33 @@ export function createAccountVaultStore({
             rawAccountIds.push(trimmed);
         }
 
-        const rawPerms = perms === null || perms === undefined
+        const hasExplicitExecutionPolicy = executionPolicy !== undefined
+            && executionPolicy !== null
+            && String(executionPolicy).trim() !== '';
+        const explicitExecutionPolicy = hasExplicitExecutionPolicy
+            ? normalizeExecutionPolicyInput(executionPolicy)
+            : null;
+        const hasExplicitTenantId = tenantId !== undefined
+            && tenantId !== null
+            && String(tenantId).trim() !== '';
+        const explicitTenantId = hasExplicitTenantId
+            ? normalizeScopeIdentifier(tenantId, storeDefaultTenantId, 'tenantId')
+            : null;
+        const hasExplicitProductId = productId !== undefined
+            && productId !== null
+            && String(productId).trim() !== '';
+        const explicitProductId = hasExplicitProductId
+            ? normalizeScopeIdentifier(productId, storeDefaultProductId, 'productId')
+            : null;
+
+        const includeRevealByDefault = allowRevealCredentials !== undefined
+            ? Boolean(allowRevealCredentials)
+            : storeDefaultIncludeReveal;
+        const defaultPerms = includeRevealByDefault
             ? ['view', 'launch_cloud', 'reveal_credentials']
+            : [...DEFAULT_GRANT_PERMS_LEAST_PRIV];
+        const rawPerms = perms === null || perms === undefined
+            ? defaultPerms
             : perms;
         if (!Array.isArray(rawPerms)) {
             throw makeError('perms must be an array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
@@ -4609,6 +4733,17 @@ export function createAccountVaultStore({
                     [cleanUserId, acct.id]
                 );
 
+                const effectiveExecutionPolicy = explicitExecutionPolicy
+                    || (VALID_EXECUTION_POLICY_SET.has(existingRows[0]?.execution_policy)
+                        ? existingRows[0].execution_policy
+                        : storeDefaultExecutionPolicy);
+                const effectiveTenantId = explicitTenantId
+                    || existingRows[0]?.tenant_id
+                    || storeDefaultTenantId;
+                const effectiveProductId = explicitProductId
+                    || existingRows[0]?.product_id
+                    || storeDefaultProductId;
+
                 let grantRow;
                 if (existingRows[0]) {
                     const effectiveNote = hasExplicitNote ? cleanNote : (existingRows[0].note ?? null);
@@ -4622,7 +4757,10 @@ export function createAccountVaultStore({
                              note = $7,
                              granted_by = $8,
                              updated_at = $9::timestamptz,
-                             allow_proxy_geo_mismatch = $10
+                             allow_proxy_geo_mismatch = $10,
+                             execution_policy = $11,
+                             tenant_id = $12,
+                             product_id = $13
                          WHERE id = $1::uuid
                          RETURNING *`,
                         [
@@ -4635,7 +4773,10 @@ export function createAccountVaultStore({
                             effectiveNote,
                             cleanActor,
                             nowIso,
-                            allowGeoMismatch
+                            allowGeoMismatch,
+                            effectiveExecutionPolicy,
+                            effectiveTenantId,
+                            effectiveProductId
                         ]
                     );
                     grantRow = updatedRows[0];
@@ -4645,11 +4786,11 @@ export function createAccountVaultStore({
                         `INSERT INTO vault.account_grants (
                             id, user_id, username_snapshot, account_id, perms, execution_mode,
                             max_session_minutes, expires_at, granted_by, note, created_at, updated_at,
-                            allow_proxy_geo_mismatch
+                            allow_proxy_geo_mismatch, execution_policy, tenant_id, product_id
                         ) VALUES (
                             $1::uuid, $2, $3, $4::uuid, $5::text[], $6,
                             $7, $8::timestamptz, $9, $10, $11::timestamptz, $11::timestamptz,
-                            $12
+                            $12, $13, $14, $15
                         )
                         RETURNING *`,
                         [
@@ -4664,7 +4805,10 @@ export function createAccountVaultStore({
                             cleanActor,
                             cleanNote,
                             nowIso,
-                            allowGeoMismatch
+                            allowGeoMismatch,
+                            effectiveExecutionPolicy,
+                            effectiveTenantId,
+                            effectiveProductId
                         ]
                     );
                     grantRow = insertedRows[0];
@@ -4684,6 +4828,9 @@ export function createAccountVaultStore({
                         usernameSnapshot: cleanUsernameSnapshot,
                         perms: normalizedPerms,
                         executionMode: cleanExecutionMode,
+                        executionPolicy: effectiveExecutionPolicy,
+                        tenantId: effectiveTenantId,
+                        productId: effectiveProductId,
                         maxSessionMinutes: rawMinutes,
                         allowProxyGeoMismatch: allowGeoMismatch,
                         expiresAt: parsedExpiresIso
@@ -4700,6 +4847,9 @@ export function createAccountVaultStore({
 
                 out.push(mapGrantRow({
                     ...grantRow,
+                    execution_policy: grantRow.execution_policy ?? effectiveExecutionPolicy,
+                    tenant_id: grantRow.tenant_id ?? effectiveTenantId,
+                    product_id: grantRow.product_id ?? effectiveProductId,
                     email: acct.email,
                     acct_id: acct.acct_id,
                     stage: acct.stage,
@@ -4719,11 +4869,17 @@ export function createAccountVaultStore({
     async function listAccountGrants({
         userId = null,
         accountId = null,
+        tenantId = null,
+        productId = null,
+        executionPolicy = null,
         includeRevoked = false,
         limit = 500
     } = {}) {
         assertNoNullByte(userId, 'userId');
         assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(tenantId, 'tenantId');
+        assertNoNullByte(productId, 'productId');
+        assertNoNullByte(executionPolicy, 'executionPolicy');
         const safeLimit = Math.max(1, Math.min(2000, Number(limit) || 500));
 
         const conditions = [];
@@ -4748,12 +4904,25 @@ export function createAccountVaultStore({
                 conditions.push(`g.account_id = $${params.length}::uuid`);
             }
         }
+        if (tenantId !== null && tenantId !== undefined && String(tenantId).trim() !== '') {
+            params.push(normalizeScopeIdentifier(tenantId, storeDefaultTenantId, 'tenantId'));
+            conditions.push(`g.tenant_id = $${params.length}`);
+        }
+        if (productId !== null && productId !== undefined && String(productId).trim() !== '') {
+            params.push(normalizeScopeIdentifier(productId, storeDefaultProductId, 'productId'));
+            conditions.push(`g.product_id = $${params.length}`);
+        }
+        if (executionPolicy !== null && executionPolicy !== undefined && String(executionPolicy).trim() !== '') {
+            params.push(normalizeExecutionPolicyInput(executionPolicy));
+            conditions.push(`g.execution_policy = $${params.length}`);
+        }
 
         params.push(safeLimit);
         const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
         const { rows } = await db.query(
             `SELECT
                 g.id, g.user_id, g.username_snapshot, g.account_id, g.perms, g.execution_mode,
+                g.execution_policy, g.tenant_id, g.product_id,
                 g.max_session_minutes, g.expires_at, g.revoked_at, g.revoked_by, g.granted_by,
                 g.note, g.created_at, g.updated_at,
                 g.allow_proxy_geo_mismatch, g.proxy_override_meta_json,
@@ -4783,6 +4952,7 @@ export function createAccountVaultStore({
         const { rows } = await db.query(
             `SELECT
                 g.id, g.user_id, g.username_snapshot, g.account_id, g.perms, g.execution_mode,
+                g.execution_policy, g.tenant_id, g.product_id,
                 g.max_session_minutes, g.expires_at, g.revoked_at, g.revoked_by, g.granted_by,
                 g.note, g.created_at, g.updated_at,
                 g.allow_proxy_geo_mismatch, g.proxy_override_meta_json,
@@ -4976,7 +5146,10 @@ export function createAccountVaultStore({
                 code: VAULT_ERROR_CODES.GRANT_EXPIRED,
                 reason: 'expired',
                 grant,
-                account
+                account,
+                executionPolicy: grant.executionPolicy,
+                tenantId: grant.tenantId,
+                productId: grant.productId
             };
         }
 
@@ -4987,7 +5160,10 @@ export function createAccountVaultStore({
                 code: VAULT_ERROR_CODES.GRANT_FORBIDDEN,
                 reason: 'missing_perm',
                 grant,
-                account
+                account,
+                executionPolicy: grant.executionPolicy,
+                tenantId: grant.tenantId,
+                productId: grant.productId
             };
         }
 
@@ -4996,7 +5172,10 @@ export function createAccountVaultStore({
             code: null,
             reason: null,
             grant,
-            account
+            account,
+            executionPolicy: grant.executionPolicy,
+            tenantId: grant.tenantId,
+            productId: grant.productId
         };
     }
 
@@ -5020,6 +5199,9 @@ export function createAccountVaultStore({
                 g.account_id,
                 g.perms,
                 g.execution_mode,
+                g.execution_policy,
+                g.tenant_id,
+                g.product_id,
                 g.max_session_minutes,
                 g.expires_at AS grant_expires_at,
                 g.note AS grant_note,
@@ -5224,7 +5406,12 @@ export function createAccountVaultStore({
                     row.proxy_override_updated_by
                 ),
                 executionMode: row.execution_mode || 'cloud_stream',
-                perms: Array.isArray(row.perms) ? [...row.perms] : [...VAULT_GRANT_PERMS],
+                executionPolicy: VALID_EXECUTION_POLICY_SET.has(String(row.execution_policy || '').trim().toLowerCase())
+                    ? String(row.execution_policy).trim().toLowerCase()
+                    : 'hybrid',
+                tenantId: row.tenant_id || DEFAULT_TENANT_ID,
+                productId: row.product_id || DEFAULT_PRODUCT_ID,
+                perms: Array.isArray(row.perms) ? [...row.perms] : [...DEFAULT_GRANT_PERMS_LEAST_PRIV],
                 maxSessionMinutes: Number(row.max_session_minutes || DEFAULT_GRANT_MAX_SESSION_MINUTES),
                 grantExpiresAt: toIso(row.grant_expires_at),
                 grantNote: row.grant_note ?? null,
@@ -6098,13 +6285,17 @@ export function createAccountVaultStore({
         username = '',
         displayNum,
         leaseFencingToken,
-        snapshotRevisionIn = null
+        snapshotRevisionIn = null,
+        tenantId = undefined,
+        productId = undefined
     } = {}) {
         assertNoNullByte(sessionId, 'sessionId');
         assertNoNullByte(accountId, 'accountId');
         assertNoNullByte(deviceId, 'deviceId');
         assertNoNullByte(userId, 'userId');
         assertNoNullByte(username, 'username');
+        assertNoNullByte(tenantId, 'tenantId');
+        assertNoNullByte(productId, 'productId');
 
         const cleanSessionId = sessionId ? String(sessionId).trim() : crypto.randomUUID();
         if (!UUID_RE.test(cleanSessionId)) {
@@ -6153,14 +6344,18 @@ export function createAccountVaultStore({
             }
         }
 
+        const cleanTenantId = normalizeScopeIdentifier(tenantId, storeDefaultTenantId, 'tenantId');
+        const cleanProductId = normalizeScopeIdentifier(productId, storeDefaultProductId, 'productId');
         const nowIso = (await resolveTxNow(db)).toISOString();
         const { rows } = await db.query(
             `INSERT INTO vault.cloud_stream_sessions (
                 session_id, account_id, device_id, user_id, username, display_num,
-                lease_fencing_token, status, started_at, snapshot_revision_in
+                lease_fencing_token, status, started_at, snapshot_revision_in,
+                tenant_id, product_id
             ) VALUES (
                 $1::uuid, $2::uuid, $3, $4, $5, $6,
-                $7, 'starting', $8::timestamptz, $9
+                $7, 'starting', $8::timestamptz, $9,
+                $10, $11
             )
             RETURNING *`,
             [
@@ -6172,10 +6367,16 @@ export function createAccountVaultStore({
                 numDisplay,
                 numFencing,
                 nowIso,
-                revIn
+                revIn,
+                cleanTenantId,
+                cleanProductId
             ]
         );
-        return mapCloudStreamSessionRow(rows[0]);
+        return mapCloudStreamSessionRow({
+            ...rows[0],
+            tenant_id: rows[0]?.tenant_id ?? cleanTenantId,
+            product_id: rows[0]?.product_id ?? cleanProductId
+        });
     }
 
     async function updateCloudStreamSession({
@@ -6712,6 +6913,7 @@ export function createAccountVaultStore({
         listAuditLogs,
         listPhoneUsage,
         grantAccounts,
+        grantAccountAccess: grantAccounts,
         listAccountGrants,
         getAccountGrantById,
         revokeAccountGrant,

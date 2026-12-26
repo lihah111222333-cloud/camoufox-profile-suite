@@ -2,11 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 const root = fs.realpathSync.native(process.cwd());
 const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
 const openApiPath = 'docs/openapi-default.json';
-const blockedReleaseTag = 'v1.0.0';
+export const BLOCKED_RELEASE_TAG = 'v1.0.0';
+const blockedReleaseTag = BLOCKED_RELEASE_TAG;
+export const CORE_RELEASE_TAG_RE = /^core-v(\d+\.\d+\.\d{2,})$/;
+export const PRODUCT_RELEASE_TAG_RE = /^([a-z0-9-]+)-v(\d+\.\d+\.\d+)$/;
 const captureMetadata = ['traffic.ndjson', 'attribution-index.json'];
 const requiredDesktopRuntimeModules = [
     'fingerprint/desktop/telemetry.mjs',
@@ -205,7 +209,101 @@ function checkSourceTree(stores, commit) {
     }
 }
 
-async function checkReleaseTag(tag, expectedCommit) {
+export function parseReleaseTag(tag) {
+    const text = String(tag || '').trim();
+    if (!text) {
+        return { kind: 'empty', tag: '' };
+    }
+    if (text === blockedReleaseTag) {
+        return { kind: 'blocked', tag: text };
+    }
+    if (text.startsWith('core-v')) {
+        const coreMatch = CORE_RELEASE_TAG_RE.exec(text);
+        if (!coreMatch) {
+            return { kind: 'invalid-core', tag: text };
+        }
+        return { kind: 'core', tag: text, version: coreMatch[1] };
+    }
+    const productMatch = PRODUCT_RELEASE_TAG_RE.exec(text);
+    if (productMatch) {
+        return {
+            kind: 'product',
+            tag: text,
+            productId: productMatch[1],
+            version: productMatch[2]
+        };
+    }
+    return { kind: 'legacy', tag: text };
+}
+
+export function validateReleaseTagMetadata(tag, { readFile }) {
+    const parsed = parseReleaseTag(tag);
+    if (parsed.kind === 'blocked') {
+        throw new Error(`${blockedReleaseTag} retains historical OpenAPI example data. Choose a new version and tag. See GITHUB_SETUP.md.`);
+    }
+    if (parsed.kind === 'empty') {
+        throw new Error('Provide an existing local release tag.');
+    }
+    if (parsed.kind === 'invalid-core') {
+        throw new Error(`Invalid core release tag "${parsed.tag}" (expected core-vMAJOR.MINOR.PP, e.g. core-v1.0.192).`);
+    }
+
+    if (parsed.kind === 'core') {
+        const rawVersion = readFile('VERSION');
+        const expectedVersion = typeof rawVersion === 'string' ? rawVersion.trim() : '';
+        if (!expectedVersion || !/^\d+\.\d+\.\d{2,}$/.test(expectedVersion)) {
+            throw new Error('The release commit must contain a valid VERSION file for a core-v* tag.');
+        }
+        const expectedTag = `core-v${expectedVersion}`;
+        if (parsed.tag !== expectedTag) {
+            throw new Error(`Core release tag must be ${expectedTag} (got ${parsed.tag}).`);
+        }
+        return { kind: 'core', tag: parsed.tag, version: expectedVersion };
+    }
+
+    if (parsed.kind === 'product') {
+        const manifestRel = `products/${parsed.productId}/product.manifest.json`;
+        const rawManifest = readFile(manifestRel);
+        if (typeof rawManifest !== 'string' || !rawManifest.trim()) {
+            throw new Error(`Missing product manifest ${manifestRel} for release tag ${parsed.tag}.`);
+        }
+        let manifest;
+        try {
+            manifest = JSON.parse(rawManifest);
+        } catch {
+            throw new Error(`Invalid JSON in product manifest ${manifestRel} for release tag ${parsed.tag}.`);
+        }
+        if (manifest?.id && manifest.id !== parsed.productId) {
+            throw new Error(`Product manifest ${manifestRel} declares id "${manifest.id}", expected "${parsed.productId}".`);
+        }
+        const expectedVersion = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+        if (!expectedVersion || !/^\d+\.\d+\.\d+$/.test(expectedVersion)) {
+            throw new Error(`Product manifest ${manifestRel} must contain a valid semver version.`);
+        }
+        const expectedTag = `${parsed.productId}-v${expectedVersion}`;
+        if (parsed.tag !== expectedTag) {
+            throw new Error(`Product release tag must be ${expectedTag} (got ${parsed.tag}).`);
+        }
+        return { kind: 'product', tag: parsed.tag, productId: parsed.productId, version: expectedVersion };
+    }
+
+    // Legacy `v${rootPkg.version}` format
+    let version;
+    try {
+        const rawPkg = readFile('package.json');
+        if (typeof rawPkg !== 'string') throw new Error('missing');
+        ({ version } = JSON.parse(rawPkg));
+    } catch {
+        throw new Error('The release commit must contain a valid package.json.');
+    }
+    const expectedTag = `v${version}`;
+    if (parsed.tag !== expectedTag) {
+        throw new Error(`Release tag must be ${expectedTag}.`);
+    }
+    return { kind: 'legacy', tag: parsed.tag, version };
+}
+
+export async function checkReleaseTag(tag, expectedCommit) {
     if (tag === blockedReleaseTag) {
         throw new Error(`${blockedReleaseTag} retains historical OpenAPI example data. Choose a new version and tag. See GITHUB_SETUP.md.`);
     }
@@ -217,14 +315,14 @@ async function checkReleaseTag(tag, expectedCommit) {
         throw new Error('The release tag does not point to the expected commit.');
     }
 
-    let version;
-    try {
-        ({ version } = JSON.parse(git(['cat-file', 'blob', `${commit}:package.json`])));
-    } catch {
-        throw new Error('The release commit must contain a valid package.json.');
-    }
-    const expectedTag = `v${version}`;
-    if (tag !== expectedTag) throw new Error(`Release tag must be ${expectedTag}.`);
+    const readCommitFile = (relPath) => {
+        try {
+            return git(['cat-file', 'blob', `${commit}:${relPath}`]);
+        } catch {
+            return null;
+        }
+    };
+    validateReleaseTagMetadata(tag, { readFile: readCommitFile });
 
     checkSourceTree(await storagePaths(), commit);
     console.log(tagObject);
@@ -346,38 +444,49 @@ function checkPackReport() {
     console.log(filename);
 }
 
-try {
-    switch (process.argv[2]) {
-        case 'stage': {
-            const stores = await storagePaths();
-            checkGitFiles(stores, true);
-            checkGitFiles(stores, false);
-            git(['add', '--', '.', ...stores.map((directory) => `:(top,literal,exclude)${directory}`)], { showOutput: true });
-            checkGitFiles(stores, true);
-            break;
-        }
-        case 'index':
-            checkGitFiles(await storagePaths(), true);
-            break;
-        case 'source':
-            checkSourceTree(await storagePaths(), resolveCommit(process.argv[3] ?? 'HEAD'));
-            break;
-        case 'history':
-            checkInitialPushHistory(await storagePaths(), process.argv[3]);
-            break;
-        case 'pack':
-            checkPackage(await storagePaths());
-            break;
-        case 'archive':
-            checkPackReport();
-            break;
-        case 'tag':
-            await checkReleaseTag(process.argv[3], process.argv[4]);
-            break;
-        default:
-            throw new Error('Use stage, index, source, history, pack, archive or tag to check files before distribution.');
+const __filename = fileURLToPath(import.meta.url);
+const isMain = Boolean(process.argv[1]) && (() => {
+    try {
+        return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);
+    } catch {
+        return path.resolve(process.argv[1]) === __filename;
     }
-} catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
+})();
+
+if (isMain) {
+    try {
+        switch (process.argv[2]) {
+            case 'stage': {
+                const stores = await storagePaths();
+                checkGitFiles(stores, true);
+                checkGitFiles(stores, false);
+                git(['add', '--', '.', ...stores.map((directory) => `:(top,literal,exclude)${directory}`)], { showOutput: true });
+                checkGitFiles(stores, true);
+                break;
+            }
+            case 'index':
+                checkGitFiles(await storagePaths(), true);
+                break;
+            case 'source':
+                checkSourceTree(await storagePaths(), resolveCommit(process.argv[3] ?? 'HEAD'));
+                break;
+            case 'history':
+                checkInitialPushHistory(await storagePaths(), process.argv[3]);
+                break;
+            case 'pack':
+                checkPackage(await storagePaths());
+                break;
+            case 'archive':
+                checkPackReport();
+                break;
+            case 'tag':
+                await checkReleaseTag(process.argv[3], process.argv[4]);
+                break;
+            default:
+                throw new Error('Use stage, index, source, history, pack, archive or tag to check files before distribution.');
+        }
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
 }

@@ -294,6 +294,70 @@ export function signMacosApp(appPath, {
     };
 }
 
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const DMG_VERSION_START_RE = /^\d+\.\d+\.\d+(?:[_\-.]|\.dmg$)/;
+
+/**
+ * Compute the stale-DMG prefix (everything before the version token, preserving product name + target tag)
+ * so pruning older DMGs only deletes previous versions of the SAME product and SAME target.
+ *
+ * Examples:
+ *   ('Camoufox Studio_tp5_1.1.94_aarch64.dmg', 'Camoufox Studio', '1.1.94')  -> 'Camoufox Studio_tp5_'
+ *   ('Camoufox Studio-tp5_1.1.94_aarch64.dmg', 'Camoufox Studio', '1.1.94')  -> 'Camoufox Studio-tp5_'
+ *   ('Camoufox Studio_vpn1_1.1.94_aarch64.dmg', 'Camoufox Studio', '1.1.94') -> 'Camoufox Studio_vpn1_'
+ *   ('Camoufox Studio_1.1.94_aarch64.dmg', 'Camoufox Studio', '1.1.94')      -> 'Camoufox Studio_'
+ */
+export function computeStaleDmgPrefix(outDmgBasename, productName, version) {
+    const base = path.basename(String(outDmgBasename || '').trim());
+    const ver = version ? String(version).trim() : '';
+    if (base && ver) {
+        const exactRe = new RegExp(`^(.+[_\\-])${escapeRegExp(ver)}(?:[_\\-.]|\\.dmg$)`);
+        const exactMatch = exactRe.exec(base);
+        if (exactMatch) {
+            return exactMatch[1];
+        }
+    }
+    if (base) {
+        const semverMatch = /^(.+[_\-])\d+\.\d+\.\d+(?:[_\-.]|\.dmg$)/.exec(base);
+        if (semverMatch) {
+            return semverMatch[1];
+        }
+    }
+    const fallbackProduct = String(productName || '').trim();
+    return fallbackProduct ? `${fallbackProduct}_` : '';
+}
+
+export function isStaleDmgCandidate(entryBasename, outDmgBasename, { productName = '', version = '' } = {}) {
+    const entry = path.basename(String(entryBasename || '').trim());
+    const outBase = path.basename(String(outDmgBasename || '').trim());
+    if (!entry.endsWith('.dmg') || entry === outBase) return false;
+    const prefix = computeStaleDmgPrefix(outBase, productName, version);
+    if (!prefix || !entry.startsWith(prefix)) return false;
+    // Require the segment right after prefix to begin with a version so untagged
+    // `Camoufox Studio_` never matches target-tagged `Camoufox Studio_tp5_1.1.94_...`.
+    const remainder = entry.slice(prefix.length);
+    return DMG_VERSION_START_RE.test(remainder);
+}
+
+export function pruneStaleDmgs(dmgDir, outDmgPath, { productName = '', version = '' } = {}) {
+    const resolvedOut = path.resolve(outDmgPath);
+    const outBase = path.basename(resolvedOut);
+    const removed = [];
+    if (!dmgDir || !fs.existsSync(dmgDir)) return removed;
+    for (const entry of fs.readdirSync(dmgDir)) {
+        if (!isStaleDmgCandidate(entry, outBase, { productName, version })) continue;
+        const candidate = path.join(dmgDir, entry);
+        if (path.resolve(candidate) !== resolvedOut) {
+            fs.rmSync(candidate, { force: true });
+            removed.push(entry);
+        }
+    }
+    return removed;
+}
+
 export function createMacosDmg(appPath, { dmgPath = null, volName = null, quiet = false } = {}) {
     if (process.platform !== 'darwin') {
         return { skipped: true };
@@ -325,17 +389,9 @@ export function createMacosDmg(appPath, { dmgPath = null, volName = null, quiet 
         fs.symlinkSync('/Applications', path.join(stagingDir, 'Applications'));
 
         try { fs.rmSync(outDmg, { force: true }); } catch { /* ignore */ }
-        // Prune older versioned DMGs for the same product inside Cargo's bundle/dmg dir so builds don't accumulate bloat
-        const sameProductPrefix = `${productName}_`;
+        // Prune older versioned DMGs for the same product AND same target tag inside the target dmg dir
         try {
-            for (const entry of fs.readdirSync(dmgDir)) {
-                if (entry.endsWith('.dmg') && entry.startsWith(sameProductPrefix)) {
-                    const candidate = path.join(dmgDir, entry);
-                    if (path.resolve(candidate) !== outDmg) {
-                        fs.rmSync(candidate, { force: true });
-                    }
-                }
-            }
+            pruneStaleDmgs(path.dirname(outDmg), outDmg, { productName, version });
         } catch { /* best-effort cleanup */ }
         if (!quiet) {
             console.log(`[sign-macos-app] Packaging signed DMG -> ${outDmg}...`);
@@ -394,7 +450,14 @@ function parseCliArgs(argv) {
     return opts;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const __filename = fileURLToPath(import.meta.url);
+const isMain = Boolean(process.argv[1]) && (() => {
+    try {
+        return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);
+    } catch {
+        return path.resolve(process.argv[1]) === __filename;
+    }
+})();
 if (isMain) {
     const opts = parseCliArgs(process.argv.slice(2));
     try {

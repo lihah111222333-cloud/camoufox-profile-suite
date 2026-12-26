@@ -1,0 +1,106 @@
+{
+  "schema": 1,
+  "id": "cloud-baas",
+  "displayName": "Camoufox Cloud BaaS",
+  "description": "Public knock-free Cloud Browser-as-a-Service gateway for external platforms via S2S API and embeddable viewer.",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "cloud-bundle"
+  ],
+  "executionPolicy": "cloud_only",
+  "networkAccess": "public_domain_https",
+  "extensions": [],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": true,
+    "localProfiles": false,
+    "cloudSyncProfiles": false,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": false,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": false,
+    "netdSidecar": false
+  },
+  "cloud": {
+    "productEnvId": "cloud-baas",
+    "mode": "public_baas",
+    "enableS2sEmbedApi": true,
+    "allowKnockFreePublicAccess": true,
+    "allowedFrameAncestors": [],
+    "defaultClipboardMode": "both",
+    "forceWatermark": false,
+    "mountAdminRoutes": false,
+    "mountLocalSyncRoutes": false,
+    "allowRawSecretReveal": false
+  },
+  "desktop": null,
+  "frontend": {
+    "mode": "web-only",
+    "entry": "src/entries/cloud-baas.tsx",
+    "outDir": "dist-profiles/cloud-baas",
+    "tauriAliasShim": "src/platform/web-shim.ts",
+    "i18nPacks": [
+      "core"
+    ],
+    "forbiddenImportPatterns": [
+      "@tauri-apps/",
+      "/src/components/AdminGateLogin",
+      "/src/components/Users",
+      "/src/components/LocalBrowsing",
+      "/src/components/AccountsView",
+      "/src/components/donut/SuiteLabView",
+      "/src/components/donut/ApiCliView"
+    ]
+  },
+  "packaging": {
+    "cloudEntry": "ops/cloud-server/baas-gateway.mjs",
+    "include": [
+      "ops/cloud-server/core/**",
+      "ops/cloud-server/baas-gateway.mjs",
+      "ops/cloud-server/public/viewer.html",
+      "ops/cloud-server/public/novnc/**",
+      "fingerprint/src/camoufox/**",
+      "fingerprint/src/transport/**",
+      "fingerprint/src/utils/**",
+      "fingerprint/shared/**",
+      "fingerprint/desktop/dist-profiles/cloud-baas/**"
+    ],
+    "exclude": [
+      "fingerprint/desktop/*.mjs",
+      "fingerprint/desktop/src-tauri/**",
+      "ops/cloud-server/data/**",
+      "farm/**",
+      "biz/**",
+      "extensions/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [
+      "__TAURI__",
+      "@tauri-apps",
+      "127.0.0.1:17420",
+      "Camoufox.app",
+      "AdminGateLogin",
+      "/api/admin/users",
+      "/api/admin/update/upload",
+      "farm/core"
+    ],
+    "forbiddenArchiveGlobs": [
+      "fingerprint/desktop/*.mjs",
+      "**/src-tauri/**",
+      "**/farm/**",
+      "**/biz/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "disabledRouteProbes": [
+      "/api/admin/users",
+      "/api/admin/update/upload",
+      "/api/sync/pull-profile",
+      "/api/workspaces/accounts/probe/local/pull",
+      "/api/v1/accounts/probe/reveal"
+    ]
+  }
+}

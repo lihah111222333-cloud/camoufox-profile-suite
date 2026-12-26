@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "id": "promo-cloud",
+  "displayName": "Camoufox Promo Cloud",
+  "description": "Knock-free pure cloud browser product for field promotion channels with forced watermark and restricted clipboard.",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "cloud-bundle"
+  ],
+  "executionPolicy": "cloud_only",
+  "networkAccess": "public_domain_https",
+  "extensions": [
+    "promo-channel"
+  ],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": true,
+    "localProfiles": false,
+    "cloudSyncProfiles": false,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": false,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": false,
+    "netdSidecar": false
+  },
+  "cloud": {
+    "productEnvId": "promo-cloud",
+    "mode": "public_baas",
+    "enableS2sEmbedApi": true,
+    "allowKnockFreePublicAccess": true,
+    "allowedFrameAncestors": [],
+    "defaultClipboardMode": "to_remote_only",
+    "forceWatermark": true,
+    "mountAdminRoutes": false,
+    "mountLocalSyncRoutes": false,
+    "allowRawSecretReveal": false
+  },
+  "desktop": null,
+  "frontend": {
+    "mode": "web-only",
+    "entry": "src/entries/promo-cloud.tsx",
+    "outDir": "dist-profiles/promo-cloud",
+    "tauriAliasShim": "src/platform/web-shim.ts",
+    "i18nPacks": [
+      "core",
+      "promo"
+    ],
+    "forbiddenImportPatterns": [
+      "@tauri-apps/",
+      "/src/components/AdminGateLogin",
+      "/src/components/Users",
+      "/src/components/LocalBrowsing",
+      "/src/components/donut/SuiteLabView",
+      "/src/components/donut/ApiCliView"
+    ]
+  },
+  "packaging": {
+    "cloudEntry": "ops/cloud-server/promo-gateway.mjs",
+    "include": [
+      "ops/cloud-server/core/**",
+      "ops/cloud-server/promo-gateway.mjs",
+      "ops/cloud-server/public/viewer.html",
+      "ops/cloud-server/public/novnc/**",
+      "extensions/promo-channel/**",
+      "fingerprint/src/camoufox/**",
+      "fingerprint/src/transport/**",
+      "fingerprint/src/utils/**",
+      "fingerprint/shared/**",
+      "fingerprint/desktop/dist-profiles/promo-cloud/**"
+    ],
+    "exclude": [
+      "fingerprint/desktop/*.mjs",
+      "fingerprint/desktop/src-tauri/**",
+      "ops/cloud-server/data/**",
+      "farm/**",
+      "biz/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [
+      "__TAURI__",
+      "@tauri-apps",
+      "127.0.0.1:17420",
+      "Camoufox.app",
+      "AdminGateLogin",
+      "/api/admin/users",
+      "/api/admin/update/upload",
+      "farm/core"
+    ],
+    "forbiddenArchiveGlobs": [
+      "fingerprint/desktop/*.mjs",
+      "**/src-tauri/**",
+      "**/farm/**",
+      "**/biz/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "disabledRouteProbes": [
+      "/api/admin/users",
+      "/api/admin/update/upload",
+      "/api/sync/pull-profile",
+      "/api/workspaces/accounts/probe/local/pull",
+      "/api/v1/accounts/probe/reveal"
+    ]
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "id": "pool-worker",
+  "displayName": "Camoufox Pool Worker SDK",
+  "description": "Headless browser automation SDK and CLI package for account pool workers (zero UI, zero Tauri, zero cloud gateway).",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "npm-sdk"
+  ],
+  "executionPolicy": "headless_worker",
+  "networkAccess": "internal_sdk",
+  "extensions": [
+    "google-antigravity",
+    "phone-edge-transport"
+  ],
+  "features": {
+    "cloudStreamViewer": false,
+    "s2sEmbedApi": false,
+    "localProfiles": true,
+    "cloudSyncProfiles": false,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": true,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": true,
+    "netdSidecar": true
+  },
+  "cloud": null,
+  "desktop": null,
+  "frontend": null,
+  "packaging": {
+    "runtimeEntry": "fingerprint/src/camoufox/index.mjs",
+    "include": [
+      "fingerprint/src/camoufox/**",
+      "fingerprint/src/transport/**",
+      "fingerprint/src/utils/**",
+      "fingerprint/shared/**",
+      "extensions/google-antigravity/**",
+      "extensions/phone-edge-transport/**"
+    ],
+    "exclude": [
+      "fingerprint/desktop/**",
+      "ops/cloud-server/**",
+      "biz/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [],
+    "forbiddenArchiveGlobs": [
+      "**/src-tauri/**",
+      "**/desktop/src/**",
+      "**/cloud-server/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "disabledRouteProbes": []
+  }
+}

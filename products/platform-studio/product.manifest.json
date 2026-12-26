@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "id": "platform-studio",
+  "displayName": "Camoufox Studio",
+  "description": "Internal full-featured administrator desktop suite and knock-protected cloud gateway.",
+  "version": "1.1.95",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "macos-dmg",
+    "windows-nsis",
+    "cloud-bundle"
+  ],
+  "executionPolicy": "hybrid",
+  "networkAccess": "internal_knock",
+  "extensions": [
+    "google-antigravity",
+    "account-vault",
+    "phone-edge-transport"
+  ],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": false,
+    "localProfiles": true,
+    "cloudSyncProfiles": true,
+    "adminConsole": true,
+    "accountVaultAdmin": true,
+    "farmAutomation": true,
+    "rawSecretReveal": true,
+    "localCamoufoxEngine": true,
+    "netdSidecar": true
+  },
+  "cloud": {
+    "productEnvId": "platform-studio",
+    "mode": "internal_knock",
+    "enableS2sEmbedApi": false,
+    "allowKnockFreePublicAccess": false,
+    "allowedFrameAncestors": [],
+    "defaultClipboardMode": "both",
+    "forceWatermark": false,
+    "mountAdminRoutes": true,
+    "mountLocalSyncRoutes": true,
+    "allowRawSecretReveal": true
+  },
+  "desktop": {
+    "productName": "Camoufox Studio",
+    "identifier": "dev.camoufox.studio",
+    "edition": "admin",
+    "tauriBaseConfig": "fingerprint/desktop/src-tauri/tauri.conf.json",
+    "tauriOverlay": "products/platform-studio/tauri.overlay.json",
+    "tauriWindowsOverlay": "products/platform-studio/tauri.windows.overlay.json",
+    "cargoFeatures": [
+      "product-platform-studio",
+      "sidecar-camoufox",
+      "sidecar-netd",
+      "firefox-menu",
+      "updater-ota"
+    ],
+    "stageResourcesDir": "fingerprint/desktop/src-tauri/resources/suites/platform-studio"
+  },
+  "frontend": {
+    "mode": "tauri-desktop",
+    "entry": "src/main.tsx",
+    "outDir": "dist-profiles/platform-studio",
+    "tauriAliasShim": null,
+    "i18nPacks": [
+      "core",
+      "admin",
+      "operator"
+    ],
+    "forbiddenImportPatterns": []
+  },
+  "packaging": {
+    "desktopEntry": "fingerprint/desktop/server.mjs",
+    "cloudEntry": "ops/cloud-server/gateway.mjs",
+    "include": [
+      "ops/cloud-server/**",
+      "fingerprint/desktop/*.mjs",
+      "fingerprint/desktop/*.py",
+      "fingerprint/desktop/package.json",
+      "fingerprint/desktop/vendor/extensions/**",
+      "fingerprint/desktop/dist/**",
+      "fingerprint/src/**",
+      "fingerprint/shared/**"
+    ],
+    "exclude": [
+      "ops/cloud-server/data/**",
+      "**/.env",
+      "**/sources.json"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [],
+    "forbiddenArchiveGlobs": [
+      "**/cloud-server/data/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "disabledRouteProbes": []
+  }
+}

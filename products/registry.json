@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "defaultProduct": "platform-studio",
+  "aliases": {
+    "admin": "platform-studio",
+    "client": "operator-client"
+  },
+  "products": {
+    "platform-studio": {
+      "id": "platform-studio",
+      "displayName": "Camoufox Studio",
+      "manifest": "products/platform-studio/product.manifest.json",
+      "targets": [
+        "macos-dmg",
+        "windows-nsis",
+        "cloud-bundle"
+      ],
+      "executionPolicy": "hybrid",
+      "networkAccess": "internal_knock"
+    },
+    "operator-client": {
+      "id": "operator-client",
+      "displayName": "Camoufox Operator",
+      "manifest": "products/operator-client/product.manifest.json",
+      "targets": [
+        "macos-dmg",
+        "windows-nsis"
+      ],
+      "executionPolicy": "local_sync",
+      "networkAccess": "internal_knock"
+    },
+    "cloud-baas": {
+      "id": "cloud-baas",
+      "displayName": "Camoufox Cloud BaaS",
+      "manifest": "products/cloud-baas/product.manifest.json",
+      "targets": [
+        "cloud-bundle"
+      ],
+      "executionPolicy": "cloud_only",
+      "networkAccess": "public_domain_https"
+    },
+    "promo-cloud": {
+      "id": "promo-cloud",
+      "displayName": "Camoufox Promo Cloud",
+      "manifest": "products/promo-cloud/product.manifest.json",
+      "targets": [
+        "cloud-bundle"
+      ],
+      "executionPolicy": "cloud_only",
+      "networkAccess": "public_domain_https"
+    },
+    "pool-worker": {
+      "id": "pool-worker",
+      "displayName": "Camoufox Pool Worker SDK",
+      "manifest": "products/pool-worker/product.manifest.json",
+      "targets": [
+        "npm-sdk"
+      ],
+      "executionPolicy": "headless_worker",
+      "networkAccess": "internal_sdk"
+    }
+  }
+}

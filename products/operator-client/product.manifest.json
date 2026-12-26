@@ -1,0 +1,105 @@
+{
+  "schema": 1,
+  "id": "operator-client",
+  "displayName": "Camoufox Operator",
+  "description": "Restricted operator desktop client for low-latency local browser execution and cloud profile sync with zero admin or farm code.",
+  "version": "1.0.0",
+  "minCoreVersion": "1.0.192",
+  "targets": [
+    "macos-dmg",
+    "windows-nsis"
+  ],
+  "executionPolicy": "local_sync",
+  "networkAccess": "internal_knock",
+  "extensions": [],
+  "features": {
+    "cloudStreamViewer": true,
+    "s2sEmbedApi": false,
+    "localProfiles": true,
+    "cloudSyncProfiles": true,
+    "adminConsole": false,
+    "accountVaultAdmin": false,
+    "farmAutomation": false,
+    "rawSecretReveal": false,
+    "localCamoufoxEngine": true,
+    "netdSidecar": true
+  },
+  "cloud": null,
+  "desktop": {
+    "productName": "Camoufox Operator",
+    "identifier": "dev.camoufox.operator",
+    "edition": "client",
+    "tauriBaseConfig": "fingerprint/desktop/src-tauri/tauri.conf.json",
+    "tauriOverlay": "products/operator-client/tauri.overlay.json",
+    "tauriWindowsOverlay": "products/operator-client/tauri.windows.overlay.json",
+    "cargoFeatures": [
+      "product-operator-client",
+      "sidecar-camoufox",
+      "sidecar-netd",
+      "updater-ota"
+    ],
+    "stageResourcesDir": "fingerprint/desktop/src-tauri/resources/suites/operator-client"
+  },
+  "frontend": {
+    "mode": "tauri-desktop",
+    "entry": "src/entries/operator-client.tsx",
+    "outDir": "dist-profiles/operator-client",
+    "tauriAliasShim": null,
+    "i18nPacks": [
+      "core",
+      "operator"
+    ],
+    "forbiddenImportPatterns": [
+      "/src/components/AdminGateLogin",
+      "/src/components/Users",
+      "/src/components/AccountsView",
+      "/src/components/donut/SuiteLabView",
+      "/src/components/donut/ApiCliView"
+    ]
+  },
+  "packaging": {
+    "desktopEntry": "fingerprint/desktop/client-entry.mjs",
+    "include": [
+      "fingerprint/desktop/client-entry.mjs",
+      "fingerprint/desktop/cloud-bridge.mjs",
+      "fingerprint/desktop/app-updater.mjs",
+      "fingerprint/desktop/local-cloud-sync.mjs",
+      "fingerprint/desktop/profile-sync.mjs",
+      "fingerprint/desktop/telemetry.mjs",
+      "fingerprint/desktop/log-collector.mjs",
+      "fingerprint/desktop/browser-telemetry.mjs",
+      "fingerprint/desktop/browser-hud.py",
+      "fingerprint/desktop/dist-profiles/operator-client/**",
+      "fingerprint/src/camoufox/**",
+      "fingerprint/src/transport/**",
+      "fingerprint/src/utils/**",
+      "fingerprint/shared/**"
+    ],
+    "exclude": [
+      "ops/cloud-server/**",
+      "farm/**",
+      "biz/**",
+      "extensions/account-vault/**"
+    ]
+  },
+  "securityGate": {
+    "forbiddenFrontendMarkers": [
+      "AdminGateLogin",
+      "/api/admin/users",
+      "/api/admin/update/upload",
+      "farm/core",
+      "dev.camoufox.studio"
+    ],
+    "forbiddenArchiveGlobs": [
+      "**/farm/**",
+      "**/biz/**",
+      "**/cloud-server/**",
+      "**/.env",
+      "**/sources.json"
+    ],
+    "disabledRouteProbes": [
+      "/api/admin/users",
+      "/api/admin/update/upload"
+    ]
+  }
+}

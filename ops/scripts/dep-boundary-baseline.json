@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "description": "Recorded architectural dependency debt baseline. Any new violation not listed here fails dep-boundary-guard. Use --strict to enforce zero debt.",
+  "entries": [
+    {
+      "key": "core-no-biz-ref|fingerprint/src/utils/name-generator.js|biz/config/names.json",
+      "rule": "core-no-biz-ref",
+      "file": "fingerprint/src/utils/name-generator.js",
+      "target": "biz/config/names.json",
+      "reason": "Legacy name-generator fallback path to biz/config/names.json (Phase 1 cleanup)"
+    },
+    {
+      "key": "core-no-biz-ref|ops/cloud-server/gateway.mjs|farm/state/tunnels.json",
+      "rule": "core-no-biz-ref",
+      "file": "ops/cloud-server/gateway.mjs",
+      "target": "farm/state/tunnels.json",
+      "reason": "Legacy read-only tunnels.json fallback in gateway (Phase 1 transport decoupling)"
+    },
+    {
+      "key": "core-no-biz-ref|ops/cloud-server/vault-stream-runner.mjs|farm/core/account-profile.mjs",
+      "rule": "core-no-biz-ref",
+      "file": "ops/cloud-server/vault-stream-runner.mjs",
+      "target": "farm/core/account-profile.mjs",
+      "reason": "Legacy farm account-profile launcher dependency (Phase 1.1 session engine sink)"
+    },
+    {
+      "key": "core-no-biz-ref|ops/cloud-server/vault-stream-runner.mjs|farm/core/profile-spec-v2.mjs",
+      "rule": "core-no-biz-ref",
+      "file": "ops/cloud-server/vault-stream-runner.mjs",
+      "target": "farm/core/profile-spec-v2.mjs",
+      "reason": "Legacy farm profile-spec-v2 dependency (Phase 1.1 session engine sink)"
+    },
+    {
+      "key": "core-no-biz-ref|ops/cloud-server/vault-stream-runner.mjs|farm/state/tunnels.json",
+      "rule": "core-no-biz-ref",
+      "file": "ops/cloud-server/vault-stream-runner.mjs",
+      "target": "farm/state/tunnels.json",
+      "reason": "Legacy read-only tunnels.json fallback in vault-stream-runner (Phase 1.1/1.2 decoupling)"
+    },
+    {
+      "key": "shared-no-biz-file|fingerprint/shared/antigravity-eligibility.mjs|fingerprint/shared/antigravity-eligibility.mjs",
+      "rule": "shared-no-biz-file",
+      "file": "fingerprint/shared/antigravity-eligibility.mjs",
+      "target": "fingerprint/shared/antigravity-eligibility.mjs",
+      "reason": "Antigravity business module currently in fingerprint/shared (Phase 1.3 migration to extensions/google-antigravity)"
+    }
+  ]
+}

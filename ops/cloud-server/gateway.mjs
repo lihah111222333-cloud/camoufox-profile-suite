@@ -1035,7 +1035,16 @@ async function initAccountVaultFromEnv() {
         pgUser: process.env.CAMOUFOX_VAULT_PG_USER || undefined,
         pgPassword: process.env.CAMOUFOX_VAULT_PG_PASSWORD || undefined
     });
-    const store = createAccountVaultStore({ db, kekRing, blobStore });
+    const envPolicy = resolveGatewayExecutionPolicy();
+    const store = createAccountVaultStore({
+        db,
+        kekRing,
+        blobStore,
+        defaultExecutionPolicy: envPolicy,
+        defaultTenantId: resolveGatewayTenantId(),
+        defaultProductId: resolveGatewayProductId(),
+        defaultIncludeRevealCredentials: envPolicy !== 'cloud_only' && resolveGatewayAllowRawSecretReveal(undefined, envPolicy)
+    });
     try {
         await store.runMigrations();
     } catch (err) {
@@ -1043,6 +1052,46 @@ async function initAccountVaultFromEnv() {
         throw err;
     }
     return { db, store };
+}
+
+const VALID_GATEWAY_EXECUTION_POLICIES = new Set(['cloud_only', 'local_sync', 'hybrid']);
+
+function resolveGatewayExecutionPolicy(explicitPolicy) {
+    const raw = explicitPolicy !== undefined && explicitPolicy !== null
+        ? String(explicitPolicy).trim()
+        : String(process.env.CLOUD_EXECUTION_POLICY || '').trim();
+    if (!raw) return 'hybrid';
+    const normalized = raw.toLowerCase();
+    if (!VALID_GATEWAY_EXECUTION_POLICIES.has(normalized)) {
+        throw new Error(`Invalid CLOUD_EXECUTION_POLICY: "${raw}" (expected cloud_only | local_sync | hybrid)`);
+    }
+    return normalized;
+}
+
+function resolveGatewayProductId(explicitProductId) {
+    const raw = explicitProductId !== undefined && explicitProductId !== null
+        ? String(explicitProductId).trim()
+        : String(process.env.CLOUD_PRODUCT_ID || '').trim();
+    return raw || 'platform-studio';
+}
+
+function resolveGatewayTenantId(explicitTenantId) {
+    const raw = explicitTenantId !== undefined && explicitTenantId !== null
+        ? String(explicitTenantId).trim()
+        : String(process.env.CLOUD_TENANT_ID || '').trim();
+    return raw || 'default';
+}
+
+function resolveGatewayAllowRawSecretReveal(explicitFlag, gatewayPolicy) {
+    if (explicitFlag !== undefined && explicitFlag !== null && explicitFlag !== '') {
+        if (typeof explicitFlag === 'boolean') return explicitFlag;
+        return parseBoolFlag(explicitFlag, false);
+    }
+    const envRaw = process.env.CLOUD_ALLOW_RAW_SECRET_REVEAL;
+    if (envRaw !== undefined && String(envRaw).trim() !== '') {
+        return parseBoolFlag(envRaw, false);
+    }
+    return gatewayPolicy !== 'cloud_only';
 }
 
 export function createCloudGateway({
@@ -1078,8 +1127,19 @@ export function createCloudGateway({
     allowPrivateProxyHosts = false,
     onIpBlacklistChange = null,
     knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || '',
-    enableUpdateServer = false
+    enableUpdateServer = false,
+    executionPolicy = undefined,
+    productId = undefined,
+    tenantId = undefined,
+    allowRawSecretReveal = undefined
 } = {}) {
+    const gatewayExecutionPolicy = resolveGatewayExecutionPolicy(executionPolicy);
+    const gatewayProductId = resolveGatewayProductId(productId);
+    const gatewayTenantId = resolveGatewayTenantId(tenantId);
+    const effectiveAllowRawSecretReveal = resolveGatewayAllowRawSecretReveal(
+        allowRawSecretReveal,
+        gatewayExecutionPolicy
+    );
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
@@ -3681,6 +3741,9 @@ export function createCloudGateway({
             sendJson(res, 200, {
                 ok: health.strictEgressVerified,
                 service: 'camoufox-cloud-gateway',
+                product: gatewayProductId,
+                executionPolicy: gatewayExecutionPolicy,
+                allowRawSecretReveal: effectiveAllowRawSecretReveal,
                 mode: 'cloud-stream-zero-local-data',
                 version: upd.version,
                 pendingRestart: upd.pendingRestart ? {
@@ -4111,6 +4174,40 @@ export function createCloudGateway({
             return;
         }
 
+        // ---- Gateway Execution Policy & Raw-Secret Reveal Hard Guards ----
+        if (gatewayExecutionPolicy === 'cloud_only') {
+            if (
+                pathname === '/api/sync/pull-profile'
+                || pathname === '/api/admin/sync/pull-profile'
+                || pathname === '/api/sync/push-profile'
+                || pathname === '/api/admin/sync/push-profile'
+                || /^\/api\/workspaces\/accounts\/[^/]+\/local(?:\/|$)/.test(pathname)
+                || /^\/api\/profiles\/[^/]+\/cookies$/.test(pathname)
+            ) {
+                req.resume?.();
+                sendJson(res, 403, {
+                    error: '当前服务策略为仅云端运行（cloud_only），禁止本地拉取、同步或导出环境数据',
+                    code: 'cloud_only_policy',
+                    executionPolicy: gatewayExecutionPolicy
+                });
+                return;
+            }
+        }
+        if (!effectiveAllowRawSecretReveal) {
+            if (
+                /^\/api\/workspaces\/accounts\/[^/]+\/(?:reveal|credentials(?:\/reveal)?)$/.test(pathname)
+                || /^\/api\/v1\/accounts\/[^/]+\/(?:reveal|credentials(?:\/reveal)?)$/.test(pathname)
+            ) {
+                req.resume?.();
+                sendJson(res, 403, {
+                    error: '当前服务策略已禁用明文凭据查看接口',
+                    code: 'raw_secret_reveal_disabled',
+                    executionPolicy: gatewayExecutionPolicy
+                });
+                return;
+            }
+        }
+
         // ---- Account Vault API (/api/v1/*, supports Bearer cfx_m_... machine tokens OR admin/owner session) ----
         if (pathname.startsWith('/api/v1/')) {
             let vaultHandler;
@@ -4509,6 +4606,15 @@ export function createCloudGateway({
 
         const wsAccountRevealMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/reveal$/);
         if (wsAccountRevealMatch && req.method === 'POST') {
+            if (!effectiveAllowRawSecretReveal) {
+                req.resume?.();
+                sendJson(res, 403, {
+                    error: '当前服务策略已禁用明文凭据查看接口',
+                    code: 'raw_secret_reveal_disabled',
+                    executionPolicy: gatewayExecutionPolicy
+                });
+                return;
+            }
             const accountId = decodeRouteParam(wsAccountRevealMatch[1], '账号 ID');
             const body = await readJsonBody(req).catch(() => ({}));
             const vaultStore = await requireVaultStore(res);
@@ -5393,6 +5499,15 @@ export function createCloudGateway({
 
         const wsAccountLocalActionMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/local\/(pull|heartbeat|push|release)$/);
         if (wsAccountLocalActionMatch && req.method === 'POST') {
+            if (gatewayExecutionPolicy === 'cloud_only') {
+                req.resume?.();
+                sendJson(res, 403, {
+                    error: '当前服务策略为仅云端运行（cloud_only），禁止本地拉取或同步账号环境',
+                    code: 'cloud_only_policy',
+                    executionPolicy: gatewayExecutionPolicy
+                });
+                return;
+            }
             const accountId = decodeRouteParam(wsAccountLocalActionMatch[1], '账号 ID');
             const localAction = wsAccountLocalActionMatch[2];
             const vaultStore = await requireVaultStore(res);
@@ -5416,6 +5531,24 @@ export function createCloudGateway({
                     }
                     grant = check.grant || null;
                     accountSummary = check.account || null;
+                    const grantPolicy = String(
+                        grant?.executionPolicy ?? grant?.execution_policy ?? check?.executionPolicy ?? ''
+                    ).trim().toLowerCase();
+                    if (grantPolicy === 'cloud_only') {
+                        cloudDb.appendAudit({
+                            userId: user.id,
+                            username: user.username,
+                            ip,
+                            action: 'workspace.local.blocked_cloud_only',
+                            target: String(accountSummary?.id || accountId),
+                            detail: { localAction, executionPolicy: grantPolicy }
+                        });
+                        const err = new Error('该账号授权策略为仅云端运行（cloud_only），禁止本地拉取或同步');
+                        err.status = 403;
+                        err.statusCode = 403;
+                        err.code = 'cloud_only_policy';
+                        throw err;
+                    }
                 } else {
                     if (typeof vaultStore.checkUserAccountGrant === 'function') {
                         const check = await vaultStore.checkUserAccountGrant({
@@ -5787,16 +5920,27 @@ export function createCloudGateway({
                             }
                         }
 
-                        // Post-acquire TOCTOU check: ensure grant/session was not revoked during pull
+                        // Post-acquire TOCTOU check: ensure grant/session/policy was not revoked or tightened during pull
                         const postSession = cloudDb.verifySessionToken(token);
                         let postAllowed = Boolean(postSession);
+                        let postPolicyBlocked = false;
                         if (postAllowed && !cloudDb.isAdmin(postSession.user)) {
                             const recheck = await vaultStore.checkUserAccountGrant({
                                 userId: postSession.user.id,
                                 accountId: canonicalAccountId,
                                 requiredPerm: 'launch_cloud'
                             });
-                            postAllowed = Boolean(recheck?.allowed);
+                            if (!recheck?.allowed) {
+                                postAllowed = false;
+                            } else {
+                                const recheckPolicy = String(
+                                    recheck.grant?.executionPolicy ?? recheck.grant?.execution_policy ?? recheck.executionPolicy ?? ''
+                                ).trim().toLowerCase();
+                                if (recheckPolicy === 'cloud_only') {
+                                    postAllowed = false;
+                                    postPolicyBlocked = true;
+                                }
+                            }
                         }
                         if (!postAllowed || (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId))) {
                             await releaseWorkspaceLocalLeasesBestEffort({
@@ -5811,8 +5955,12 @@ export function createCloudGateway({
                                 res,
                                 !postAllowed ? 403 : 409,
                                 {
-                                    error: !postAllowed ? '拉取期间会话失效或账号权限已被收回' : '拉取期间该账号已在云端启动，请先关闭云端会话',
-                                    code: !postAllowed ? 'vault_grant_forbidden' : 'cloud_session_active'
+                                    error: postPolicyBlocked
+                                        ? '拉取期间该账号授权策略已收紧为仅云端运行（cloud_only）'
+                                        : (!postAllowed ? '拉取期间会话失效或账号权限已被收回' : '拉取期间该账号已在云端启动，请先关闭云端会话'),
+                                    code: postPolicyBlocked
+                                        ? 'cloud_only_policy'
+                                        : (!postAllowed ? 'vault_grant_forbidden' : 'cloud_session_active')
                                 }
                             );
                             return;
@@ -7232,12 +7380,18 @@ export function createCloudGateway({
             try {
                 const userId = String(reqUrl.searchParams.get('userId') || '').trim() || null;
                 const accountId = String(reqUrl.searchParams.get('accountId') || '').trim() || null;
+                const tenantIdParam = String(reqUrl.searchParams.get('tenantId') || '').trim() || null;
+                const productIdParam = String(reqUrl.searchParams.get('productId') || '').trim() || null;
+                const executionPolicyParam = String(reqUrl.searchParams.get('executionPolicy') || '').trim() || null;
                 const includeRevoked = parseBoolFlag(reqUrl.searchParams.get('includeRevoked'), false);
                 const limitParam = reqUrl.searchParams.get('limit');
                 const limit = limitParam ? Number(limitParam) : undefined;
                 const result = await vaultStore.listAccountGrants({
                     userId,
                     accountId,
+                    ...(tenantIdParam ? { tenantId: tenantIdParam } : {}),
+                    ...(productIdParam ? { productId: productIdParam } : {}),
+                    ...(executionPolicyParam ? { executionPolicy: executionPolicyParam } : {}),
                     includeRevoked,
                     ...(Number.isFinite(limit) ? { limit } : {})
                 });
@@ -7270,13 +7424,27 @@ export function createCloudGateway({
             const accountIds = Array.isArray(body?.accountIds)
                 ? body.accountIds
                 : (body?.accountId ? [body.accountId] : []);
+            const resolvedGrantExecutionPolicy = body.executionPolicy !== undefined
+                ? body.executionPolicy
+                : gatewayExecutionPolicy;
+            const normalizedTargetPolicy = String(resolvedGrantExecutionPolicy || '').trim().toLowerCase();
+            const resolvedGrantPerms = body.perms !== undefined
+                ? body.perms
+                : (normalizedTargetPolicy !== 'cloud_only' && effectiveAllowRawSecretReveal
+                    ? ['view', 'launch_cloud', 'reveal_credentials']
+                    : ['view', 'launch_cloud']);
+            const resolvedGrantTenantId = body.tenantId !== undefined ? body.tenantId : gatewayTenantId;
+            const resolvedGrantProductId = body.productId !== undefined ? body.productId : gatewayProductId;
             try {
                 const granted = await vaultStore.grantAccounts({
                     userId: targetUserId,
                     usernameSnapshot: targetUser.username || '',
                     accountIds,
-                    ...(body.perms !== undefined ? { perms: body.perms } : {}),
+                    perms: resolvedGrantPerms,
                     ...(body.executionMode !== undefined ? { executionMode: body.executionMode } : {}),
+                    executionPolicy: resolvedGrantExecutionPolicy,
+                    tenantId: resolvedGrantTenantId,
+                    productId: resolvedGrantProductId,
                     ...(body.maxSessionMinutes !== undefined ? { maxSessionMinutes: body.maxSessionMinutes } : {}),
                     ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
                     ...(body.note !== undefined ? { note: body.note } : {}),
@@ -7296,6 +7464,9 @@ export function createCloudGateway({
                         targetUsername: targetUser.username,
                         accountIds: grants.map((g) => g.accountId),
                         count: grants.length,
+                        executionPolicy: grants[0]?.executionPolicy ?? resolvedGrantExecutionPolicy,
+                        tenantId: grants[0]?.tenantId ?? resolvedGrantTenantId,
+                        productId: grants[0]?.productId ?? resolvedGrantProductId,
                         maxSessionMinutes: body.maxSessionMinutes ?? null,
                         expiresAt: body.expiresAt ?? null,
                         allowProxyGeoMismatch: body.allowProxyGeoMismatch !== undefined ? Boolean(body.allowProxyGeoMismatch) : undefined
@@ -7588,6 +7759,15 @@ export function createCloudGateway({
 
         // ---- User-Scoped Local Execution & Auto Compressed Profile Sync (Sub-Accounts + Admins) ----
         if (pathname === '/api/sync/pull-profile' && req.method === 'POST') {
+            if (gatewayExecutionPolicy === 'cloud_only') {
+                req.resume?.();
+                sendJson(res, 403, {
+                    error: '当前服务策略为仅云端运行（cloud_only），禁止拉取环境到本地',
+                    code: 'cloud_only_policy',
+                    executionPolicy: gatewayExecutionPolicy
+                });
+                return;
+            }
             let body;
             try {
                 const parsed = await readTelemetryRequestBody(req);
@@ -7710,7 +7890,7 @@ export function createCloudGateway({
                         return;
                     }
 
-                    const canRevealSecrets = isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets');
+                    const canRevealSecrets = effectiveAllowRawSecretReveal && (isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets'));
                     const bundle = {
                         ...rawBundle,
                         dataArchiveBase64: null,
@@ -7870,7 +8050,7 @@ export function createCloudGateway({
                 return;
             }
 
-            const canRevealSecrets = isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets');
+            const canRevealSecrets = effectiveAllowRawSecretReveal && (isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets'));
             const bundle = {
                 ...rawBundle,
                 profile: rawBundle.profile && typeof rawBundle.profile === 'object'
@@ -9013,6 +9193,15 @@ export function createCloudGateway({
         }
 
         if (pathname === '/api/admin/sync/pull-profile' && req.method === 'POST') {
+            if (gatewayExecutionPolicy === 'cloud_only') {
+                req.resume?.();
+                sendJson(res, 403, {
+                    error: '当前服务策略为仅云端运行（cloud_only），禁止拉取环境到本地',
+                    code: 'cloud_only_policy',
+                    executionPolicy: gatewayExecutionPolicy
+                });
+                return;
+            }
             if (!isAdminUser) {
                 req.resume();
                 sendJson(res, 403, { error: '仅管理员可执行环境拉取同步' });
@@ -9965,6 +10154,9 @@ export function createCloudGateway({
         updater,
         telemetryDuplex,
         boot,
+        product: gatewayProductId,
+        executionPolicy: gatewayExecutionPolicy,
+        allowRawSecretReveal: effectiveAllowRawSecretReveal,
         close
     };
 }

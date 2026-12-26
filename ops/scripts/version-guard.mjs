@@ -152,12 +152,17 @@ function git(args, { repoRoot = REPO_ROOT, allowFail = false } = {}) {
 
 export function classifyChangedScopes(files) {
     const scopes = new Set();
-    for (const f of files) {
-        if (f === 'VERSION' || f === 'repo-manifest.json' || f === 'package.json' ||
+    for (const rawFile of files) {
+        const f = String(rawFile || '').replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!f || f === 'VERSION' || f === 'repo-manifest.json' || f === 'package.json' ||
             f.startsWith('.githooks/') || /^(?:ops|fingerprint|biz|farm)\/subrepo\.json$/.test(f)) {
             continue;
         }
-        if (f.startsWith('fingerprint/') || f.startsWith('desktop/')) scopes.add('fingerprint');
+        const productMatch = /^products\/([a-z0-9][a-z0-9_-]*)\//.exec(f);
+        const extMatch = /^extensions\/([a-z0-9][a-z0-9_-]*)\//.exec(f);
+        if (productMatch) scopes.add(`product:${productMatch[1]}`);
+        else if (extMatch) scopes.add(`ext:${extMatch[1]}`);
+        else if (f.startsWith('fingerprint/') || f.startsWith('desktop/')) scopes.add('fingerprint');
         else if (f.startsWith('farm/')) scopes.add('farm');
         else if (f.startsWith('biz/')) scopes.add('biz');
         else if (f.startsWith('ops/') || f.startsWith('cloud-server/') || f.startsWith('cloudflare/')) scopes.add('ops');
@@ -248,7 +253,14 @@ function runCommitMsg(msgFile, repoRoot = REPO_ROOT) {
     fs.writeFileSync(msgFile, nextBody, 'utf8');
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const __filename = fileURLToPath(import.meta.url);
+const isMain = Boolean(process.argv[1]) && (() => {
+    try {
+        return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);
+    } catch {
+        return path.resolve(process.argv[1]) === __filename;
+    }
+})();
 if (isMain) {
     const cmd = process.argv[2] || 'current';
     try {
