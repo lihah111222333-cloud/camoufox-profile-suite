@@ -197,8 +197,11 @@ test('P0.3a: validateAllProducts passes for repository and alias resolution work
     assert.equal(all.ok, true, `validateAllProducts failed: ${all.errors.join('; ')}`);
     assert.deepEqual(all.errors, []);
 
-    // Verify expected versions and minCoreVersion
-    assert.equal(all.products['platform-studio'].version, '1.1.95');
+    // Verify expected versions and minCoreVersion (platform-studio matches fingerprint/desktop/package.json)
+    const desktopPkgVersion = JSON.parse(
+        fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'package.json'), 'utf8')
+    ).version;
+    assert.equal(all.products['platform-studio'].version, desktopPkgVersion);
     for (const id of ['cloud-baas', 'promo-cloud', 'operator-client', 'sdk-pool-platform', 'sdk-promo']) {
         assert.equal(all.products[id].version, '1.0.0', `${id} must start at 1.0.0`);
     }

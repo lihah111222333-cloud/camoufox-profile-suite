@@ -1132,3 +1132,39 @@ test('knock-free updateServer authenticates valid credentials without port knock
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('buildAppHotPatch stages desktop/core/rpc-registry.mjs and shared/extensions/* inside universal desktop/src/shared allowlist', () => {
+    const built = buildAppHotPatch('admin', '1.1.96');
+    try {
+        assert.equal(built.filename, 'Camoufox-Studio-patch-1.1.96.tar.gz');
+        assert.equal(built.kind, 'app-patch');
+        assert.match(built.sha256, /^[a-f0-9]{64}$/);
+        const entries = execFileSync('tar', ['-tzf', built.filePath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+            .split('\n')
+            .map((s) => s.trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+            .filter((s) => s && s !== '.');
+
+        // 100% of archived entries must stay within legacy universal app-updater allowlist
+        for (const rel of entries) {
+            assert.ok(
+                rel === 'desktop' || rel.startsWith('desktop/')
+                || rel === 'src' || rel.startsWith('src/')
+                || rel === 'shared' || rel.startsWith('shared/'),
+                `non-universal hot-patch entry: ${rel}`
+            );
+            assert.ok(!rel.endsWith('/sources.json') && rel !== 'sources.json', `leaked sources.json: ${rel}`);
+        }
+
+        // Phase 1+ required desktop core, L0 transport, contracts, and bridge extensions must be present
+        assert.ok(entries.includes('desktop/server.mjs'));
+        assert.ok(entries.includes('desktop/package.json'));
+        assert.ok(entries.includes('desktop/core/rpc-registry.mjs'));
+        assert.ok(entries.includes('src/transport/index.mjs'));
+        assert.ok(entries.includes('shared/contracts/account-vault-contract.mjs'));
+        assert.ok(entries.includes('shared/extensions/google-antigravity/bridge-plugin.mjs'));
+        assert.ok(entries.includes('shared/extensions/google-antigravity/antigravity-eligibility.mjs'));
+        assert.ok(entries.includes('shared/extensions/account-vault/bridge-plugin.mjs'));
+    } finally {
+        fs.rmSync(built.tmpRoot, { recursive: true, force: true });
+    }
+});

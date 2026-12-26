@@ -115,17 +115,21 @@ export function resolveTargetPlatforms(opts) {
     return targetPlatforms;
 }
 
-function copyCleanDir(src, dst) {
+function copyCleanDir(src, dst, { skipDirs = new Set() } = {}) {
     if (!fs.existsSync(src)) return;
     fs.mkdirSync(dst, { recursive: true });
     for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
         if (ent.name === '.DS_Store' || ent.name.startsWith('._') || ent.name === 'node_modules' || ent.name === '__pycache__') continue;
+        if (ent.isDirectory() && skipDirs.has(ent.name)) continue;
         const s = path.join(src, ent.name);
         const d = path.join(dst, ent.name);
-        if (ent.isDirectory()) copyCleanDir(s, d);
+        if (ent.isDirectory()) copyCleanDir(s, d, { skipDirs });
         else if (ent.isFile()) fs.copyFileSync(s, d);
     }
 }
+
+export const APP_PATCH_BUNDLED_EXTENSIONS = Object.freeze(['google-antigravity', 'account-vault']);
+export const APP_PATCH_EXTENSIONS_CANONICAL_DIR = 'shared/extensions';
 
 // ---- 摄像头注入模块：唯一口径 ----
 // 补丁里一律是 shared/camera-inject/*.mjs：它是所有已发布客户端白名单（desktop/ src/ shared/）的交集，
@@ -201,6 +205,11 @@ export function buildAppHotPatch(edition, version) {
         if (editionEntryFiles.has(entry.name)) continue;
         fs.copyFileSync(path.join(desktopDir, entry.name), path.join(stage, 'desktop', entry.name));
     }
+    // Include desktop/core/ (rpc-registry.mjs etc.) required by server.mjs static imports
+    const desktopCoreSrc = path.join(desktopDir, 'core');
+    if (fs.existsSync(desktopCoreSrc)) {
+        copyCleanDir(desktopCoreSrc, path.join(stage, 'desktop', 'core'));
+    }
     // Include bundled extensions (including qr-ua-rules.js & google-qr-sms-helper.xpi) so hot-patches are 100% self-contained
     const vendorExtRel = path.join('vendor', 'extensions');
     const vendorExtSrc = path.join(desktopDir, vendorExtRel);
@@ -209,6 +218,16 @@ export function buildAppHotPatch(edition, version) {
     }
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
+    // Stage Studio bridge/cloud extensions inside canonical universal `shared/extensions/` allowlist
+    // so legacy installed shells (desktop/ src/ shared/) apply hot-patches cleanly without reinstalling DMG.
+    for (const extId of APP_PATCH_BUNDLED_EXTENSIONS) {
+        const extSrc = path.join(REPO_ROOT, 'extensions', extId);
+        if (fs.existsSync(extSrc)) {
+            copyCleanDir(extSrc, path.join(stage, APP_PATCH_EXTENSIONS_CANONICAL_DIR, extId), {
+                skipDirs: new Set(['sdk'])
+            });
+        }
+    }
     // Stage query-traffic-attribution.js inside canonical universal shared/ allowlist so OTA hot-patches
     // boot cleanly even in an empty isolated .app directory or legacy client-edition DMG!
     const queryTrafficSrc = path.join(REPO_ROOT, 'fingerprint', 'scripts', 'query-traffic-attribution.js');

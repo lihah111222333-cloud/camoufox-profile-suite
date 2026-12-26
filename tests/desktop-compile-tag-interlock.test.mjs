@@ -47,7 +47,14 @@ function walkFilesStrict(rootDir) {
 
 test('Rust Cargo.toml, build_policy.rs, build_frontend.rs, build.rs & main.rs enforce 4-layer compile-time interlock', () => {
     const cargoToml = fs.readFileSync(path.join(TAURI_ROOT, 'Cargo.toml'), 'utf8');
-    assert.match(cargoToml, /version\s*=\s*"1\.1\.95"/, 'Cargo.toml must preserve version 1.1.95');
+    const desktopVersion = JSON.parse(
+        fs.readFileSync(path.join(DESKTOP_ROOT, 'package.json'), 'utf8')
+    ).version;
+    assert.match(
+        cargoToml,
+        new RegExp(`version\\s*=\\s*"${desktopVersion.replace(/\./g, '\\.')}"`),
+        `Cargo.toml version must match fingerprint/desktop/package.json (${desktopVersion})`
+    );
     assert.match(cargoToml, /\[features\]/);
     assert.match(
         cargoToml,
