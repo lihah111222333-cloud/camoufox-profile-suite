@@ -1200,6 +1200,13 @@ export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHos
     const kind = normalizeProxyKindForNetd(proxy.kind);
     const host = resolvedProxyHost || proxy.host;
     const port = Number(proxy.port);
+    const totalTimeoutMs = Math.max(200, Number(timeoutMs) || 8000);
+    const deadline = Date.now() + totalTimeoutMs;
+    const remainingMs = (stageMsg) => {
+        const rem = deadline - Date.now();
+        if (rem <= 0) throw new Error(stageMsg);
+        return rem;
+    };
 
     if (kind === 'socks5') {
         const sock = net.createConnection({ host, port, noDelay: true });
@@ -1207,14 +1214,14 @@ export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHos
             const t = setTimeout(() => {
                 sock.destroy();
                 reject(new Error('SOCKS5 upstream dial timeout'));
-            }, timeoutMs);
+            }, remainingMs('SOCKS5 upstream dial timeout'));
             sock.once('connect', () => { clearTimeout(t); resolve(); });
             sock.once('error', (err) => { clearTimeout(t); reject(err); });
         });
         try {
             const hasAuth = Boolean(proxy.username || proxy.password);
             sock.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
-            const greet = await readExact(sock, 2, timeoutMs);
+            const greet = await readExact(sock, 2, remainingMs('SOCKS5 upstream greeting timeout'));
             if (greet[0] !== 0x05 || greet[1] === 0xff) {
                 throw new Error('Upstream SOCKS5 auth method rejected');
             }
@@ -1228,7 +1235,7 @@ export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHos
                     Buffer.from([pBuf.length]),
                     pBuf
                 ]));
-                const authRep = await readExact(sock, 2, timeoutMs);
+                const authRep = await readExact(sock, 2, remainingMs('SOCKS5 upstream auth timeout'));
                 if (authRep[1] !== 0x00) throw new Error('Upstream SOCKS5 auth failed');
             }
 
@@ -1236,17 +1243,17 @@ export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHos
             const portBuf = Buffer.from([(targetPort >> 8) & 0xff, targetPort & 0xff]);
             sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), addrBuf, portBuf]));
 
-            const repHead = await readExact(sock, 4, timeoutMs);
+            const repHead = await readExact(sock, 4, remainingMs('SOCKS5 upstream CONNECT timeout'));
             if (repHead[0] !== 0x05 || repHead[1] !== 0x00) {
                 throw new Error(`Upstream SOCKS5 CONNECT failed (${repHead[1]})`);
             }
             if (repHead[3] === 0x01) {
-                await readExact(sock, 6, timeoutMs);
+                await readExact(sock, 6, remainingMs('SOCKS5 upstream CONNECT timeout'));
             } else if (repHead[3] === 0x04) {
-                await readExact(sock, 18, timeoutMs);
+                await readExact(sock, 18, remainingMs('SOCKS5 upstream CONNECT timeout'));
             } else if (repHead[3] === 0x03) {
-                const ln = (await readExact(sock, 1, timeoutMs))[0];
-                await readExact(sock, ln + 2, timeoutMs);
+                const ln = (await readExact(sock, 1, remainingMs('SOCKS5 upstream CONNECT timeout')))[0];
+                await readExact(sock, ln + 2, remainingMs('SOCKS5 upstream CONNECT timeout'));
             }
             return sock;
         } catch (err) {
@@ -1265,7 +1272,7 @@ export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHos
         const t = setTimeout(() => {
             sock.destroy();
             reject(new Error('HTTP CONNECT upstream dial timeout'));
-        }, timeoutMs);
+        }, remainingMs('HTTP CONNECT upstream dial timeout'));
         sock.once(isTlsProxy ? 'secureConnect' : 'connect', () => { clearTimeout(t); resolve(); });
         sock.once('error', (err) => { clearTimeout(t); reject(err); });
     });
@@ -1289,7 +1296,7 @@ export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHos
             const t = setTimeout(() => {
                 sock.off('data', onData);
                 reject(new Error('HTTP CONNECT response timeout'));
-            }, timeoutMs);
+            }, remainingMs('HTTP CONNECT response timeout'));
             const onErr = (err) => { clearTimeout(t); reject(err); };
             const onData = (chunk) => {
                 acc = Buffer.concat([acc, chunk]);
@@ -2122,6 +2129,99 @@ export function parseDnsReplyMeta(reply) {
     };
 }
 
+export function normalizeIpLookupKey(rawIp) {
+    const clean = String(rawIp || '').trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+    const ipVer = net.isIP(clean);
+    if (ipVer === 4) return clean;
+    if (ipVer !== 6) return '';
+    const sides = clean.split('::');
+    if (sides.length > 2) return clean;
+    const parseSide = (part) => {
+        if (!part) return [];
+        const tokens = part.split(':');
+        const words = [];
+        for (let i = 0; i < tokens.length; i += 1) {
+            const tok = tokens[i];
+            if (tok.includes('.')) {
+                if (i !== tokens.length - 1 || net.isIP(tok) !== 4) return null;
+                const octs = tok.split('.').map((n) => Number.parseInt(n, 10));
+                words.push((octs[0] << 8) | octs[1], (octs[2] << 8) | octs[3]);
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+                words.push(Number.parseInt(tok, 16));
+            }
+        }
+        return words;
+    };
+    const left = parseSide(sides[0]);
+    if (!left) return clean;
+    let groups;
+    if (sides.length === 1) {
+        if (left.length !== 8) return clean;
+        groups = left;
+    } else {
+        const right = parseSide(sides[1]);
+        if (!right) return clean;
+        const missing = 8 - (left.length + right.length);
+        if (missing < 1) return clean;
+        groups = [...left, ...new Array(missing).fill(0), ...right];
+    }
+    return groups.map((g) => g.toString(16)).join(':');
+}
+
+export function extractDnsAnswerIps(reply) {
+    if (!Buffer.isBuffer(reply) || reply.length < 12) return null;
+    const flags = reply.readUInt16BE(2);
+    const qr = (flags & 0x8000) !== 0;
+    const tc = (flags & 0x0200) !== 0;
+    const rcode = flags & 0x0f;
+    if (!qr || tc || rcode !== 0) return null;
+    const parsedQ = parseDnsQuestionKey(reply);
+    const qname = parsedQ?.qname ? parsedQ.qname.replace(/\.+$/, '') : '';
+    const qdcount = reply.readUInt16BE(4);
+    const ancount = reply.readUInt16BE(6);
+    if (!qname || ancount <= 0) return null;
+
+    let off = 12;
+    for (let i = 0; i < qdcount; i += 1) {
+        off = skipDnsName(reply, off);
+        if (off < 0 || off + 4 > reply.length) return null;
+        off += 4;
+    }
+
+    const ips = [];
+    const seen = new Set();
+    for (let i = 0; i < ancount; i += 1) {
+        off = skipDnsName(reply, off);
+        if (off < 0 || off + 10 > reply.length) break;
+        const rrType = reply.readUInt16BE(off);
+        const rrClass = reply.readUInt16BE(off + 2);
+        const rdlen = reply.readUInt16BE(off + 8);
+        const rdataStart = off + 10;
+        const rdataEnd = rdataStart + rdlen;
+        if (rdataEnd > reply.length) break;
+        if (rrClass === 1 && rrType === 1 && rdlen === 4) {
+            const ip = `${reply[rdataStart]}.${reply[rdataStart + 1]}.${reply[rdataStart + 2]}.${reply[rdataStart + 3]}`;
+            if (!seen.has(ip)) {
+                seen.add(ip);
+                ips.push(ip);
+            }
+        } else if (rrClass === 1 && rrType === 28 && rdlen === 16) {
+            const parts = [];
+            for (let k = 0; k < 16; k += 2) {
+                parts.push(reply.readUInt16BE(rdataStart + k).toString(16));
+            }
+            const ip = parts.join(':');
+            if (!seen.has(ip)) {
+                seen.add(ip);
+                ips.push(ip);
+            }
+        }
+        off = rdataEnd;
+    }
+    return ips.length > 0 ? { qname, ips } : null;
+}
+
 function rewriteDnsTxid(reply, txid) {
     const out = Buffer.from(reply);
     if (out.length >= 2) out.writeUInt16BE(txid & 0xffff, 0);
@@ -2764,7 +2864,88 @@ export async function startPersistentProxyEncryptedDnsStack({
 
     const cache = new Map();
     const inFlight = new Map();
+    const ipResolutionMap = new Map();
+    const unhealthyIpUntil = new Map();
+    const UNHEALTHY_IP_COOLDOWN_MS = 60_000;
+    const MAX_IP_RESOLUTION_ENTRIES = 512;
+    const MAX_UNHEALTHY_IP_ENTRIES = 256;
     let closed = false;
+
+    const recordDnsResolutionForFailover = (reply, expiresAt) => {
+        const extracted = extractDnsAnswerIps(reply);
+        if (!extracted || !extracted.qname || !Array.isArray(extracted.ips) || extracted.ips.length === 0) return;
+        const qname = extracted.qname;
+        if (qname === 'localhost' || qname.endsWith('.localhost')) return;
+        const exp = Number.isFinite(expiresAt) ? expiresAt : (Date.now() + 600_000);
+        for (const ip of extracted.ips) {
+            const ipKey = normalizeIpLookupKey(ip);
+            if (!ipKey) continue;
+            if (ipResolutionMap.has(ipKey)) ipResolutionMap.delete(ipKey);
+            ipResolutionMap.set(ipKey, {
+                hostname: qname,
+                ips: extracted.ips.slice(),
+                expiresAt: exp
+            });
+            while (ipResolutionMap.size > MAX_IP_RESOLUTION_ENTRIES) {
+                const oldest = ipResolutionMap.keys().next().value;
+                if (oldest === undefined) break;
+                ipResolutionMap.delete(oldest);
+            }
+        }
+    };
+
+    const markTargetConnectResult = ({ host, ok } = {}) => {
+        const ipKey = normalizeIpLookupKey(host);
+        if (!ipKey) return;
+        if (ok) {
+            unhealthyIpUntil.delete(ipKey);
+            return;
+        }
+        const until = Date.now() + UNHEALTHY_IP_COOLDOWN_MS;
+        if (unhealthyIpUntil.has(ipKey)) unhealthyIpUntil.delete(ipKey);
+        unhealthyIpUntil.set(ipKey, until);
+        while (unhealthyIpUntil.size > MAX_UNHEALTHY_IP_ENTRIES) {
+            const oldest = unhealthyIpUntil.keys().next().value;
+            if (oldest === undefined) break;
+            unhealthyIpUntil.delete(oldest);
+        }
+    };
+
+    const resolveFailoverTargets = (rawIp, port, { allowHostnameFailover = true } = {}) => {
+        const ipKey = normalizeIpLookupKey(rawIp);
+        if (!ipKey) return null;
+        const rec = ipResolutionMap.get(ipKey);
+        const now = Date.now();
+        if (!rec || now >= rec.expiresAt) {
+            if (rec) ipResolutionMap.delete(ipKey);
+            return null;
+        }
+        const unhealthyExp = unhealthyIpUntil.get(ipKey) || 0;
+        if (unhealthyExp && unhealthyExp <= now) {
+            unhealthyIpUntil.delete(ipKey);
+        }
+        const unhealthy = unhealthyExp > now;
+        const healthySiblings = [];
+        const cooledSiblings = [];
+        for (const sib of rec.ips) {
+            const sibKey = normalizeIpLookupKey(sib);
+            if (!sibKey || sibKey === ipKey) continue;
+            const sibBadUntil = unhealthyIpUntil.get(sibKey) || 0;
+            const entry = { host: sib, port, kind: 'sibling-ip' };
+            if (sibBadUntil > now) cooledSiblings.push(entry);
+            else healthySiblings.push(entry);
+        }
+        const candidates = [...healthySiblings, ...cooledSiblings];
+        if (allowHostnameFailover && rec.hostname && net.isIP(rec.hostname) === 0) {
+            candidates.push({ host: rec.hostname, port, kind: 'hostname' });
+        }
+        if (candidates.length === 0) return null;
+        return {
+            unhealthy,
+            hostname: rec.hostname,
+            candidates
+        };
+    };
     let cacheDirty = false;
     let cacheFlushTimer = null;
     const cacheStats = {
@@ -2851,6 +3032,7 @@ export async function startPersistentProxyEncryptedDnsStack({
                         staleUntil: Number.isFinite(staleUntil) ? staleUntil : now,
                         staleOnErrorUntil
                     });
+                    recordDnsResolutionForFailover(replyBuf, staleOnErrorUntil);
                     cacheStats.loadedFromDisk += 1;
                     if (cache.size >= PERSISTENT_DOH_MAX_CACHE_ENTRIES) break;
                 }
@@ -2881,6 +3063,7 @@ export async function startPersistentProxyEncryptedDnsStack({
             cache.delete(oldestKey);
         }
         if (isPositive) {
+            recordDnsResolutionForFailover(reply, staleOnErrorUntil);
             scheduleCacheFlush();
         }
     };
@@ -3258,6 +3441,8 @@ export async function startPersistentProxyEncryptedDnsStack({
         identityPath,
         cacheFilePath: cacheFilePath || null,
         getCacheStats: () => ({ ...cacheStats, size: cache.size, cacheFilePath: cacheFilePath || null }),
+        resolveFailoverTargets,
+        markTargetConnectResult,
         serversSummary: endpoints.map((e) => (e.kind === 'doh' ? e.url : e.netdSpec)).join(','),
         tunnelledViaProxy: true,
         bridgeKind: 'persistent-proxy-doh-h2',
@@ -3271,6 +3456,8 @@ export async function startPersistentProxyEncryptedDnsStack({
             flushCacheToDisk();
             cache.clear();
             inFlight.clear();
+            ipResolutionMap.clear();
+            unhealthyIpUntil.clear();
             for (const s of activeDotSockets) {
                 try { s.destroy(); } catch { /* ignore */ }
             }
@@ -3824,6 +4011,16 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     protectedPorts: initialProtectedPorts,
                     allowedLoopbackPorts,
                     allowLoopbackCallbacks,
+                    resolveFailoverTargets: (privateDns && typeof privateDns.resolveFailoverTargets === 'function')
+                        ? (ip, port) => privateDns.resolveFailoverTargets(ip, port, {
+                            // Keep explicit custom 'dot-private' strictly on encrypted-DNS sibling IPs;
+                            // default 'xfrpc-private-dns' may fail over to same-upstream hostname if all DoH IPs are blackholed.
+                            allowHostnameFailover: cfg.dns_disguise !== 'dot-private'
+                        })
+                        : null,
+                    reportTargetConnectResult: (privateDns && typeof privateDns.markTargetConnectResult === 'function')
+                        ? (ev) => privateDns.markTargetConnectResult(ev)
+                        : null,
                     onAnomaly: emitNetAnomaly
                         ? (ev) => emitNetAnomaly({ source: 'proxy-relay', ...ev })
                         : null
