@@ -2034,8 +2034,8 @@ export function inspectHarScratch(trafficDir, profileId, harDirectory, storageGe
 }
 
 const BROWSER_ENV_KEYS = [
-    'PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'TZ', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE',
-    'LC_COLLATE', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NUMERIC', 'LC_TIME',
+    'PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP',
+    'FONTCONFIG_FILE', 'FONTCONFIG_PATH',
     'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'MOZ_ENABLE_WAYLAND', 'GDK_BACKEND',
     'XDG_SESSION_TYPE', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME',
     'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
@@ -2043,11 +2043,25 @@ const BROWSER_ENV_KEYS = [
     'ProgramFiles', 'ProgramFiles(x86)', 'PROGRAMDATA'
 ];
 
+// Explicit per-profile locale/timezone keys: accepted only when explicitly passed in `env`,
+// never inherited from host `defaults`. Host `LANGUAGE`/`LC_TIME`/`LC_NUMERIC`/`LC_MONETARY`/
+// `LC_COLLATE`/`LC_MESSAGES` are always omitted so host OS locale never leaks into Firefox.
+const EXPLICIT_BROWSER_LOCALE_ENV_KEYS = ['TZ', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+
 export function buildBrowserEnvironment(env, defaults = {}) {
-    return Object.fromEntries(BROWSER_ENV_KEYS.flatMap((name) => {
-        const value = env[name] ?? defaults[name];
+    const safeEnv = env && typeof env === 'object' ? env : {};
+    const safeDefaults = defaults && typeof defaults === 'object' ? defaults : {};
+    const entries = BROWSER_ENV_KEYS.flatMap((name) => {
+        const value = safeEnv[name] ?? safeDefaults[name];
         return typeof value === 'string' ? [[name, value]] : [];
-    }));
+    });
+    for (const name of EXPLICIT_BROWSER_LOCALE_ENV_KEYS) {
+        const value = safeEnv[name];
+        if (typeof value === 'string') {
+            entries.push([name, value]);
+        }
+    }
+    return Object.fromEntries(entries);
 }
 
 export function buildNativeLogEnvironment(env, { sslKeyLogPath, neckoMozLogPath, neckoMozLogModules } = {}) {

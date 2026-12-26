@@ -60,6 +60,8 @@ export const {
     startTcp2UdpBridge,
     parseDnsQuestionKey,
     parseDnsReplyMeta,
+    normalizeIpLookupKey,
+    extractDnsAnswerIps,
     buildSyntheticLocalhostDnsReply,
     startPersistentProxyEncryptedDnsStack,
     createNetdStderrTracker,

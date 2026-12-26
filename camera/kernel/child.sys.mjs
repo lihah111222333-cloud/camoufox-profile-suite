@@ -4,6 +4,58 @@
 
 const installedInnerWindowIds = new Set();
 const installedRealms = new WeakSet();
+const patchedTrackProtos = new WeakSet();
+const virtualTrackMeta = new WeakMap();
+const virtualTrackStopHooks = new WeakMap();
+const patchedDeviceInfoProtos = new WeakSet();
+const syntheticDeviceInfoMeta = new WeakMap();
+
+function normalizePageObjKey(obj) {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return null;
+  try {
+    if (typeof Cu !== "undefined" && typeof Cu.unwaiveXrays === "function") {
+      return Cu.unwaiveXrays(obj);
+    }
+  } catch {
+    // ignore
+  }
+  return obj.wrappedJSObject || obj;
+}
+
+function setWeakMeta(map, obj, value) {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+  try { map.set(obj, value); } catch {}
+  const norm = normalizePageObjKey(obj);
+  if (norm && norm !== obj) {
+    try { map.set(norm, value); } catch {}
+  }
+}
+
+function getWeakMeta(map, obj) {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
+  let hit;
+  try { hit = map.get(obj); } catch {}
+  if (hit !== undefined) return hit;
+  const norm = normalizePageObjKey(obj);
+  if (norm && norm !== obj) {
+    try { return map.get(norm); } catch {}
+  }
+  return undefined;
+}
+
+function alignExportedFnMeta(fn, name, length) {
+  try {
+    if (typeof length === "number") {
+      Object.defineProperty(fn, "length", { value: length, configurable: true });
+    }
+    if (typeof name === "string") {
+      Object.defineProperty(fn, "name", { value: name, configurable: true });
+    }
+  } catch {
+    // ignore if runtime disallows redefining length/name
+  }
+  return fn;
+}
 const MAX_IDLE_DECODED_FRAMES = 16;
 const MAX_CACHED_ACTIONS = 2;
 const MAX_DECODED_FRAMES_TOTAL = 80;
@@ -505,6 +557,9 @@ export class CamInjChild extends JSWindowActorChild {
       if (this._installed) {
         void this._applyPackPayload(msg.data).catch(() => {});
       }
+    } else if (msg.name === "CamInj:GetDiag") {
+      this._publishKernelDiag(true);
+      return { ...this._kernelDiag };
     } else if (msg.name === "CamInj:Action") {
       const payload = msg.data || {};
       const prevSeq = this._lastActionSeq;
@@ -1403,10 +1458,15 @@ export class CamInjChild extends JSWindowActorChild {
       this._kernelDiag.pacingSwitches = this._timing?.pacingSwitches || 0;
       this._kernelDiag.lastPacingSwitch = this._lastPacingSwitch;
       this._kernelDiag.currentAction = this._curAction;
-      pageWin.__CAMERA_KERNEL__ = Cu.cloneInto(this._kernelDiag, pageWin);
+      // Diagnostic state stays strictly inside privileged actor scope (never written onto page window)
     } catch {
       // ignore if window torn down
     }
+  }
+
+  getKernelDiag() {
+    this._publishKernelDiag(true);
+    return { ...this._kernelDiag };
   }
 
   _maybeInstall(forceEnabled = false) {
@@ -1460,16 +1520,6 @@ export class CamInjChild extends JSWindowActorChild {
         pageWin,
         { defineAs: "getUserMedia" }
       );
-      const exportedLegacyGum = Cu.exportFunction(
-        (constraints, successCb, errorCb) => this._handleLegacyGetUserMedia(constraints, successCb, errorCb),
-        pageWin,
-        { defineAs: "getUserMedia" }
-      );
-      const exportedGesture = Cu.exportFunction(
-        (action, ms) => this._triggerAction(action, ms),
-        pageWin,
-        { defineAs: "__CAMERA_GESTURE__" }
-      );
 
       const origProtoGum = pageWin.MediaDevices && pageWin.MediaDevices.prototype
         ? pageWin.MediaDevices.prototype.getUserMedia
@@ -1517,22 +1567,40 @@ export class CamInjChild extends JSWindowActorChild {
       }
       // 2. 实例级不装：原生 getUserMedia 只在 MediaDevices.prototype 上，
       //    实例上多一个自有属性会被 getOwnPropertyDescriptor(navigator.mediaDevices,'getUserMedia') 抓到
-      // 3. Legacy callback-style getUserMedia / mozGetUserMedia / webkitGetUserMedia
+      // 3. Legacy callback-style getUserMedia / mozGetUserMedia / webkitGetUserMedia:
+      //    patch Navigator.prototype ONLY (never pollute own properties on pageWin.navigator).
+      const navProto = pageWin.Navigator && pageWin.Navigator.prototype ? pageWin.Navigator.prototype : null;
       for (const name of ["getUserMedia", "mozGetUserMedia", "webkitGetUserMedia"]) {
         try {
-          if (pageWin.Navigator && pageWin.Navigator.prototype && name in pageWin.Navigator.prototype) {
-            definePageProp(pageWin, pageWin.Navigator.prototype, name, exportedLegacyGum);
-          }
-          if (pageWin.navigator && name in pageWin.navigator) {
-            definePageProp(pageWin, pageWin.navigator, name, exportedLegacyGum);
+          const onProto = Boolean(navProto && name in navProto);
+          const ownOnNav = Boolean(
+            !navProto &&
+            pageWin.navigator &&
+            Object.prototype.hasOwnProperty.call(pageWin.navigator, name)
+          );
+          if (!onProto && !ownOnNav) continue;
+          const exportedLegacy = alignExportedFnMeta(
+            Cu.exportFunction(
+              function (constraints, successCb, errorCb) {
+                return thisArg._handleLegacyGetUserMedia(constraints, successCb, errorCb);
+              },
+              pageWin,
+              { defineAs: name }
+            ),
+            name,
+            3
+          );
+          if (onProto) {
+            definePageProp(pageWin, navProto, name, exportedLegacy);
+          } else if (ownOnNav) {
+            definePageProp(pageWin, pageWin.navigator, name, exportedLegacy);
           }
         } catch {
           // ignore
         }
       }
 
-      // 4. Expose optional debug gesture helper
-      definePageProp(pageWin, pageWin, "__CAMERA_GESTURE__", exportedGesture);
+      // 4. Gestures are triggered exclusively via privileged CamInj:Action actor IPC (never exposed on page window).
 
       // 5. Mandatory read-back verification (Iron Rule #3) — normalize Xray waiver before === comparison
       const sameFn = (a, b) => {
@@ -3578,6 +3646,157 @@ export class CamInjChild extends JSWindowActorChild {
     return { minW, maxW, minH, maxH, minFps, maxFps, minAspect, maxAspect };
   }
 
+  _ensureMediaStreamTrackProtoPatched(pageWin) {
+    const mstProto = pageWin && pageWin.MediaStreamTrack && pageWin.MediaStreamTrack.prototype
+      ? pageWin.MediaStreamTrack.prototype
+      : null;
+    if (!mstProto) return null;
+    if (patchedTrackProtos.has(mstProto)) return mstProto;
+
+    const origGetSettings = typeof mstProto.getSettings === "function" ? mstProto.getSettings : null;
+    const origGetCapabilities = typeof mstProto.getCapabilities === "function" ? mstProto.getCapabilities : null;
+    const origGetConstraints = typeof mstProto.getConstraints === "function" ? mstProto.getConstraints : null;
+    const origApplyConstraints = typeof mstProto.applyConstraints === "function" ? mstProto.applyConstraints : null;
+    const origStop = typeof mstProto.stop === "function" ? mstProto.stop : null;
+    let origLabelGet = null;
+    try {
+      const desc = pageWin.Object.getOwnPropertyDescriptor(mstProto, "label");
+      if (desc && typeof desc.get === "function") origLabelGet = desc.get;
+    } catch {
+      // ignore
+    }
+
+    definePageProp(
+      pageWin,
+      mstProto,
+      "getSettings",
+      alignExportedFnMeta(
+        Cu.exportFunction(
+          function () {
+            const meta = getWeakMeta(virtualTrackMeta, this);
+            if (meta) return meta.getSettings(this, origGetSettings);
+            return origGetSettings ? origGetSettings.call(this) : Cu.cloneInto({}, pageWin);
+          },
+          pageWin,
+          { defineAs: "getSettings" }
+        ),
+        "getSettings",
+        0
+      )
+    );
+
+    definePageProp(
+      pageWin,
+      mstProto,
+      "getCapabilities",
+      alignExportedFnMeta(
+        Cu.exportFunction(
+          function () {
+            const meta = getWeakMeta(virtualTrackMeta, this);
+            if (meta) return meta.getCapabilities(this, origGetCapabilities);
+            return origGetCapabilities ? origGetCapabilities.call(this) : Cu.cloneInto({}, pageWin);
+          },
+          pageWin,
+          { defineAs: "getCapabilities" }
+        ),
+        "getCapabilities",
+        0
+      )
+    );
+
+    definePageProp(
+      pageWin,
+      mstProto,
+      "getConstraints",
+      alignExportedFnMeta(
+        Cu.exportFunction(
+          function () {
+            const meta = getWeakMeta(virtualTrackMeta, this);
+            if (meta) return meta.getConstraints();
+            return origGetConstraints ? origGetConstraints.call(this) : Cu.cloneInto({}, pageWin);
+          },
+          pageWin,
+          { defineAs: "getConstraints" }
+        ),
+        "getConstraints",
+        0
+      )
+    );
+
+    definePageProp(
+      pageWin,
+      mstProto,
+      "applyConstraints",
+      alignExportedFnMeta(
+        Cu.exportFunction(
+          function (nextConstraints) {
+            const meta = getWeakMeta(virtualTrackMeta, this);
+            if (meta) return meta.applyConstraints(nextConstraints);
+            return origApplyConstraints
+              ? origApplyConstraints.apply(this, arguments)
+              : pageWin.Promise.resolve();
+          },
+          pageWin,
+          { defineAs: "applyConstraints" }
+        ),
+        "applyConstraints",
+        0
+      )
+    );
+
+    definePageProp(
+      pageWin,
+      mstProto,
+      "stop",
+      alignExportedFnMeta(
+        Cu.exportFunction(
+          function () {
+            try {
+              if (origStop) origStop.call(this);
+            } finally {
+              const hooks = getWeakMeta(virtualTrackStopHooks, this);
+              if (hooks && hooks.size > 0) {
+                for (const fn of Array.from(hooks)) {
+                  try { fn(); } catch {}
+                }
+                hooks.clear();
+              }
+            }
+          },
+          pageWin,
+          { defineAs: "stop" }
+        ),
+        "stop",
+        0
+      )
+    );
+
+    try {
+      const labelDesc = new pageWin.Object();
+      labelDesc.get = alignExportedFnMeta(
+        Cu.exportFunction(
+          function () {
+            const meta = getWeakMeta(virtualTrackMeta, this);
+            if (meta) return meta.getLabel();
+            return origLabelGet ? origLabelGet.call(this) : "";
+          },
+          pageWin,
+          { defineAs: "get label" }
+        ),
+        "get label",
+        0
+      );
+      labelDesc.configurable = true;
+      labelDesc.enumerable = true;
+      pageWin.Object.defineProperty(mstProto, "label", labelDesc);
+    } catch {
+      // ignore if label accessor cannot be redefined
+    }
+
+    patchedTrackProtos.add(mstProto);
+    return mstProto;
+  }
+
   _patchVideoTrackMetadata(pageStream) {
     const pageWin = this._pageWin;
     if (!pageWin || !pageStream) return;
@@ -3587,15 +3806,11 @@ export class CamInjChild extends JSWindowActorChild {
       if (!track) return;
 
       const cfg = this._cfg;
-      const origGetSettings = typeof track.getSettings === "function"
-        ? track.getSettings.bind(track)
-        : null;
-
-      const wrappedGetSettings = Cu.exportFunction(() => {
+      const buildSettings = (targetTrack, origFn) => {
         let base = {};
-        if (origGetSettings) {
+        if (typeof origFn === "function") {
           try {
-            const raw = origGetSettings();
+            const raw = origFn.call(targetTrack);
             if (raw && typeof raw === "object") {
               for (const k of Object.keys(raw)) {
                 base[k] = raw[k];
@@ -3621,18 +3836,13 @@ export class CamInjChild extends JSWindowActorChild {
           resizeMode: base.resizeMode || "none",
         };
         return Cu.cloneInto(merged, pageWin);
-      }, pageWin);
+      };
 
-      definePageProp(pageWin, track, "getSettings", wrappedGetSettings);
-
-      const origGetCapabilities = typeof track.getCapabilities === "function"
-        ? track.getCapabilities.bind(track)
-        : null;
-      const wrappedGetCapabilities = Cu.exportFunction(() => {
+      const buildCapabilities = (targetTrack, origFn) => {
         let base = {};
-        if (origGetCapabilities) {
+        if (typeof origFn === "function") {
           try {
-            const raw = origGetCapabilities();
+            const raw = origFn.call(targetTrack);
             if (raw && typeof raw === "object") {
               for (const k of Object.keys(raw)) {
                 base[k] = raw[k];
@@ -3661,27 +3871,203 @@ export class CamInjChild extends JSWindowActorChild {
           },
           pageWin
         );
-      }, pageWin);
-      definePageProp(pageWin, track, "getCapabilities", wrappedGetCapabilities);
+      };
 
-      definePageProp(
-        pageWin,
-        track,
-        "getConstraints",
-        Cu.exportFunction(() => Cu.cloneInto(this._lastAppliedConstraints || {}, pageWin), pageWin)
-      );
+      const meta = {
+        getSettings: buildSettings,
+        getCapabilities: buildCapabilities,
+        getConstraints: () => Cu.cloneInto(this._lastAppliedConstraints || {}, pageWin),
+        applyConstraints: (nextConstraints) => this._applyVideoTrackConstraints(nextConstraints),
+        getLabel: () => (this._cfg || cfg).label,
+      };
 
-      definePageProp(
-        pageWin,
-        track,
-        "applyConstraints",
-        Cu.exportFunction((nextConstraints) => this._applyVideoTrackConstraints(nextConstraints), pageWin)
-      );
+      const mstProto = this._ensureMediaStreamTrackProtoPatched(pageWin);
+      if (mstProto && mstProto.isPrototypeOf(track)) {
+        // Prototype-level WeakMap metadata: ZERO own properties attached to the MediaStreamTrack instance
+        setWeakMeta(virtualTrackMeta, track, meta);
+        return;
+      }
 
-      definePageGetter(pageWin, track, "label", () => (this._cfg || cfg).label);
+      // Fallback ONLY for minimal test mocks where pageWin.MediaStreamTrack is absent
+      const origGetSettings = typeof track.getSettings === "function" ? track.getSettings : null;
+      const origGetCapabilities = typeof track.getCapabilities === "function" ? track.getCapabilities : null;
+      definePageProp(pageWin, track, "getSettings", Cu.exportFunction(() => buildSettings(track, origGetSettings), pageWin));
+      definePageProp(pageWin, track, "getCapabilities", Cu.exportFunction(() => buildCapabilities(track, origGetCapabilities), pageWin));
+      definePageProp(pageWin, track, "getConstraints", Cu.exportFunction(() => meta.getConstraints(), pageWin));
+      definePageProp(pageWin, track, "applyConstraints", Cu.exportFunction((nextConstraints) => meta.applyConstraints(nextConstraints), pageWin));
+      definePageGetter(pageWin, track, "label", () => meta.getLabel());
     } catch {
       // keep raw track if patching throws
     }
+  }
+
+  _ensureMediaDeviceInfoProtoPatched(pageWin) {
+    const mdiProto = pageWin && pageWin.MediaDeviceInfo && pageWin.MediaDeviceInfo.prototype
+      ? pageWin.MediaDeviceInfo.prototype
+      : null;
+    if (!mdiProto) return null;
+    if (patchedDeviceInfoProtos.has(mdiProto)) return mdiProto;
+
+    for (const prop of ["deviceId", "groupId", "kind", "label"]) {
+      let origGet = null;
+      try {
+        const desc = pageWin.Object.getOwnPropertyDescriptor(mdiProto, prop);
+        if (desc && typeof desc.get === "function") origGet = desc.get;
+      } catch {
+        // ignore
+      }
+      try {
+        const nextDesc = new pageWin.Object();
+        nextDesc.get = alignExportedFnMeta(
+          Cu.exportFunction(
+            function () {
+              const meta = getWeakMeta(syntheticDeviceInfoMeta, this);
+              if (meta) return meta[prop];
+              return origGet ? origGet.call(this) : "";
+            },
+            pageWin,
+            { defineAs: `get ${prop}` }
+          ),
+          `get ${prop}`,
+          0
+        );
+        nextDesc.configurable = true;
+        nextDesc.enumerable = true;
+        pageWin.Object.defineProperty(mdiProto, prop, nextDesc);
+      } catch {
+        // ignore if property cannot be redefined
+      }
+    }
+
+    const origToJSON = typeof mdiProto.toJSON === "function" ? mdiProto.toJSON : null;
+    definePageProp(
+      pageWin,
+      mdiProto,
+      "toJSON",
+      alignExportedFnMeta(
+        Cu.exportFunction(
+          function () {
+            const meta = getWeakMeta(syntheticDeviceInfoMeta, this);
+            if (meta) {
+              return Cu.cloneInto(
+                {
+                  deviceId: meta.deviceId,
+                  kind: meta.kind,
+                  label: meta.label,
+                  groupId: meta.groupId,
+                },
+                pageWin
+              );
+            }
+            if (origToJSON) return origToJSON.call(this);
+            return Cu.cloneInto(
+              {
+                deviceId: String(this.deviceId || ""),
+                kind: String(this.kind || ""),
+                label: String(this.label || ""),
+                groupId: String(this.groupId || ""),
+              },
+              pageWin
+            );
+          },
+          pageWin,
+          { defineAs: "toJSON" }
+        ),
+        "toJSON",
+        0
+      )
+    );
+
+    patchedDeviceInfoProtos.add(mdiProto);
+    return mdiProto;
+  }
+
+  _createMediaDeviceInfo(pageWin, info) {
+    const normalized = {
+      deviceId: String(info.deviceId || ""),
+      groupId: String(info.groupId || ""),
+      kind: String(info.kind || ""),
+      label: String(info.label || ""),
+    };
+    const mdiProto = this._ensureMediaDeviceInfoProtoPatched(pageWin);
+    if (mdiProto) {
+      const inst = pageWin.Object.create(mdiProto);
+      setWeakMeta(syntheticDeviceInfoMeta, inst, normalized);
+      return inst;
+    }
+    const fallback = Cu.cloneInto(normalized, pageWin);
+    try {
+      const desc = new pageWin.Object();
+      desc.value = Cu.exportFunction(() => Cu.cloneInto(normalized, pageWin), pageWin, { defineAs: "toJSON" });
+      desc.configurable = true;
+      desc.writable = true;
+      desc.enumerable = false;
+      pageWin.Object.defineProperty(fallback, "toJSON", desc);
+    } catch {
+      // ignore
+    }
+    return fallback;
+  }
+
+  _buildEnumeratedDeviceList(realList, granted, hasVideo) {
+    const pageWin = this._pageWin;
+    const cfg = this._cfg;
+    const hasNativeMdi = typeof pageWin.MediaDeviceInfo === "function";
+    const devices = new pageWin.Array();
+    let capturedAudio = null;
+    if (Array.isArray(realList)) {
+      for (const d of realList) {
+        try {
+          if (!d) continue;
+          const kind = String(d.kind || "");
+          if (kind === "audioinput") {
+            const rawDid = String(d.deviceId || "");
+            const rawGid = String(d.groupId || "");
+            const rawLbl = String(d.label || "");
+            const resolvedDid = granted ? (rawDid || String(cfg.deviceId || "")) : rawDid;
+            const resolvedGid = granted ? (rawGid || String(cfg.groupId || cfg.deviceId || "")) : rawGid;
+            if (!capturedAudio) {
+              capturedAudio = { deviceId: resolvedDid, groupId: resolvedGid, label: rawLbl };
+            }
+            if (resolvedDid === rawDid && resolvedGid === rawGid && hasNativeMdi && d instanceof pageWin.MediaDeviceInfo) {
+              devices.push(d);
+            } else {
+              devices.push(this._createMediaDeviceInfo(pageWin, {
+                deviceId: resolvedDid,
+                groupId: resolvedGid,
+                kind: "audioinput",
+                label: rawLbl,
+              }));
+            }
+          } else if (kind === "audiooutput") {
+            if (hasNativeMdi && d instanceof pageWin.MediaDeviceInfo) {
+              devices.push(d);
+            } else {
+              devices.push(this._createMediaDeviceInfo(pageWin, {
+                deviceId: String(d.deviceId || ""),
+                groupId: String(d.groupId || ""),
+                kind: "audiooutput",
+                label: String(d.label || ""),
+              }));
+            }
+          }
+        } catch {
+          // skip unreadable entry
+        }
+      }
+    }
+    if (capturedAudio) {
+      this._audioDeviceInfo = capturedAudio;
+    }
+    if (hasVideo) {
+      devices.push(this._createMediaDeviceInfo(pageWin, {
+        deviceId: granted ? String(cfg.deviceId || "") : "",
+        groupId: granted ? String(cfg.groupId || cfg.deviceId || "") : "",
+        kind: "videoinput",
+        label: granted ? String(cfg.label || "") : "",
+      }));
+    }
+    return devices;
   }
 
   _handleEnumerateDevices(mdThis, origProtoEnum) {
@@ -3695,54 +4081,13 @@ export class CamInjChild extends JSWindowActorChild {
     const granted = Boolean(this._kernelDiag && this._kernelDiag.streamIssued);
     const hasVideo = Number.isInteger(cfg.videoInputCount) ? cfg.videoInputCount > 0 : true;
 
-    const buildDeviceList = (realList) => {
-      const audio = [];
-      let capturedAudio = null;
-      if (Array.isArray(realList)) {
-        for (const d of realList) {
-          try {
-            if (d && d.kind === "audioinput") {
-              const rawDid = String(d.deviceId || "");
-              const rawGid = String(d.groupId || "");
-              const rawLbl = String(d.label || "");
-              const resolvedDid = granted ? (rawDid || String(cfg.deviceId || "")) : rawDid;
-              const resolvedGid = granted ? (rawGid || String(cfg.groupId || cfg.deviceId || "")) : rawGid;
-              if (!capturedAudio) {
-                capturedAudio = { deviceId: resolvedDid, groupId: resolvedGid, label: rawLbl };
-              }
-              audio.push(Cu.cloneInto({
-                deviceId: resolvedDid,
-                groupId: resolvedGid,
-                kind: "audioinput",
-                label: rawLbl,
-              }, pageWin));
-            }
-          } catch {
-            // skip unreadable entry
-          }
-        }
-      }
-      if (capturedAudio) {
-        this._audioDeviceInfo = capturedAudio;
-      }
-      if (hasVideo) {
-        audio.push(Cu.cloneInto({
-          deviceId: granted ? String(cfg.deviceId || "") : "",
-          groupId: granted ? String(cfg.groupId || cfg.deviceId || "") : "",
-          kind: "videoinput",
-          label: granted ? String(cfg.label || "") : "",
-        }, pageWin));
-      }
-      return Cu.cloneInto(audio, pageWin);
-    };
-
     // 必须返回页面 realm 的 Promise，否则站点 enumerateDevices().then()/.catch() 会 Permission denied
     return new pageWin.Promise(Cu.exportFunction((resolve) => {
       let settled = false;
       const finish = (list) => {
         if (settled) return;
         settled = true;
-        resolve(buildDeviceList(list));
+        resolve(this._buildEnumeratedDeviceList(list, granted, hasVideo));
       };
       // Guard against macOS AVFoundation enumerateDevices stalling indefinitely
       try {
@@ -3831,19 +4176,29 @@ export class CamInjChild extends JSWindowActorChild {
           onTrackStopped();
         };
         try {
-          const origStop = typeof track.stop === "function" ? track.stop.bind(track) : null;
-          definePageProp(
-            pageWin,
-            track,
-            "stop",
-            Cu.exportFunction(() => {
-              try {
-                if (origStop) origStop();
-              } finally {
-                markDone();
-              }
-            }, pageWin)
-          );
+          const mstProto = this._ensureMediaStreamTrackProtoPatched(pageWin);
+          if (mstProto && mstProto.isPrototypeOf(track)) {
+            let hooks = getWeakMeta(virtualTrackStopHooks, track);
+            if (!hooks) {
+              hooks = new Set();
+              setWeakMeta(virtualTrackStopHooks, track, hooks);
+            }
+            hooks.add(markDone);
+          } else {
+            const origStop = typeof track.stop === "function" ? track.stop.bind(track) : null;
+            definePageProp(
+              pageWin,
+              track,
+              "stop",
+              Cu.exportFunction(() => {
+                try {
+                  if (origStop) origStop();
+                } finally {
+                  markDone();
+                }
+              }, pageWin)
+            );
+          }
         } catch {
           // ignore if stop cannot be wrapped
         }

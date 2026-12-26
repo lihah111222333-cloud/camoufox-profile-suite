@@ -374,7 +374,8 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['vi-VN', 'vi', 'fr-FR', 'fr', 'en-US', 'en']),
     Object.freeze(['zh-CN', 'zh']),
     Object.freeze(['zh-TW', 'zh', 'en-US', 'en']),
-    Object.freeze(['zh-HK', 'zh-TW', 'zh', 'en-US', 'en'])
+    Object.freeze(['zh-HK', 'zh-TW', 'zh', 'en-US', 'en']),
+    Object.freeze(['zh-MO', 'zh-HK', 'zh-TW', 'zh', 'en-US', 'en'])
 ]);
 
 /**
@@ -410,6 +411,7 @@ export const COUNTRY_GEO_PROFILE_CATALOG = Object.freeze({
     CN: Object.freeze({ country: 'CN', primaryLang: 'zh-CN', timeZone: 'Asia/Shanghai', allTimeZones: Object.freeze(['Asia/Shanghai']) }),
     TW: Object.freeze({ country: 'TW', primaryLang: 'zh-TW', timeZone: 'Asia/Taipei', allTimeZones: Object.freeze(['Asia/Taipei']) }),
     HK: Object.freeze({ country: 'HK', primaryLang: 'zh-HK', timeZone: 'Asia/Hong_Kong', allTimeZones: Object.freeze(['Asia/Hong_Kong']) }),
+    MO: Object.freeze({ country: 'MO', primaryLang: 'zh-MO', timeZone: 'Asia/Macau', allTimeZones: Object.freeze(['Asia/Macau']) }),
     SG: Object.freeze({ country: 'SG', primaryLang: 'en-US', timeZone: 'Asia/Singapore', allTimeZones: Object.freeze(['Asia/Singapore']) }),
     MY: Object.freeze({ country: 'MY', primaryLang: 'ms-MY', timeZone: 'Asia/Kuala_Lumpur', allTimeZones: Object.freeze(['Asia/Kuala_Lumpur']) }),
     TH: Object.freeze({ country: 'TH', primaryLang: 'th-TH', timeZone: 'Asia/Bangkok', allTimeZones: Object.freeze(['Asia/Bangkok']) }),
@@ -1510,6 +1512,7 @@ export function expandCompatibleLanguages(primaryLangOrList) {
     // Apply AdsPower Module 82088 compatiLangs rules
     const result = [...input];
     const pairs = [
+        ['zh-MO', 'zh-HK'],
         ['zh-HK', 'zh-TW'],
         ['en', 'en-US'],
         ['pt', 'pt-BR'],

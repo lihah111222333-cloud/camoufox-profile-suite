@@ -300,6 +300,14 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         '__camoufox_proxy_country__',
         '__camoufox_resolve_qr_target__',
         '__camoufox_downgrade_qr__',
+        '__camoufoxPullCameraFrame__',
+        '__CAMERA_KERNEL__',
+        '__CAMERA_GESTURE__',
+        '__CAMERA_INJECT',
+        '__CAMERA_INJECTED__',
+        '__CAMERA_READY__',
+        '__CAMERA_DIAG__',
+        '__CAMERA_GESTURE_STATE__',
         '__googleQrSmsHelper',
         '__puppeteer_evaluation_script__',
         '_selenium',
@@ -1046,6 +1054,14 @@ export async function collectBrowserFingerprint(page) {
             '__camoufox_proxy_country__',
             '__camoufox_resolve_qr_target__',
             '__camoufox_downgrade_qr__',
+            '__camoufoxPullCameraFrame__',
+            '__CAMERA_KERNEL__',
+            '__CAMERA_GESTURE__',
+            '__CAMERA_INJECT',
+            '__CAMERA_INJECTED__',
+            '__CAMERA_READY__',
+            '__CAMERA_DIAG__',
+            '__CAMERA_GESTURE_STATE__',
             '__googleQrSmsHelper',
             '__puppeteer_evaluation_script__',
             '_selenium',
@@ -1056,7 +1072,7 @@ export async function collectBrowserFingerprint(page) {
             '_WEBDRIVER_ELEM_CACHE'
         ]);
         const forbiddenGlobalRegex =
-            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__camoufox|__googleQrSmsHelper|__pw_)/i;
+            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__camoufox|__camera_|__googleQrSmsHelper|__pw_)/i;
         const isForbiddenGlobal = (key) => forbiddenGlobalsSet.has(key) || forbiddenGlobalRegex.test(key);
         let automationGlobals = [];
         try {
@@ -2742,7 +2758,7 @@ export function evaluatePlatformCoherence(rawTelemetry, expectedOs, options = {}
 
         const forbiddenSet = new Set(CAMOUFOX_COHERENCE_CONSTANTS.forbiddenAutomationGlobals);
         const forbiddenRegex =
-            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__camoufox|__googleQrSmsHelper|__pw_|__puppeteer|_selenium|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
+            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__camoufox|__camera_|__googleQrSmsHelper|__pw_|__puppeteer|_selenium|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
         const leaked = Array.from(
             new Set(
                 collected

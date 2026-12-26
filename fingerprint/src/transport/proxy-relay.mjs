@@ -791,22 +791,24 @@ function drainBuffered(socket) {
     return buf && buf.length > 0 ? buf : null;
 }
 
-async function readSocks5Address(socket) {
-    const atypBuf = await readExact(socket, 1);
+async function readSocks5Address(socket, timeoutMs = 15000) {
+    const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 15000);
+    const rem = () => Math.max(50, deadline - Date.now());
+    const atypBuf = await readExact(socket, 1, rem());
     const atyp = atypBuf[0];
     let addrRaw;
     let host;
 
     if (atyp === 0x01) {
-        addrRaw = await readExact(socket, 4);
+        addrRaw = await readExact(socket, 4, rem());
         host = Array.from(addrRaw).join('.');
     } else if (atyp === 0x03) {
-        const lenBuf = await readExact(socket, 1);
-        const nameBuf = await readExact(socket, lenBuf[0]);
+        const lenBuf = await readExact(socket, 1, rem());
+        const nameBuf = await readExact(socket, lenBuf[0], rem());
         addrRaw = Buffer.concat([lenBuf, nameBuf]);
         host = nameBuf.toString('utf8');
     } else if (atyp === 0x04) {
-        addrRaw = await readExact(socket, 16);
+        addrRaw = await readExact(socket, 16, rem());
         const parts = [];
         for (let i = 0; i < 16; i += 2) {
             parts.push(addrRaw.readUInt16BE(i).toString(16));
@@ -816,7 +818,7 @@ async function readSocks5Address(socket) {
         throw new Error(`Unsupported SOCKS5 address type: ${atyp}`);
     }
 
-    const portBuf = await readExact(socket, 2);
+    const portBuf = await readExact(socket, 2, rem());
     const port = portBuf.readUInt16BE(0);
     return {
         atyp,
@@ -824,6 +826,109 @@ async function readSocks5Address(socket) {
         port,
         raw: Buffer.concat([atypBuf, addrRaw, portBuf])
     };
+}
+
+function encodeIpv6ToBytes(rawIp) {
+    const clean = String(rawIp || '').trim().replace(/^\[|\]$/g, '').split('%')[0];
+    if (!clean || net.isIP(clean) !== 6) return null;
+    const sides = clean.split('::');
+    if (sides.length > 2) return null;
+
+    const parseSide = (part) => {
+        if (!part) return [];
+        const tokens = part.split(':');
+        const words = [];
+        for (let i = 0; i < tokens.length; i += 1) {
+            const tok = tokens[i];
+            if (tok.includes('.')) {
+                if (i !== tokens.length - 1 || net.isIP(tok) !== 4) return null;
+                const octs = tok.split('.').map((n) => Number.parseInt(n, 10));
+                if (octs.length !== 4 || octs.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+                words.push((octs[0] << 8) | octs[1], (octs[2] << 8) | octs[3]);
+            } else {
+                if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+                words.push(Number.parseInt(tok, 16));
+            }
+        }
+        return words;
+    };
+
+    const left = parseSide(sides[0]);
+    if (!left) return null;
+    let groups;
+    if (sides.length === 1) {
+        if (left.length !== 8) return null;
+        groups = left;
+    } else {
+        const right = parseSide(sides[1]);
+        if (!right) return null;
+        const missing = 8 - (left.length + right.length);
+        if (missing < 1) return null;
+        groups = [...left, ...new Array(missing).fill(0), ...right];
+    }
+    const buf = Buffer.alloc(16);
+    for (let i = 0; i < 8; i += 1) {
+        buf.writeUInt16BE(groups[i] & 0xffff, i * 2);
+    }
+    return buf;
+}
+
+function encodeSocks5TargetRaw(rawHost, rawPort) {
+    const host = String(rawHost || '').trim().replace(/^\[|\]$/g, '');
+    const port = Number(rawPort);
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    const portBuf = Buffer.alloc(2);
+    portBuf.writeUInt16BE(port, 0);
+
+    const ipVer = net.isIP(host);
+    if (ipVer === 4) {
+        const octs = host.split('.').map((n) => Number.parseInt(n, 10));
+        if (octs.length !== 4 || octs.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+        return Buffer.concat([Buffer.from([0x01, octs[0], octs[1], octs[2], octs[3]]), portBuf]);
+    }
+    if (ipVer === 6) {
+        const v6 = encodeIpv6ToBytes(host);
+        if (!v6) return null;
+        return Buffer.concat([Buffer.from([0x04]), v6, portBuf]);
+    }
+    const hostBuf = Buffer.from(host, 'utf8');
+    if (hostBuf.length === 0 || hostBuf.length > 255) return null;
+    return Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf, portBuf]);
+}
+
+function isRetryableUpstreamDialError(err) {
+    const msg = safeRelayString(err?.message).toLowerCase();
+    const code = safeRelayString(err?.code).toUpperCase();
+    if (!msg && !code) return false;
+    if (
+        msg.includes('client cancelled')
+        || msg.includes('authentication failed')
+        || msg.includes('rejected auth methods')
+        || msg.includes('unsupported socks5 address type')
+        || msg.includes('handshake buffer limit exceeded')
+    ) {
+        return false;
+    }
+    if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EAI_NONAME') {
+        return false;
+    }
+    if (
+        code === 'ECONNRESET'
+        || code === 'EPIPE'
+        || code === 'ETIMEDOUT'
+        || code === 'ECONNABORTED'
+        || code === 'EHOSTUNREACH'
+        || code === 'ENETUNREACH'
+        || code === 'EAI_AGAIN'
+    ) {
+        return true;
+    }
+    return (
+        msg.includes('closed prematurely')
+        || msg.includes('connect timeout')
+        || msg.includes('handshake timeout')
+        || msg.includes('timed out')
+    );
 }
 
 function buildSocks5Reply(rep, ip = '127.0.0.1', port = 0) {
@@ -841,7 +946,15 @@ function buildSocks5Reply(rep, ip = '127.0.0.1', port = 0) {
     return buf;
 }
 
-async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, isCancelled }) {
+async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, isCancelled, timeoutMs = 15000 }) {
+    const budgetMs = Math.max(200, Number(timeoutMs) || 15000);
+    const deadline = Date.now() + budgetMs;
+    const remainingMs = (stageMsg) => {
+        const rem = deadline - Date.now();
+        if (rem <= 0) throw new Error(stageMsg);
+        return rem;
+    };
+
     const connectHost = await hostResolver.resolve();
     if (isCancelled()) {
         throw new Error('Client cancelled before upstream dial');
@@ -860,11 +973,12 @@ async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, is
 
     try {
         await new Promise((resolve, reject) => {
+            const connectBudget = remainingMs('Upstream SOCKS5 connect timeout');
             const timer = setTimeout(() => {
                 hostResolver.invalidate();
                 socket.destroy();
                 reject(new Error('Upstream SOCKS5 connect timeout'));
-            }, 15000);
+            }, connectBudget);
             const onConnect = () => {
                 clearTimeout(timer);
                 socket.off('error', onErr);
@@ -889,7 +1003,7 @@ async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, is
         const methods = hasAuth ? [0x00, 0x02] : [0x00];
         socket.write(Buffer.from([SOCKS_VER, methods.length, ...methods]));
 
-        const greeting = await readExact(socket, 2);
+        const greeting = await readExact(socket, 2, remainingMs('SOCKS5 handshake timeout'));
         if (greeting[0] !== SOCKS_VER || greeting[1] === 0xff) {
             socket.destroy();
             throw new Error('Upstream SOCKS5 rejected auth methods');
@@ -905,7 +1019,7 @@ async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, is
                 passBuf
             ]);
             socket.write(authReq);
-            const authResp = await readExact(socket, 2);
+            const authResp = await readExact(socket, 2, remainingMs('SOCKS5 handshake timeout'));
             if (authResp[1] !== 0x00) {
                 socket.destroy();
                 throw new Error('Upstream SOCKS5 authentication failed');
@@ -1174,7 +1288,12 @@ async function handleSocks5Client(clientSocket, upstream, {
     tcp2udpFallback = true,
     udpCapabilityBox = null,
     targetPolicy = {},
-    reportAnomaly = null
+    reportAnomaly = null,
+    resolveFailoverTargets = null,
+    reportTargetConnectResult = null,
+    connectBudgetMs = 13500,
+    attemptDialTimeoutMs = 6000,
+    attemptReplyTimeoutMs = 4500
 }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
@@ -1219,10 +1338,16 @@ async function handleSocks5Client(clientSocket, upstream, {
     clientSocket.once('error', cleanup);
 
     // Overlap WAN TCP + SOCKS5 auth handshake with local loopback SOCKS5 greeting
+    const effectiveConnectBudgetMs = Math.max(1200, Number(connectBudgetMs) || 13500);
+    const effectiveAttemptDialTimeoutMs = Math.max(500, Math.min(effectiveConnectBudgetMs, Number(attemptDialTimeoutMs) || 6000));
+    const effectiveAttemptReplyTimeoutMs = Math.max(400, Math.min(effectiveConnectBudgetMs, Number(attemptReplyTimeoutMs) || 4500));
+    const requestStartMs = Date.now();
+    const requestDeadline = requestStartMs + effectiveConnectBudgetMs;
     const upstreamPromise = connectUpstreamSocks5(upstream, {
         hostResolver,
         activeSockets,
-        isCancelled: () => closed || clientSocket.destroyed
+        isCancelled: () => closed || clientSocket.destroyed,
+        timeoutMs: effectiveAttemptDialTimeoutMs
     });
     upstreamPromise.catch(() => {});
 
@@ -1348,40 +1473,121 @@ async function handleSocks5Client(clientSocket, upstream, {
                 return;
             }
         }
-        upstreamSocket = await upstreamPromise;
-        if (closed || clientSocket.destroyed) {
-            cleanup();
-            return;
-        }
-        configureRelaySocket(upstreamSocket, cleanup);
-        upstreamSocket.once('error', cleanup);
-        upstreamSocket.once('close', cleanup);
-
         if (cmd === 0x01) {
-            // ---- TCP CONNECT (with bounded same-upstream retry on transient REP=0x01 peer handoff; NEVER direct egress!) ----
-            const upstreamReq = Buffer.concat([Buffer.from([SOCKS_VER, 0x01, 0x00]), target.raw]);
-            const maxTransientRetries = 2;
+            // ---- TCP CONNECT (with bounded same-upstream dial/handshake/CONNECT retry & DoH IP failover; NEVER direct egress!) ----
+            const initialCandidate = {
+                host: target.host,
+                port: target.port,
+                raw: target.raw,
+                kind: (target.atyp === 0x01 || target.atyp === 0x04) ? 'original-ip' : 'original-host',
+                isOriginal: true
+            };
+            const candidates = [];
+            const seenCandidates = new Set();
+            const pushCandidate = (cand) => {
+                if (!cand || !cand.host || !cand.raw) return;
+                const dedupKey = `${String(cand.host).toLowerCase()}:${cand.port}`;
+                if (seenCandidates.has(dedupKey)) return;
+                seenCandidates.add(dedupKey);
+                candidates.push(cand);
+            };
+
+            let failoverInfo = null;
+            if ((target.atyp === 0x01 || target.atyp === 0x04) && typeof resolveFailoverTargets === 'function') {
+                try {
+                    failoverInfo = resolveFailoverTargets(target.host, target.port) || null;
+                } catch {
+                    failoverInfo = null;
+                }
+            }
+
+            const validAlternates = [];
+            if (failoverInfo && Array.isArray(failoverInfo.candidates)) {
+                for (const alt of failoverInfo.candidates) {
+                    if (!alt || !alt.host) continue;
+                    const altPort = Number(alt.port || target.port);
+                    const altPolicy = evaluateRelayTargetPolicy(alt.host, altPort, targetPolicy);
+                    // Failover targets must strictly pass the transport firewall and NEVER redirect to local loopback.
+                    if (altPolicy.blocked || altPolicy.directLocalLoopback) continue;
+                    const altRaw = encodeSocks5TargetRaw(alt.host, altPort);
+                    if (!altRaw) continue;
+                    validAlternates.push({
+                        host: String(alt.host),
+                        port: altPort,
+                        raw: altRaw,
+                        kind: alt.kind === 'hostname' ? 'hostname' : 'sibling-ip',
+                        isOriginal: false
+                    });
+                }
+            }
+
+            if (failoverInfo?.unhealthy && validAlternates.length > 0) {
+                for (const alt of validAlternates) pushCandidate(alt);
+                pushCandidate(initialCandidate);
+            } else {
+                pushCandidate(initialCandidate);
+                for (const alt of validAlternates) pushCandidate(alt);
+            }
+
+            const maxAttempts = candidates.length > 1
+                ? Math.max(3, Math.min(4, candidates.length + 1))
+                : 3;
+            let candIdx = 0;
+            let sameCandRetryCount = 0;
+            let switchedCandidate = false;
             let respHead = null;
             let bound = null;
             let lastConnectErr = null;
+            let lastTriedTarget = candidates[0] || initialCandidate;
 
-            for (let attempt = 0; attempt <= maxTransientRetries; attempt += 1) {
+            for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+                const activeTarget = candidates[Math.min(candIdx, candidates.length - 1)] || initialCandidate;
+                lastTriedTarget = activeTarget;
+
                 if (attempt > 0) {
-                    const backoffMs = attempt === 1 ? 150 : 350;
-                    await new Promise((r) => setTimeout(r, backoffMs));
+                    const remBeforeBackoff = requestDeadline - Date.now();
+                    if (remBeforeBackoff < 350) {
+                        break;
+                    }
+                    const rawBackoffMs = switchedCandidate
+                        ? 30
+                        : (sameCandRetryCount <= 1 ? 150 : 350);
+                    const backoffMs = Math.min(rawBackoffMs, Math.max(0, remBeforeBackoff - 250));
+                    if (backoffMs > 0) {
+                        await new Promise((r) => setTimeout(r, backoffMs));
+                    }
                     if (closed || clientSocket.destroyed) {
                         cleanup();
                         return;
                     }
+                    const remForDial = requestDeadline - Date.now();
+                    if (remForDial < 250) {
+                        break;
+                    }
+                    const dialBudget = attempt < maxAttempts - 1
+                        ? Math.min(effectiveAttemptDialTimeoutMs, remForDial)
+                        : remForDial;
                     try {
                         upstreamSocket = await connectUpstreamSocks5(upstream, {
                             hostResolver,
                             activeSockets,
-                            isCancelled: () => closed || clientSocket.destroyed
+                            isCancelled: () => closed || clientSocket.destroyed,
+                            timeoutMs: dialBudget
                         });
                     } catch (retryDialErr) {
                         lastConnectErr = retryDialErr;
-                        break;
+                        respHead = null;
+                        bound = null;
+                        if (closed || clientSocket.destroyed) {
+                            cleanup();
+                            return;
+                        }
+                        if (!isRetryableUpstreamDialError(retryDialErr) || attempt >= maxAttempts - 1) {
+                            break;
+                        }
+                        sameCandRetryCount += 1;
+                        switchedCandidate = false;
+                        continue;
                     }
                     if (closed || clientSocket.destroyed) {
                         try { upstreamSocket?.destroy(); } catch { /* ignore */ }
@@ -1390,15 +1596,45 @@ async function handleSocks5Client(clientSocket, upstream, {
                     }
                     configureRelaySocket(upstreamSocket, cleanup);
                 } else {
-                    upstreamSocket.off('close', cleanup);
-                    upstreamSocket.off('error', cleanup);
-                    upstreamSocket.on('error', () => {});
+                    try {
+                        upstreamSocket = await upstreamPromise;
+                    } catch (initialDialErr) {
+                        lastConnectErr = initialDialErr;
+                        respHead = null;
+                        bound = null;
+                        if (closed || clientSocket.destroyed) {
+                            cleanup();
+                            return;
+                        }
+                        if (!isRetryableUpstreamDialError(initialDialErr) || attempt >= maxAttempts - 1) {
+                            break;
+                        }
+                        sameCandRetryCount += 1;
+                        switchedCandidate = false;
+                        continue;
+                    }
+                    if (closed || clientSocket.destroyed) {
+                        cleanup();
+                        return;
+                    }
+                    configureRelaySocket(upstreamSocket, cleanup);
                 }
+
+                upstreamSocket.off('close', cleanup);
+                upstreamSocket.off('error', cleanup);
+                upstreamSocket.on('error', () => {});
+
+                const hasUntriedFailover = candIdx + 1 < candidates.length;
+                const remForReply = Math.max(250, requestDeadline - Date.now());
+                const replyBudget = (hasUntriedFailover && attempt < maxAttempts - 1)
+                    ? Math.max(250, Math.min(effectiveAttemptReplyTimeoutMs, remForReply))
+                    : remForReply;
+                const upstreamReq = Buffer.concat([Buffer.from([SOCKS_VER, 0x01, 0x00]), activeTarget.raw]);
 
                 try {
                     upstreamSocket.write(upstreamReq);
-                    respHead = await readExact(upstreamSocket, 3);
-                    bound = await readSocks5Address(upstreamSocket);
+                    respHead = await readExact(upstreamSocket, 3, replyBudget);
+                    bound = await readSocks5Address(upstreamSocket, Math.max(200, Math.min(replyBudget, requestDeadline - Date.now())));
                     lastConnectErr = null;
                 } catch (ioErr) {
                     lastConnectErr = ioErr;
@@ -1407,17 +1643,70 @@ async function handleSocks5Client(clientSocket, upstream, {
                 }
 
                 if (respHead && respHead[1] === 0x00 && bound && !upstreamSocket.destroyed) {
+                    if (typeof reportTargetConnectResult === 'function' && (activeTarget.kind === 'original-ip' || activeTarget.kind === 'sibling-ip')) {
+                        try {
+                            reportTargetConnectResult({
+                                host: activeTarget.host,
+                                port: activeTarget.port,
+                                ok: true
+                            });
+                        } catch { /* ignore */ }
+                    }
                     upstreamSocket.once('error', cleanup);
                     upstreamSocket.once('close', cleanup);
                     break;
                 }
 
-                // Only retry transient General SOCKS server failure (0x01) or premature socket drop during sticky-peer rotation.
-                // Deterministic rejections (0x02 ruleset, 0x03 net unreachable, 0x04 host, 0x05 refused) fail immediately.
-                const canRetrySameUpstream = attempt < maxTransientRetries && (!respHead || respHead[1] === 0x01);
+                const repCode = respHead ? respHead[1] : null;
+                const ioRetryable = Boolean(!respHead && lastConnectErr && isRetryableUpstreamDialError(lastConnectErr));
+                const isTargetLevelFailure = (
+                    (repCode !== null && repCode !== 0x00 && repCode !== 0x02)
+                    || ioRetryable
+                );
+
+                if (
+                    isTargetLevelFailure
+                    && typeof reportTargetConnectResult === 'function'
+                    && (activeTarget.kind === 'original-ip' || activeTarget.kind === 'sibling-ip')
+                ) {
+                    try {
+                        reportTargetConnectResult({
+                            host: activeTarget.host,
+                            port: activeTarget.port,
+                            ok: false,
+                            repCode,
+                            reason: lastConnectErr ? inferRelayFailureReason(lastConnectErr) : 'upstream_socks_rejected'
+                        });
+                    } catch { /* ignore */ }
+                }
+
+                const remAfterAttempt = requestDeadline - Date.now();
+                if (
+                    isTargetLevelFailure
+                    && hasUntriedFailover
+                    && attempt < maxAttempts - 1
+                    && remAfterAttempt >= 350
+                ) {
+                    candIdx += 1;
+                    switchedCandidate = true;
+                    try { upstreamSocket?.destroy(); } catch { /* ignore */ }
+                    upstreamSocket = null;
+                    continue;
+                }
+
+                // Only retry same-target transient General SOCKS server failure (0x01) or transient socket drop/timeout.
+                // Deterministic rejections (0x02 ruleset, 0x03 net unreachable, 0x04 host, 0x05 refused) fail immediately
+                // when no failover alternative exists.
+                const canRetrySameUpstream = (
+                    attempt < maxAttempts - 1
+                    && remAfterAttempt >= 350
+                    && (repCode === 0x01 || ioRetryable)
+                );
                 if (!canRetrySameUpstream) {
                     break;
                 }
+                sameCandRetryCount += 1;
+                switchedCandidate = false;
                 try { upstreamSocket?.destroy(); } catch { /* ignore */ }
                 upstreamSocket = null;
             }
@@ -1430,8 +1719,8 @@ async function handleSocks5Client(clientSocket, upstream, {
                 emitSocksAnomaly({
                     stage: 'connect',
                     reason: 'upstream_socks_rejected',
-                    targetHost: target.host,
-                    targetPort: target.port,
+                    targetHost: lastTriedTarget?.host || target.host,
+                    targetPort: lastTriedTarget?.port || target.port,
                     repCode: failRep,
                     error: `SOCKS5 upstream CONNECT rejected (rep=${failRep})`
                 });
@@ -1452,6 +1741,15 @@ async function handleSocks5Client(clientSocket, upstream, {
             pipeline(upstreamSocket, clientSocket, cleanup);
             return;
         }
+
+        upstreamSocket = await upstreamPromise;
+        if (closed || clientSocket.destroyed) {
+            cleanup();
+            return;
+        }
+        configureRelaySocket(upstreamSocket, cleanup);
+        upstreamSocket.once('error', cleanup);
+        upstreamSocket.once('close', cleanup);
 
         if (cmd === 0xf1) {
             // ---- xfrpc-ios 0xF1 S5_UDP_CONN (single-destination length-prefixed UDP-over-TCP) ----
@@ -2254,7 +2552,12 @@ export async function startLocalProxyRelay(proxy, {
     protectedPorts = null,
     allowedLoopbackPorts = null,
     allowLoopbackCallbacks = false,
-    onAnomaly = null
+    onAnomaly = null,
+    resolveFailoverTargets = null,
+    reportTargetConnectResult = null,
+    connectBudgetMs = 13500,
+    attemptDialTimeoutMs = 6000,
+    attemptReplyTimeoutMs = 4500
 } = {}) {
     if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
         return null;
@@ -2327,7 +2630,12 @@ export async function startLocalProxyRelay(proxy, {
                 tcp2udpFallback: tcp2udpFallback !== false,
                 udpCapabilityBox: connUdpCapabilityBox,
                 targetPolicy,
-                reportAnomaly
+                reportAnomaly,
+                resolveFailoverTargets,
+                reportTargetConnectResult,
+                connectBudgetMs,
+                attemptDialTimeoutMs,
+                attemptReplyTimeoutMs
             });
         } else {
             handleHttpProxyClient(socket, connUpstream, {

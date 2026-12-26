@@ -402,10 +402,20 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     for (const secretKey of ['account_password', 'account_totp', 'password', 'totp', 'secret', 'rpcToken', 'knockToken']) {
         delete baseSpecForAudit[secretKey];
     }
+    const normalizedAuditStunServers = Array.isArray(baseSpecForAudit.webrtcStunServers)
+        ? baseSpecForAudit.webrtcStunServers
+            .map((item) => (typeof item === 'string'
+                ? item.trim()
+                : (item && typeof item === 'object' && typeof item.urls === 'string' ? item.urls.trim() : '')))
+            .filter((u) => /^stuns?:[a-zA-Z0-9._:[\]-]+$/i.test(u))
+            .filter((u, idx, arr) => arr.indexOf(u) === idx)
+            .slice(0, 3)
+        : [];
     const specForAudit = {
         ...baseSpecForAudit,
         ...hwAuditMeta,
-        os: canonicalAuditOs
+        os: canonicalAuditOs,
+        webrtcStunServers: normalizedAuditStunServers
     };
     const isDesktopWithoutWebcam = specForAudit.expectWebcam === false
         || (!specForAudit.webcamLabel && /\bMac\s+(?:mini|Studio|Pro)\b/i.test(String(specForAudit.deviceModel || '')));
@@ -922,6 +932,40 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         v.setFloat64(0, val, false);
         return '0x' + v.getUint32(0, false).toString(16).padStart(8, '0') + v.getUint32(4, false).toString(16).padStart(8, '0');
       };
+      const clampBudgetMs = (val, fallback, minMs, maxMs) => {
+        const n = Number(val);
+        return Number.isFinite(n) && n > 0 ? Math.max(minMs, Math.min(maxMs, Math.trunc(n))) : fallback;
+      };
+      const mediaProbeTimeoutMs = clampBudgetMs(__expected.mediaProbeTimeoutMs, 1500, 100, 5000);
+      const permProbeTimeoutMs = clampBudgetMs(__expected.permProbeTimeoutMs, 1500, 100, 5000);
+      const webrtcStunTimeoutMs = clampBudgetMs(__expected.webrtcStunTimeoutMs, 1200, 200, 3000);
+      const awaitBounded = (promiseOrFn, timeoutMs, fallbackVal) => {
+        let timer = null;
+        let settled = false;
+        return new Promise((resolve) => {
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            resolve({ timedOut: true, value: fallbackVal });
+          }, timeoutMs);
+          Promise.resolve()
+            .then(() => (typeof promiseOrFn === 'function' ? promiseOrFn() : promiseOrFn))
+            .then(
+              (value) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ timedOut: false, value });
+              },
+              () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ timedOut: false, value: fallbackVal, error: true });
+              }
+            );
+        });
+      };
 
       // 1. Engine, UA, Platform, oscpu, vendor, maxTouchPoints, buildID & Version Floor Coherence
       const ua = navigator.userAgent || '';
@@ -991,11 +1035,19 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
 
       // 2. WebIDL Prototype, Window/Document Globals & Cross-Realm [native code] Integrity
       const navProto = Object.getPrototypeOf(navigator);
-      const ownOverrides = (typeof Navigator === 'function' && navigator instanceof Navigator)
+      const baseOwnOverrides = (typeof Navigator === 'function' && navigator instanceof Navigator)
         ? Object.getOwnPropertyNames(navigator)
         : ['userAgent', 'appVersion', 'platform', 'vendor', 'oscpu', 'hardwareConcurrency', 'maxTouchPoints', 'languages', 'language', 'webdriver', 'pdfViewerEnabled', 'cookieEnabled']
           .filter((k) => Object.prototype.hasOwnProperty.call(navigator, k));
-      const autoGlobalRe = /^(\\$?cdc_|\\$chrome_asyncScriptInfo|__webdriver|__selenium|__fxdriver|__driver_|__playwright|__camoufox|__googleQr|__pw_|__puppeteer|__nightmare|_selenium|_Selenium_IDE_Recorder|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
+      const ownCameraNavProps = ['mozGetUserMedia', 'getUserMedia', 'webkitGetUserMedia']
+        .filter((k) => Object.prototype.hasOwnProperty.call(navigator, k));
+      const ownMediaDeviceProps = (typeof MediaDevices === 'function' && navigator.mediaDevices instanceof MediaDevices)
+        ? ['enumerateDevices', 'getUserMedia']
+          .filter((k) => Object.prototype.hasOwnProperty.call(navigator.mediaDevices, k))
+          .map((k) => 'mediaDevices.' + k)
+        : [];
+      const ownOverrides = [...new Set([...baseOwnOverrides, ...ownCameraNavProps, ...ownMediaDeviceProps])];
+      const autoGlobalRe = /^(\\$?cdc_|\\$chrome_asyncScriptInfo|__webdriver|__selenium|__fxdriver|__driver_|__playwright|__camoufox|__camera_|__googleQr|__pw_|__puppeteer|__nightmare|_selenium|_Selenium_IDE_Recorder|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
       const leakedWinGlobals = Object.getOwnPropertyNames(window).filter((k) => autoGlobalRe.test(k));
       let leakedDocGlobals = [];
       try {
@@ -1643,20 +1695,47 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           : ('0 跨系统/异构 CJK 字体泄漏 (' + __expected.os + ')' + (appleSystemAdvisory ? ' · 提示: -apple-system 由宿主机 CoreText 解析' : ''))
       );
 
-      // 13. Live WebRTC Local/Public IP Leak & OS Ephemeral UDP Port Range Coherence
+      // 13. Live WebRTC Local/Public IP Leak, Optional Bounded STUN srflx Probe & OS Ephemeral UDP Port Range Coherence
       let webrtcLeakedIps = [], webrtcPublicBypassIps = [], webrtcBadPorts = [], webrtcMacPortAdvisory = null, webrtcCandsCount = 0;
+      let webrtcSrflxIps = [];
+      let webrtcSrflxStatus = 'skipped';
+      const configuredStunServers = Array.isArray(__expected.webrtcStunServers)
+        ? __expected.webrtcStunServers
+          .map((s) => (typeof s === 'string' ? s.trim() : (s && typeof s.urls === 'string' ? s.urls.trim() : '')))
+          .filter((u) => /^stuns?:[a-zA-Z0-9._:[\\]-]+$/i.test(u))
+          .slice(0, 3)
+        : [];
+      const udpExplicitlyBlocked = __expected.udpMode === 'block-udp' || __expected.udpSupported === false;
+      const shouldProbeStun = configuredStunServers.length > 0 && !udpExplicitlyBlocked;
       try {
-        if (typeof RTCPeerConnection !== 'undefined') {
+        if (typeof RTCPeerConnection === 'undefined') {
+          webrtcSrflxStatus = 'blocked_or_unavailable';
+        } else {
+          const iceServers = shouldProbeStun ? configuredStunServers.map((urls) => ({ urls })) : [];
+          const probeBudgetMs = shouldProbeStun ? webrtcStunTimeoutMs : 700;
           const cands = await new Promise((resolve) => {
             const list = [];
-            const pc = new RTCPeerConnection({ iceServers: [] });
-            pc.createDataChannel('probe');
-            const timer = setTimeout(() => { try { pc.close(); } catch {} resolve(list); }, 700);
-            pc.onicecandidate = (e) => {
-              if (e.candidate && e.candidate.candidate) list.push(e.candidate.candidate);
-              else { clearTimeout(timer); try { pc.close(); } catch {} resolve(list); }
+            let finished = false;
+            let pc = null;
+            const finish = () => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(timer);
+              try { pc?.close(); } catch {}
+              resolve(list);
             };
-            pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => { clearTimeout(timer); resolve(list); });
+            const timer = setTimeout(finish, probeBudgetMs);
+            try {
+              pc = new RTCPeerConnection({ iceServers });
+              pc.createDataChannel('probe');
+              pc.onicecandidate = (e) => {
+                if (e && e.candidate && e.candidate.candidate) list.push(e.candidate.candidate);
+                else finish();
+              };
+              pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(finish);
+            } catch {
+              finish();
+            }
           });
           webrtcCandsCount = cands.length;
           const ephMin = __expected.os === 'linux' ? 32768 : 49152;
@@ -1669,6 +1748,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             const proto = String(parts[2] || '').toUpperCase();
             const addr = String(parts[4] || '').trim().replace(/^\\[|\\]$/g, '');
             const port = Number(parts[5]);
+            const typIdx = parts.indexOf('typ');
+            const candType = typIdx >= 0 && parts[typIdx + 1] ? String(parts[typIdx + 1]).toLowerCase() : '';
+            if (candType === 'srflx' && addr) webrtcSrflxIps.push(addr);
             const isMdns = /\\.local$/i.test(addr);
             const isPrivateIp = /^(?:0\\.|10\\.|127\\.|192\\.168\\.|169\\.254\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|192\\.0\\.0\\.|198\\.1[89]\\.|::$|::1$|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|::ffff:(?:0\\.|10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)|::ffff:(?:0{1,4}:0{0,4}$|7f[0-9a-f]{2}:|0?a[0-9a-f]{2}:|a9fe:|ac1[0-9a-f]:|c0a8:|64[4-7][0-9a-f]:)|64:ff9b::(?:0\\.|10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.))/i.test(addr);
             if (isPrivateIp) {
@@ -1686,8 +1768,19 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
               }
             }
           }
+          if (webrtcPublicBypassIps.length > 0 || (webrtcSrflxIps.length > 0 && webrtcLeakedIps.length > 0)) {
+            webrtcSrflxStatus = 'leaked';
+          } else if (webrtcSrflxIps.length > 0) {
+            webrtcSrflxStatus = 'verified';
+          } else if (shouldProbeStun || udpExplicitlyBlocked) {
+            webrtcSrflxStatus = 'blocked_or_unavailable';
+          } else {
+            webrtcSrflxStatus = 'skipped';
+          }
         }
-      } catch {}
+      } catch {
+        webrtcSrflxStatus = (shouldProbeStun || udpExplicitlyBlocked) ? 'blocked_or_unavailable' : 'skipped';
+      }
       const webrtcOk = webrtcLeakedIps.length === 0 && webrtcPublicBypassIps.length === 0 && webrtcBadPorts.length === 0;
       pushCheck(
         '13. WebRTC 局域网 IP 防泄漏',
@@ -1698,45 +1791,75 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             ? ('代理旁路公网 IP 泄漏: ' + webrtcPublicBypassIps.join(', ') + ' ≠ ' + __expected.expectedPublicIp)
             : (webrtcBadPorts.length
               ? ('UDP 临时端口越界 (' + __expected.os + '): ' + webrtcBadPorts.join(', '))
-              : ('0 内网/旁路 IP 泄漏 · 端口合规 (ICE 候选=' + webrtcCandsCount + ')' + (webrtcMacPortAdvisory ? (' · ' + webrtcMacPortAdvisory) : ''))))
+              : ('0 内网/旁路 IP 泄漏 · 端口合规 (ICE 候选=' + webrtcCandsCount + ' · srflx=' + webrtcSrflxStatus + ')' + (webrtcMacPortAdvisory ? (' · ' + webrtcMacPortAdvisory) : ''))))
       );
 
       // 14. WebIDL ReportingObserver & Geolocation Permission State Hygiene (strictly passive — never trigger permission doorhanger on auto-load)
       let geoPermState = 'unknown';
+      let geoPermTimedOut = false;
       const hasReportingObs = typeof window.ReportingObserver === 'function';
       try {
         if (navigator.permissions && typeof navigator.permissions.query === 'function') {
-          const st = await navigator.permissions.query({ name: 'geolocation' });
-          geoPermState = st ? st.state : 'unknown';
+          const geoRes = await awaitBounded(
+            () => navigator.permissions.query({ name: 'geolocation' }),
+            permProbeTimeoutMs,
+            null
+          );
+          if (geoRes.timedOut) {
+            geoPermTimedOut = true;
+            geoPermState = 'timeout';
+          } else {
+            geoPermState = geoRes.value ? geoRes.value.state : 'unknown';
+          }
         }
       } catch {}
       pushCheck(
         '14. WebIDL 构造器与权限状态',
-        hasReportingObs && geoPermState !== 'granted',
+        hasReportingObs && geoPermState !== 'granted' && !geoPermTimedOut,
         'ReportingObserver=' + (hasReportingObs ? 'native' : 'missing') + ' · geoPermission=' + geoPermState
       );
 
       // 15. Virtual Camera & MediaDevices Spoofing Isolation (strictly passive — never call getUserMedia on auto-load)
       let mediaNative = false, camPermState = 'unknown', micPermState = 'unknown';
       let camDevsCount = 0, micDevsCount = 0, unpermittedMediaLabelLeak = false;
+      let mediaDevicesTimedOut = false, camPermTimedOut = false, micPermTimedOut = false;
       try {
         const md = navigator.mediaDevices;
         if (md && typeof md.enumerateDevices === 'function' && typeof md.getUserMedia === 'function') {
           const enumNative = nativeRe.test(fnToString.call(md.enumerateDevices));
           const gumNative = nativeRe.test(fnToString.call(md.getUserMedia));
           mediaNative = enumNative && (gumNative || __expected.cameraInjected === true);
-          const list = await md.enumerateDevices();
-          for (const d of (list || [])) {
-            if (d.kind === 'videoinput') camDevsCount++;
-            if (d.kind === 'audioinput') micDevsCount++;
-            if (d.label && String(d.label).trim() !== '') unpermittedMediaLabelLeak = true;
+          const enumRes = await awaitBounded(() => md.enumerateDevices(), mediaProbeTimeoutMs, null);
+          if (enumRes.timedOut) {
+            mediaDevicesTimedOut = true;
+          } else {
+            for (const d of (enumRes.value || [])) {
+              if (d.kind === 'videoinput') camDevsCount++;
+              if (d.kind === 'audioinput') micDevsCount++;
+              if (d.label && String(d.label).trim() !== '') unpermittedMediaLabelLeak = true;
+            }
           }
         }
         if (navigator.permissions && typeof navigator.permissions.query === 'function') {
-          try { const s = await navigator.permissions.query({ name: 'camera' }); camPermState = s ? s.state : 'unknown'; } catch {}
-          try { const s = await navigator.permissions.query({ name: 'microphone' }); micPermState = s ? s.state : 'unknown'; } catch {}
+          const [camRes, micRes] = await Promise.all([
+            awaitBounded(() => navigator.permissions.query({ name: 'camera' }), permProbeTimeoutMs, null),
+            awaitBounded(() => navigator.permissions.query({ name: 'microphone' }), permProbeTimeoutMs, null)
+          ]);
+          if (camRes.timedOut) {
+            camPermTimedOut = true;
+            camPermState = 'timeout';
+          } else if (camRes.value) {
+            camPermState = camRes.value.state || 'unknown';
+          }
+          if (micRes.timedOut) {
+            micPermTimedOut = true;
+            micPermState = 'timeout';
+          } else if (micRes.value) {
+            micPermState = micRes.value.state || 'unknown';
+          }
         }
       } catch {}
+      const permissionsTimedOut = geoPermTimedOut || camPermTimedOut || micPermTimedOut;
       const isHeadlessMacDesktop = __expected.os === 'macos' && /\\bMac\\s+(?:mini|Studio|Pro)\\b/i.test(String(__expected.deviceModel || ''));
       const camCountOk = __expected.expectWebcam === false
         ? camDevsCount === 0
@@ -1746,6 +1869,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         : (__expected.expectMic === true ? micDevsCount >= 1 : (isHeadlessMacDesktop ? micDevsCount >= 0 : micDevsCount >= 1));
       const fakeStreamsDisabledOk = __expected.fakeMediaStreams !== true;
       const cameraSpoofOk = mediaNative
+        && !mediaDevicesTimedOut
+        && !camPermTimedOut
+        && !micPermTimedOut
         && camCountOk
         && micCountOk
         && !unpermittedMediaLabelLeak
@@ -1755,13 +1881,17 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       pushCheck(
         '15. 摄像头与媒体设备伪装',
         cameraSpoofOk,
-        unpermittedMediaLabelLeak
-          ? '未授权状态下泄漏了真实媒体设备标签'
-          : (__expected.fakeMediaStreams === true
-            ? '配置异常: fakeMediaStreams 不应为 true'
-            : (!mediaNative
-              ? 'MediaDevices 原型方法被非预期 JS 包装篡改'
-              : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || (camDevsCount === 0 ? '无内置摄像头' : 'Integrated Camera')) + (__expected.cameraInjected ? ' (虚拟源已挂载)' : '') + ' · perm=' + camPermState)))
+        mediaDevicesTimedOut
+          ? ('enumerateDevices() 超时 (' + mediaProbeTimeoutMs + 'ms, 疑似 AVFoundation 阻塞)')
+          : ((camPermTimedOut || micPermTimedOut)
+            ? ('media permissions.query() 超时 (' + permProbeTimeoutMs + 'ms, cam=' + camPermState + ', mic=' + micPermState + ')')
+            : (unpermittedMediaLabelLeak
+              ? '未授权状态下泄漏了真实媒体设备标签'
+              : (__expected.fakeMediaStreams === true
+                ? '配置异常: fakeMediaStreams 不应为 true'
+                : (!mediaNative
+                  ? 'MediaDevices 原型方法被非预期 JS 包装篡改'
+                  : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || (camDevsCount === 0 ? '无内置摄像头' : 'Integrated Camera')) + (__expected.cameraInjected ? ' (虚拟源已挂载)' : '') + ' · perm=' + camPermState)))))
       );
 
       // 16. Peripheral & Privacy Hardening (Firefox 159 Stock WebIDL + Audio outputLatency State Coherence)
@@ -2260,11 +2390,40 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           + '</div>'
         )).join('');
         try {
+          const trimFpStr = (val, maxLen) => {
+            const s = String(val ?? '').trim();
+            if (!s || s === 'unavailable') return null;
+            return s.length > maxLen ? s.slice(0, maxLen) : s;
+          };
+          const fpSummary = {
+            ua: trimFpStr(ua, 200),
+            platform: trimFpStr(actualPlatform, 64),
+            cores: Number.isInteger(actualCores) ? actualCores : null,
+            webglVendor: trimFpStr(glVendor, 120),
+            webglRenderer: trimFpStr(glRenderer, 160),
+            canvasHash: trimFpStr(canvasHash, 32),
+            audioSampleRate: typeof sampleRate === 'number' && Number.isFinite(sampleRate) ? sampleRate : null,
+            screen: (Number.isFinite(screen?.width) && Number.isFinite(screen?.height))
+              ? (screen.width + 'x' + screen.height)
+              : null,
+            dpr: Number.isFinite(dprNum) ? Number(dprNum.toFixed(3)) : null,
+            timezone: trimFpStr(actualTz, 64),
+            language: trimFpStr(actualLang, 32),
+            voicesCount: Array.isArray(voices) ? voices.length : 0,
+            webrtcSrflxStatus,
+            webrtcCandidatesCount: webrtcCandsCount,
+            mediaDevicesTimedOut,
+            permissionsTimedOut
+          };
           grid.dataset.auditDone = '1';
           grid.dataset.auditJson = JSON.stringify({
             passedCount,
             totalCount: checks.length,
             allPassed,
+            mediaDevicesTimedOut,
+            permissionsTimedOut,
+            webrtcSrflxStatus,
+            fpSummary,
             failedChecks: checks.filter((c) => !c.ok).map((c) => ({ name: c.name, detail: c.detail })),
             checks: checks.map((c) => ({ name: c.name, ok: c.ok, detail: c.detail }))
           });

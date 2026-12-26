@@ -335,8 +335,21 @@ test('Phase 3 Contract 2: Local headed host-architecture affinity vs tp5 headles
             cloudMode: false,
             webglDonor: ['Apple', 'Apple M1, or similar']
         }),
+        true,
+        'Local headed Apple Silicon Mac targeting Apple Silicon Mac must default canvas_noise=true (deterministic CanvasRandomization FPP prevents cross-profile Canvas 2D clustering)'
+    );
+    assert.equal(
+        resolveDefaultCanvasNoise({
+            targetOs: 'macos',
+            hostPlatform: 'darwin',
+            hostCpuModel: 'Apple M4 Max',
+            headless: false,
+            cloudMode: false,
+            webglDonor: ['Apple', 'Apple M1, or similar'],
+            explicitCanvasMode: 'real'
+        }),
         false,
-        'Local headed Apple Silicon Mac targeting Apple Silicon Mac must default canvas_noise=false'
+        'Explicit canvas real opt-out must still disable canvas_noise on Apple Silicon'
     );
 });
 

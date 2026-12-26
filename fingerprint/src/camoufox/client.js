@@ -131,6 +131,17 @@ const FORBIDDEN_UA_PATTERNS =
 let cachedCamoufoxModule = null;
 let cachedCamoufoxWarningsMod = undefined;
 
+function isGeolocationProviderPinned(prefs) {
+    if (!prefs || typeof prefs !== 'object') return false;
+    if (prefs['geo.enabled'] === false) return true;
+    const netUrl = prefs['geo.provider.network.url'];
+    return (
+        prefs['geo.provider.use_corelocation'] === false &&
+        typeof netUrl === 'string' &&
+        netUrl.startsWith('data:application/json,')
+    );
+}
+
 async function invokeCamoufoxWithExpectedGeoWarningFilter(fn, suppressProxyWithoutGeoip = false) {
     if (!suppressProxyWithoutGeoip) {
         return fn();
@@ -147,7 +158,10 @@ async function invokeCamoufoxWithExpectedGeoWarningFilter(fn, suppressProxyWitho
     if (Array.isArray(outcome?.warnings)) {
         for (const w of outcome.warnings) {
             const msg = String(w?.message || '');
-            if (w?.category === 'LeakWarning' && msg.includes('pass `geoip=True`')) {
+            if (
+                w?.category === 'LeakWarning' &&
+                (msg.includes('pass `geoip=True`') || msg.includes('proxy_without_geoip'))
+            ) {
                 continue;
             }
             if (typeof emitWarnFn === 'function') {
@@ -2281,7 +2295,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     !geoip &&
                         normalizedProxy &&
                         !shouldInjectConfigGeolocation &&
-                        sharedPrefs['geo.provider.use_corelocation'] === false
+                        isGeolocationProviderPinned(sharedPrefs)
                 );
                 context = typeof newContextFn === 'function'
                     ? await invokeCamoufoxWithExpectedGeoWarningFilter(
@@ -2382,9 +2396,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     !geoip &&
                         normalizedProxy &&
                         !shouldInjectConfigGeolocation &&
-                        launchOpts.firefox_user_prefs?.['geo.provider.use_corelocation'] === false &&
-                        typeof launchOpts.firefox_user_prefs?.['geo.provider.network.url'] === 'string' &&
-                        launchOpts.firefox_user_prefs['geo.provider.network.url'].startsWith('data:application/json,')
+                        isGeolocationProviderPinned(launchOpts.firefox_user_prefs)
                 );
                 let launchedHandle = null;
                 try {
