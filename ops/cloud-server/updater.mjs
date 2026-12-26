@@ -32,6 +32,9 @@ export const ALLOWED_EXACT_FILES = new Set([
     '.release-meta.json'
 ]);
 
+const RELEASE_META_REL_PATHS = Object.freeze(['.release-meta.json', 'shared/.release-meta.json']);
+const RELEASE_META_REL_SET = new Set(RELEASE_META_REL_PATHS);
+
 export const DEFAULT_UPDATER_PRODUCT_ID = 'platform-studio';
 
 const UPDATER_PRODUCT_ALIASES = Object.freeze({
@@ -332,13 +335,17 @@ export function createCloudUpdater(options = {}) {
     }
 
     function readReleaseMeta() {
-        try {
-            if (!fs.existsSync(releaseMetaPath)) return null;
-            const parsed = JSON.parse(fs.readFileSync(releaseMetaPath, 'utf8'));
-            return parsed && typeof parsed === 'object' ? parsed : null;
-        } catch {
-            return null;
+        const candidates = [releaseMetaPath, path.join(appRoot, 'shared', '.release-meta.json')];
+        for (const cand of candidates) {
+            try {
+                if (!fs.existsSync(cand)) continue;
+                const parsed = JSON.parse(fs.readFileSync(cand, 'utf8'));
+                if (parsed && typeof parsed === 'object') return parsed;
+            } catch {
+                // Fall through to next candidate
+            }
         }
+        return null;
     }
 
     function getActiveStreamCountSafe() {
@@ -624,7 +631,7 @@ export function createCloudUpdater(options = {}) {
         let hasCodeChange = false;
 
         for (const item of stagedFiles) {
-            if (item.rel === '.release-meta.json') continue;
+            if (RELEASE_META_REL_SET.has(item.rel)) continue;
             const destPath = path.join(appRoot, item.rel);
             const changed = !filesAreIdentical(item.full, destPath);
             if (!changed) continue;
@@ -641,7 +648,7 @@ export function createCloudUpdater(options = {}) {
         }
 
         // If all non-metadata staged files are under cloud-server/public/ or public-app/ (or only those changed), treat as static-only.
-        const payloadFiles = stagedFiles.filter((item) => item.rel !== '.release-meta.json');
+        const payloadFiles = stagedFiles.filter((item) => !RELEASE_META_REL_SET.has(item.rel));
         const allStagedStatic = payloadFiles.length > 0 && payloadFiles.every(
             (item) => item.rel.startsWith('cloud-server/public/') || item.rel.startsWith('cloud-server/public-app/')
         );
@@ -748,8 +755,10 @@ export function createCloudUpdater(options = {}) {
     }
 
     function readStagedReleaseMeta(stagingDir) {
-        const stagedMetaPath = path.join(stagingDir, '.release-meta.json');
-        if (!fs.existsSync(stagedMetaPath)) return null;
+        const stagedMetaPath = RELEASE_META_REL_PATHS
+            .map((rel) => path.join(stagingDir, rel))
+            .find((p) => fs.existsSync(p));
+        if (!stagedMetaPath) return null;
         try {
             const parsed = JSON.parse(fs.readFileSync(stagedMetaPath, 'utf8'));
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

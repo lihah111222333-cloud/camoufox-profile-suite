@@ -152,7 +152,7 @@ test('updater.mjs allows extensions/ + .release-meta.json, blocks cross-product 
         assert.equal(legacyRes.hotReloaded, true);
         assert.equal(legacyRes.restartRequired, false);
 
-        // 4. Static-only archive WITH .release-meta.json still hot-reloads without restarting
+        // 4. Static-only archive WITH .release-meta.json or shared/.release-meta.json still hot-reloads without restarting
         const staticWithMetaTar = makeTarBuffer({
             '.release-meta.json': JSON.stringify({ schema: 1, product: 'platform-studio', version: '1.1.95' }),
             'cloud-server/public/index.html': '<h1>studio-static-v3</h1>\n'
@@ -161,6 +161,24 @@ test('updater.mjs allows extensions/ + .release-meta.json, blocks cross-product 
         assert.equal(staticRes.ok, true);
         assert.equal(staticRes.hotReloaded, true);
         assert.equal(staticRes.restartRequired, false);
+
+        // 4b. Legacy-updater-compatible shared/.release-meta.json is read for product check and ignored in static-only classification
+        const sharedMetaMismatchTar = makeTarBuffer({
+            'shared/.release-meta.json': JSON.stringify({ schema: 1, product: 'cloud-baas', version: '1.0.0' }),
+            'cloud-server/public/index.html': '<h1>wrong-product</h1>\n'
+        });
+        await assert.rejects(
+            () => studioUpdater.applyTarballBuffer(sharedMetaMismatchTar),
+            (err) => err.status === 409 && err.code === 'release_product_mismatch'
+        );
+        const sharedMetaStaticTar = makeTarBuffer({
+            'shared/.release-meta.json': JSON.stringify({ schema: 1, product: 'platform-studio', version: '1.1.95' }),
+            'cloud-server/public/index.html': '<h1>studio-static-v4</h1>\n'
+        });
+        const sharedStaticRes = await studioUpdater.applyTarballBuffer(sharedMetaStaticTar, { product: 'platform-studio' });
+        assert.equal(sharedStaticRes.ok, true);
+        assert.equal(sharedStaticRes.hotReloaded, true);
+        assert.equal(sharedStaticRes.restartRequired, false);
 
         // 5. Valid promo-cloud archive with extensions/ succeeds on promo-cloud host
         const promoRes = await promoUpdater.applyTarballBuffer(promoTar, { product: 'promo-cloud' });
@@ -401,6 +419,27 @@ test('publish-cloud-release --product packs strictly by manifest include/exclude
         // Also check collectProductReleaseEntries directly
         const directEntries = collectProductReleaseEntries(repo, promoManifest);
         assert.ok(directEntries.some((e) => e.dst === 'cloud-server/public-app/index.html'));
+
+        // 4. Default platform-studio release places metadata in shared/.release-meta.json so legacy live updaters accept it
+        const studioPkg = buildReleaseTarball(REPO_ROOT);
+        assert.equal(studioPkg.product, 'platform-studio');
+        assert.ok(studioPkg.files.includes('shared/.release-meta.json'));
+        assert.equal(studioPkg.files.includes('.release-meta.json'), false);
+        const legacyPrefixes = ['cloud-server/', 'desktop/', 'src/', 'shared/', 'scripts/'];
+        const legacyExact = new Set(['package.json', 'package-lock.json']);
+        for (const f of studioPkg.files) {
+            assert.ok(
+                legacyExact.has(f) || legacyPrefixes.some((p) => f.startsWith(p)),
+                `default platform-studio file incompatible with legacy updater allowlist: ${f}`
+            );
+        }
+        assert.ok(studioPkg.files.some((f) => f.startsWith('cloud-server/core/')));
+        assert.ok(studioPkg.files.some((f) => f.startsWith('desktop/core/')));
+        assert.ok(studioPkg.files.some((f) => f.startsWith('src/transport/')));
+        assert.ok(studioPkg.files.some((f) => f.startsWith('shared/contracts/')));
+        assert.ok(studioPkg.files.some((f) => f.startsWith('shared/extensions/')));
+        assert.ok(studioPkg.files.some((f) => f.startsWith('cloud-server/migrations/005')));
+        assert.ok(studioPkg.files.some((f) => f.startsWith('cloud-server/migrations/006')));
     } finally {
         fs.rmSync(repo, { recursive: true, force: true });
     }

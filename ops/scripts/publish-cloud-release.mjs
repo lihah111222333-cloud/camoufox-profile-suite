@@ -667,12 +667,18 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, {
         if (patch) {
             files = selectPatchFiles(staged, stageDir, patch);
         } else {
+            // Default platform-studio compatibility bundles place release metadata under `shared/.release-meta.json`
+            // so legacy live updaters (allowlist: cloud-server/, desktop/, src/, shared/, scripts/) accept first-time
+            // hot upgrades cleanly without 400 PATH_NOT_ALLOWLISTED. Strict cloud-only products keep root `.release-meta.json`.
+            const metaRel = useStrictManifestMode ? '.release-meta.json' : 'shared/.release-meta.json';
+            const metaAbs = path.join(stageDir, metaRel);
+            fs.mkdirSync(path.dirname(metaAbs), { recursive: true });
             fs.writeFileSync(
-                path.join(stageDir, '.release-meta.json'),
+                metaAbs,
                 `${JSON.stringify(releaseMeta, null, 2)}\n`,
                 'utf8'
             );
-            files = ['.release-meta.json', ...staged];
+            files = staged.includes(metaRel) ? staged : [metaRel, ...staged];
         }
 
         fs.mkdirSync(path.dirname(tarPath), { recursive: true });

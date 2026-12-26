@@ -552,10 +552,13 @@ export function runG3ArchiveAudit({
             violations.push(`Unsupported artifact type (expected .tar.gz/.tgz or directory): ${resolvedArtifact}`);
         }
 
-        // Verify .release-meta.json / .sdk-meta.json, SDK byte markers, & Node syntax on extracted/directory files
+        // Verify .release-meta.json (root preferred, shared/.release-meta.json compat fallback) / .sdk-meta.json, SDK byte markers, & Node syntax
         if (inspectRoot && fs.existsSync(inspectRoot)) {
-            const metaPath = path.join(inspectRoot, '.release-meta.json');
-            if (fs.existsSync(metaPath)) {
+            const metaPath = [
+                path.join(inspectRoot, '.release-meta.json'),
+                path.join(inspectRoot, 'shared', '.release-meta.json')
+            ].find((p) => fs.existsSync(p));
+            if (metaPath) {
                 try {
                     releaseMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
                     if (releaseMeta?.product !== manifest.id) {
@@ -742,9 +745,12 @@ function httpProbe(port, reqPath, { method = 'GET', timeoutMs = 1500 } = {}) {
 }
 
 function resolveCloudEntryInsideProbeDir(probeDir, manifest) {
-    const metaPath = path.join(probeDir, '.release-meta.json');
+    const metaPath = [
+        path.join(probeDir, '.release-meta.json'),
+        path.join(probeDir, 'shared', '.release-meta.json')
+    ].find((p) => fs.existsSync(p));
     const candidates = [];
-    if (fs.existsSync(metaPath)) {
+    if (metaPath) {
         try {
             const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
             if (meta?.cloudEntry) candidates.push(path.join(probeDir, meta.cloudEntry));
