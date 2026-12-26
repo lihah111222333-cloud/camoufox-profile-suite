@@ -998,6 +998,14 @@ export const api = {
     });
   },
 
+  edgeTunnelEgress(limit = 2000): Promise<{
+    ok: boolean;
+    total?: number;
+    egress?: Array<{ kind: string; host?: string; port?: number; username?: string; password?: string; sn?: string | null; region?: string | null; entry?: string }>;
+  }> {
+    return cmd("edge.tunnelEgress", { limit });
+  },
+
   adminGateStatus(verifyOnline = false): Promise<AdminGateStatus> {
     return cmd<AdminGateStatus>("admin_gate_status", { verifyOnline });
   },
@@ -1828,6 +1836,8 @@ export const api = {
     filter?: string;
     forceRefresh?: boolean;
   }): Promise<AccountManagerListResult> => cmd<AccountManagerListResult>("accounts_list", params ?? {}),
+  accountsProfileProxy: (email: string): Promise<{ ok: boolean; error?: string; proxy?: { kind: string; host: string; port: number; username?: string; password?: string } }> =>
+    cmd("accounts_profile_proxy", { email }),
   accountsRefresh: (email?: string): Promise<AccountManagerRefreshResult> =>
     cmd<AccountManagerRefreshResult>("accounts_refresh", email ? { email } : {}),
   accountsSecretReveal: (

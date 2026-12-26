@@ -17,8 +17,10 @@ import {
   type AccountSyncFlushResult,
   type AccountVaultConfigStatus,
   type CloudMemberSummary,
+  type LocalProxy,
 } from "../api";
 import { MaskedSecretCell } from "./MaskedSecretCell";
+import { ProxyQrModal } from "./ProxyQrModal";
 
 type FilterKey =
   | "all"
@@ -144,6 +146,43 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [qrProxy, setQrProxy] = useState<LocalProxy | null>(null);
+
+  const openExitQr = useCallback(async (item: AccountManagerItem) => {
+    const sn = item.exit?.sn;
+    if (!sn) { setNotice("该账号没有出口隧道，无法生成二维码"); return; }
+    try {
+      let px: { kind: string; host: string; port: number; username?: string; password?: string; region?: string | null } | null = null;
+      try {
+        const pr = await api.accountsProfileProxy(item.email);
+        if (pr && pr.ok && pr.proxy && pr.proxy.host) px = pr.proxy;
+      } catch { /* fall back to edge */ }
+      if (!px) {
+        const res = await Promise.race([
+          api.edgeTunnelEgress(2000),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("phone-edge 无响应")), 8000)),
+        ]);
+        const hit = (res.egress || []).find((e) => e && e.sn === sn);
+        if (hit && hit.host) px = { kind: hit.kind || "socks5", host: hit.host, port: Number(hit.port || 0), username: hit.username, password: hit.password, region: hit.region };
+      }
+      if (!px || !px.host) { setNotice("未找到出口隧道 " + sn + " 的代理信息（本地档案没有 proxy，phone-edge 也未连接）"); return; }
+      setQrProxy({
+        id: "tunnel-" + sn,
+        name: sn,
+        kind: px.kind || "socks5",
+        host: px.host,
+        port: Number(px.port || 0),
+        username: px.username || null,
+        password: px.password || null,
+        last_country: px.region || null,
+        last_ip: item.exit.ip || null,
+        rotate_url: null,
+        checker_url: null,
+      });
+    } catch (e) {
+      setNotice("获取出口代理失败：" + String((e as { message?: string })?.message || e).slice(0, 160));
+    }
+  }, []);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
@@ -2011,6 +2050,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                                 失联
                               </span>
                             )}
+                            <button type="button" className="ghost" style={{ padding: "2px 7px", fontSize: 11 }} onClick={() => void openExitQr(item)} title="手机扫码连接该出口代理">二维码</button>
                           </div>
                           {item.exit.ip && (
                             <div style={{ fontSize: 11, fontFamily: "var(--mono)", color: "var(--text-dim)" }}>
@@ -3118,6 +3158,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
           </div>
         </div>
       )}
+      {qrProxy && <ProxyQrModal proxy={qrProxy} onClose={() => setQrProxy(null)} />}
     </div>
   );
 }
