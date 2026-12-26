@@ -557,3 +557,49 @@ test('regression: multi-platform universal hot-patch overwrite synchronizes SHA-
         fs.rmSync(appRoot, { recursive: true, force: true });
     }
 });
+
+test('P1-7 regression: resolveReleaseAsset locates product-scoped metadata in manifest.products', () => {
+    const appRoot = createMockAppRoot();
+    try {
+        const releasesDir = path.join(appRoot, 'cloud-server', 'data', 'releases');
+        fs.mkdirSync(releasesDir, { recursive: true });
+        const payload = Buffer.from('OPERATOR_WINDOWS_INSTALLER_BYTES');
+        const digest = sha256(payload);
+        const filename = 'Camoufox-Operator-1.2.3-x64-setup.exe';
+        fs.writeFileSync(path.join(releasesDir, filename), payload);
+        // Write manifest with asset registered ONLY under manifest.products (not editions/platforms/assets)
+        fs.writeFileSync(
+            path.join(releasesDir, 'latest.json'),
+            JSON.stringify({
+                version: '1.1.95',
+                platforms: {},
+                editions: {},
+                products: {
+                    'operator-client': {
+                        product: 'operator-client',
+                        edition: 'client',
+                        version: '1.2.3',
+                        platforms: {
+                            'windows-x64': {
+                                filename,
+                                size: payload.length,
+                                sha256: digest
+                            }
+                        }
+                    }
+                },
+                assets: {}
+            }, null, 2)
+        );
+
+        const updater = createCloudUpdater({ appRoot });
+        const resolved = updater.resolveReleaseAsset(filename);
+        assert.ok(resolved);
+        assert.equal(resolved.product, 'operator-client');
+        assert.equal(resolved.edition, 'client');
+        assert.equal(resolved.version, '1.2.3');
+        assert.equal(resolved.etag, `"${digest}"`);
+    } finally {
+        fs.rmSync(appRoot, { recursive: true, force: true });
+    }
+});

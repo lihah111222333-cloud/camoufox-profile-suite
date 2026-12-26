@@ -144,7 +144,7 @@ function parseDisabledExtensionsSet(explicitDisabled = undefined) {
 
 function fallbackRedactSecrets(input) {
     return String(input || '')
-        .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s@"'<>]+)@/gi, '$1[REDACTED]@')
+        .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s"'<>]+)@/gi, '$1[REDACTED]@')
         .replace(/1\/\/[A-Za-z0-9_\-]+/g, '1//<rt>')
         .replace(/ya29\.[A-Za-z0-9_\-.]+/g, 'ya29.<at>')
         .replace(/GOCSPX-[A-Za-z0-9_\-]+/g, 'GOCSPX-<secret>')
@@ -1115,8 +1115,8 @@ function clearLoginFailure(key) {
     loginAttempts.delete(key);
 }
 
-function redactProfileForUser(profile, perms, activeSession, { redactProxy = true, localLease = null } = {}) {
-    const canReveal = perms.includes('reveal_secrets');
+function redactProfileForUser(profile, perms, activeSession, { redactProxy = true, localLease = null, allowRawSecretReveal = true } = {}) {
+    const canReveal = Boolean(allowRawSecretReveal) && perms.includes('reveal_secrets');
     const copy = {
         ...profile,
         permissions: perms,
@@ -1144,9 +1144,11 @@ function redactProfileForUser(profile, perms, activeSession, { redactProxy = tru
     if (!canReveal) {
         copy.account_password = copy.account_password ? '••••••••' : '';
         copy.account_totp = copy.account_totp ? '••••••••' : '';
-        if (redactProxy && copy.proxy && typeof copy.proxy === 'object') {
+        if ((redactProxy || !allowRawSecretReveal) && copy.proxy && typeof copy.proxy === 'object') {
             copy.proxy = {
                 ...copy.proxy,
+                ...(copy.proxy.username !== undefined ? { username: '' } : {}),
+                ...(copy.proxy.password !== undefined ? { password: '' } : {}),
                 display: copy.proxy.host && copy.proxy.port
                     ? `${copy.proxy.kind || 'socks5'}://${copy.proxy.host}:${copy.proxy.port}`
                     : (copy.proxy.display || '')
@@ -1342,6 +1344,7 @@ export function createCloudGateway({
         if (fs.existsSync(bundledApp)) return bundledApp;
         return null;
     })();
+    const usedDisplays = new Set();
     const cloudBaasSessions = (
         cloudBaasSessionsModule
         && typeof cloudBaasSessionsModule.createCloudBaasSessionManager === 'function'
@@ -1351,6 +1354,7 @@ export function createCloudGateway({
             productId: gatewayProductId,
             tenantId: gatewayTenantId,
             s2sTokens,
+            usedDisplays,
             allowedFrameAncestors: globalFrameAncestors,
             trustProxy,
             ...(cloudBaasOptions && typeof cloudBaasOptions === 'object' ? cloudBaasOptions : {})
@@ -3905,7 +3909,6 @@ export function createCloudGateway({
     }
 
     let updater = null;
-    const usedDisplays = new Set();
     let vaultRunnerInstance = null;
 
     function getTotalActiveStreamCount() {
@@ -4585,6 +4588,9 @@ export function createCloudGateway({
                 || pathname === '/api/admin/sync/pull-profile'
                 || pathname === '/api/sync/push-profile'
                 || pathname === '/api/admin/sync/push-profile'
+                || pathname.startsWith('/api/sync/lease/')
+                || pathname === '/api/v1/leases/acquire'
+                || /^\/api\/v1\/devices\/[^/]+\/bundle$/.test(pathname)
                 || /^\/api\/workspaces\/accounts\/[^/]+\/local(?:\/|$)/.test(pathname)
                 || /^\/api\/profiles\/[^/]+\/cookies$/.test(pathname)
             ) {
@@ -4599,8 +4605,9 @@ export function createCloudGateway({
         }
         if (!effectiveAllowRawSecretReveal) {
             if (
-                /^\/api\/workspaces\/accounts\/[^/]+\/(?:reveal|credentials(?:\/reveal)?)$/.test(pathname)
+                /^\/api\/workspaces\/accounts\/[^/]+\/(?:reveal|credentials(?:\/reveal)?|proxy-qr)$/.test(pathname)
                 || /^\/api\/v1\/accounts\/[^/]+\/(?:reveal|credentials(?:\/reveal)?)$/.test(pathname)
+                || /^\/api\/profiles\/[^/]+\/proxy-qr$/.test(pathname)
             ) {
                 req.resume?.();
                 sendJson(res, 403, {
@@ -5310,6 +5317,14 @@ export function createCloudGateway({
                 const existingProxy = extractOverrideProxyFromRecord(existingRec);
 
                 if (op === 'proxy-qr') {
+                    if (!effectiveAllowRawSecretReveal) {
+                        sendJson(res, 403, {
+                            error: '当前服务策略已禁用明文凭据查看接口',
+                            code: 'raw_secret_reveal_disabled',
+                            executionPolicy: gatewayExecutionPolicy
+                        });
+                        return;
+                    }
                     if (!existingProxy || !existingProxy.host || !existingProxy.port) {
                         sendJson(res, 404, {
                             error: '当前账号使用系统托管默认出口，仅自定义代理覆盖支持导出扫码二维码',
@@ -7021,7 +7036,8 @@ export function createCloudGateway({
                 const unredactedProxy = isAdminUser || canReadProxies || perms.includes('edit_proxy');
                 visible.push(redactProfileForUser(p, perms, streams.getSession(p.id), {
                     redactProxy: !unredactedProxy,
-                    localLease: getActiveLocalLease(p.id)
+                    localLease: getActiveLocalLease(p.id),
+                    allowRawSecretReveal: effectiveAllowRawSecretReveal
                 }));
             }
             sendJson(res, 200, { ok: true, profiles: visible, directEgressDisabled: disableDirectEgress });
@@ -7183,7 +7199,8 @@ export function createCloudGateway({
             const redactedSaved = saved
                 ? redactProfileForUser(saved, returnedPerms, streams.getSession(saved.id), {
                     redactProxy: !unredactedProxy,
-                    localLease: getActiveLocalLease(saved.id)
+                    localLease: getActiveLocalLease(saved.id),
+                    allowRawSecretReveal: effectiveAllowRawSecretReveal
                 })
                 : saved;
 
@@ -7239,7 +7256,8 @@ export function createCloudGateway({
             const redactedSaved = saved
                 ? redactProfileForUser(saved, perms, streams.getSession(saved.id), {
                     redactProxy: !unredactedProxy,
-                    localLease: getActiveLocalLease(saved.id)
+                    localLease: getActiveLocalLease(saved.id),
+                    allowRawSecretReveal: effectiveAllowRawSecretReveal
                 })
                 : saved;
             cloudDb.appendAudit({
@@ -7418,6 +7436,14 @@ export function createCloudGateway({
                 return;
             }
             if (op === 'proxy-qr') {
+                if (!effectiveAllowRawSecretReveal) {
+                    sendJson(res, 403, {
+                        error: '当前服务策略已禁用明文凭据查看接口',
+                        code: 'raw_secret_reveal_disabled',
+                        executionPolicy: gatewayExecutionPolicy
+                    });
+                    return;
+                }
                 const allProxies = await callStudioRpc('proxies', {}).catch(() => []);
                 const found = (Array.isArray(allProxies) ? allProxies : []).find((px) => px && px.id === proxyId)
                     || (target.proxy?.host && target.proxy?.port ? target.proxy : null);
@@ -10048,9 +10074,9 @@ export function createCloudGateway({
                 return;
             }
             if (reqUrl.pathname.startsWith('/novnc/')) {
-                // In public_baas mode, static noVNC ES modules are public (no cookie auth in cross-origin embed);
-                // in internal_knock mode, preserve existing authenticated gate.
-                if (!isPublicBaasMode) {
+                // In public_baas mode or when Cloud BaaS ticket viewer is enabled, static noVNC ES modules
+                // are served without requiring a login cookie; pure internal_knock keeps the cookie gate.
+                if (!isPublicBaasMode && !cloudBaasSessions) {
                     const token = extractSessionToken(req);
                     if (!cloudDb.verifySessionToken(token)) {
                         sendJson(res, 401, { error: '请先登录' });

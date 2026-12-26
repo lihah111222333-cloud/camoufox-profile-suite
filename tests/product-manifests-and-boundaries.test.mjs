@@ -220,6 +220,32 @@ test('P0.3a: validateAllProducts passes for repository and alias resolution work
         assert.equal('defaultClipboardMode' in all.products[id].cloud, false, `${id} cloud manifest must not contain defaultClipboardMode`);
     }
 
+    // Verify P0-5 operator-client desktop packaging completeness & strict admin/farm exclusion
+    const opClient = all.products['operator-client'];
+    assert.equal(opClient.desktop.tauriWindowsOverlay, 'products/operator-client/tauri.windows.overlay.json');
+    for (const reqInc of [
+        'fingerprint/desktop/client-entry.mjs',
+        'fingerprint/desktop/cloud-client-server.mjs',
+        'fingerprint/desktop/core/**',
+        'fingerprint/src/transport/**',
+        'fingerprint/src/camoufox/**',
+        'fingerprint/src/utils/**',
+        'fingerprint/shared/**',
+        'fingerprint/desktop/dist-profiles/operator-client/**'
+    ]) {
+        assert.ok(opClient.packaging.include.includes(reqInc), `operator-client packaging.include missing ${reqInc}`);
+    }
+    for (const reqExc of [
+        'fingerprint/desktop/server.mjs',
+        'fingerprint/desktop/account-manager-store.mjs',
+        'fingerprint/desktop/account-ops-runner.mjs',
+        'ops/cloud-server/**',
+        'farm/**',
+        'biz/**'
+    ]) {
+        assert.ok(opClient.packaging.exclude.includes(reqExc), `operator-client packaging.exclude missing ${reqExc}`);
+    }
+
     // Loading by alias returns the canonical manifest
     const adminManifest = loadProductManifest('admin', { repoRoot: REPO_ROOT });
     assert.equal(adminManifest.id, 'platform-studio');

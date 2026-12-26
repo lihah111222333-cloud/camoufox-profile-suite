@@ -233,38 +233,85 @@ export function signWebhookPayload({ rawBody, secret, timestamp = null } = {}) {
     return `sha256=${hmacSha256Hex(cleanSecret, message)}`;
 }
 
+export const WEBHOOK_SIGNATURE_HEADER = 'x-camoufox-signature-256';
+export const WEBHOOK_TIMESTAMP_HEADER = 'x-camoufox-timestamp';
+
+function readHeaderCaseInsensitive(headers, targetName) {
+    if (!headers || typeof headers !== 'object') return null;
+    const targetLower = String(targetName || '').toLowerCase();
+    if (!targetLower) return null;
+
+    if (typeof headers.get === 'function') {
+        const val = headers.get(targetName) ?? headers.get(targetLower);
+        if (val !== null && val !== undefined && String(val).trim() !== '') {
+            return String(val).trim();
+        }
+        return null;
+    }
+
+    if (Array.isArray(headers)) {
+        for (const entry of headers) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            if (String(entry[0] || '').toLowerCase() === targetLower) {
+                const val = String(entry[1] ?? '').trim();
+                if (val) return val;
+            }
+        }
+        return null;
+    }
+
+    for (const [key, rawVal] of Object.entries(headers)) {
+        if (String(key).toLowerCase() !== targetLower) continue;
+        if (Array.isArray(rawVal)) {
+            const first = rawVal.find((item) => item !== null && item !== undefined && String(item).trim() !== '');
+            return first !== undefined ? String(first).trim() : null;
+        }
+        if (rawVal !== null && rawVal !== undefined && String(rawVal).trim() !== '') {
+            return String(rawVal).trim();
+        }
+    }
+    return null;
+}
+
 /**
  * Constant-time HMAC-SHA256 webhook signature verifier.
  * Supports:
- *  - `X-Camoufox-Signature-256: sha256=<hex>` (+ optional `timestamp` matching `${timestamp}.${rawBody}`)
- *  - Bare `<64hex>`
- *  - Structured `t=<ts>,v1=<64hex>`
+ *  - Direct `headers` object / Fetch `Headers` instance (case-insensitive extraction of
+ *    `X-Camoufox-Signature-256` and `X-Camoufox-Timestamp`)
+ *  - Explicit `signatureHeader` (`sha256=<hex>`, bare `<64hex>`, or `t=<ts>,v1=<64hex>`) + optional `timestamp`
+ *  - Replay window validation via `toleranceSec` (or alias `maxSkewSec`)
  */
 export function verifyWebhookSignature({
     rawBody,
-    signatureHeader,
+    headers = null,
+    signatureHeader = null,
     secret,
     timestamp = null,
+    toleranceSec = null,
     maxSkewSec = null,
     nowSec = Math.floor(Date.now() / 1000)
 } = {}) {
     const cleanSecret = String(secret || '');
-    const rawHeader = String(signatureHeader || '').trim();
-    if (!cleanSecret || !rawHeader || rawBody === undefined || rawBody === null) {
+    const resolvedSigHeader = (signatureHeader !== null && signatureHeader !== undefined && String(signatureHeader).trim() !== '')
+        ? String(signatureHeader).trim()
+        : (readHeaderCaseInsensitive(headers, WEBHOOK_SIGNATURE_HEADER) || '');
+    const resolvedTimestamp = (timestamp !== null && timestamp !== undefined && String(timestamp).trim() !== '')
+        ? String(timestamp).trim()
+        : readHeaderCaseInsensitive(headers, WEBHOOK_TIMESTAMP_HEADER);
+
+    if (!cleanSecret || !resolvedSigHeader || rawBody === undefined || rawBody === null) {
         return false;
     }
 
     let providedHex = '';
-    let effectiveTimestamp = timestamp !== undefined && timestamp !== null && String(timestamp).trim() !== ''
-        ? String(timestamp).trim()
-        : null;
+    let effectiveTimestamp = resolvedTimestamp;
 
-    if (/^sha256=[0-9a-f]{64}$/i.test(rawHeader)) {
-        providedHex = rawHeader.slice('sha256='.length).toLowerCase();
-    } else if (/^[0-9a-f]{64}$/i.test(rawHeader)) {
-        providedHex = rawHeader.toLowerCase();
-    } else if (rawHeader.includes('v1=')) {
-        const parts = rawHeader.split(',').map((p) => p.trim());
+    if (/^sha256=[0-9a-f]{64}$/i.test(resolvedSigHeader)) {
+        providedHex = resolvedSigHeader.slice('sha256='.length).toLowerCase();
+    } else if (/^[0-9a-f]{64}$/i.test(resolvedSigHeader)) {
+        providedHex = resolvedSigHeader.toLowerCase();
+    } else if (resolvedSigHeader.includes('v1=')) {
+        const parts = resolvedSigHeader.split(',').map((p) => p.trim());
         for (const part of parts) {
             if (part.startsWith('t=') && !effectiveTimestamp) {
                 effectiveTimestamp = part.slice(2).trim();
@@ -278,9 +325,12 @@ export function verifyWebhookSignature({
         return false;
     }
 
-    if (effectiveTimestamp !== null && Number.isFinite(Number(maxSkewSec)) && Number(maxSkewSec) > 0) {
+    const effectiveSkew = (toleranceSec !== null && toleranceSec !== undefined)
+        ? toleranceSec
+        : maxSkewSec;
+    if (effectiveTimestamp !== null && Number.isFinite(Number(effectiveSkew)) && Number(effectiveSkew) > 0) {
         const parsedTs = Number(effectiveTimestamp);
-        if (!Number.isFinite(parsedTs) || Math.abs(nowSec - parsedTs) > Number(maxSkewSec)) {
+        if (!Number.isFinite(parsedTs) || Math.abs(nowSec - parsedTs) > Number(effectiveSkew)) {
             return false;
         }
     }

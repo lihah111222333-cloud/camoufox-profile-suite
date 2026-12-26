@@ -20,8 +20,11 @@ const {
 
 const {
     parseStageCliArgs,
-    planProductStaging
+    planProductStaging,
+    verifyStagedEsmImports
 } = await import('../fingerprint/desktop/scripts/stage-resources.mjs');
+
+const { buildBrowserHudPayload } = await import('../fingerprint/desktop/browser-branding.mjs');
 
 function walkFilesStrict(rootDir) {
     const files = [];
@@ -66,6 +69,9 @@ test('Rust Cargo.toml, build_policy.rs, build_frontend.rs, build.rs & main.rs en
     assert.match(buildPolicySrc, /PORT_RANGE_START/);
     assert.match(buildPolicySrc, /IS_OPERATOR_CLIENT/);
     assert.match(buildPolicySrc, /ALLOW_FIREFOX_MENU/);
+    assert.match(buildPolicySrc, /product-operator-client requires TAURI_CONFIG overlay/);
+    assert.match(buildPolicySrc, /0xD800\.\.=0xDBFF/, 'build_policy.rs must decode UTF-16 surrogate pairs');
+    assert.match(buildPolicySrc, /0xDC00\.\.=0xDFFF/, 'build_policy.rs must validate UTF-16 low surrogates');
     assert.doesNotMatch(buildPolicySrc, /use\s+serde/);
 
     const buildFrontendSrc = fs.readFileSync(path.join(TAURI_ROOT, 'build_frontend.rs'), 'utf8');
@@ -89,6 +95,8 @@ test('Rust Cargo.toml, build_policy.rs, build_frontend.rs, build.rs & main.rs en
     assert.match(mainRsSrc, /product_policy::PORT_RANGE_START/);
     assert.match(mainRsSrc, /product_policy::STATE_DIR_NAME/);
     assert.match(mainRsSrc, /product_policy::ALLOW_FIREFOX_MENU/);
+    assert.match(mainRsSrc, /PathBuf::from\("suites"\)\.join\(product_policy::PRODUCT_ID\)/);
+    assert.equal(mainRsSrc.includes('format!("suites/{}"'), false, 'main.rs must use Path::join instead of hardcoded slash format');
     assert.equal(mainRsSrc.includes('identifier.contains("cloud-client")'), false, 'runtime identifier guesswork must be replaced by compile-time product_policy');
 });
 
@@ -133,6 +141,31 @@ test('tauri.overlay.json and operator-default.json capability match product.mani
     assert.equal(opCap.identifier, 'operator-default');
     assert.deepEqual(opCap.windows, ['main']);
     assert.deepEqual(opCap.permissions, ['core:default', 'window-state:default']);
+
+    // Windows Tauri overlays must exist and match product.manifest.json 100%
+    const studioWinOverlayPath = path.join(REPO_ROOT, studioManifest.desktop.tauriWindowsOverlay);
+    assert.equal(fs.existsSync(studioWinOverlayPath), true, 'platform-studio tauri.windows.overlay.json must exist');
+    const studioWinOverlay = JSON.parse(fs.readFileSync(studioWinOverlayPath, 'utf8'));
+    assert.equal(studioWinOverlay.productName, studioManifest.desktop.productName);
+    assert.equal(studioWinOverlay.identifier, studioManifest.desktop.identifier);
+    assert.equal(studioWinOverlay.version, studioManifest.version);
+    assert.equal(studioWinOverlay.build.frontendDist, `../${studioManifest.frontend.outDir}`);
+    assert.deepEqual(studioWinOverlay.bundle.targets, ['nsis']);
+    assert.deepEqual(studioWinOverlay.bundle.resources, ['resources/suites/platform-studio/**/*']);
+    assert.ok(typeof studioWinOverlay.app?.security?.csp === 'string' && studioWinOverlay.app.security.csp.length > 0);
+
+    const opWinOverlayPath = path.join(REPO_ROOT, opManifest.desktop.tauriWindowsOverlay);
+    assert.equal(fs.existsSync(opWinOverlayPath), true, 'operator-client tauri.windows.overlay.json must exist');
+    const opWinOverlay = JSON.parse(fs.readFileSync(opWinOverlayPath, 'utf8'));
+    assert.equal(opWinOverlay.productName, opManifest.desktop.productName);
+    assert.equal(opWinOverlay.mainBinaryName, 'camoufox-operator');
+    assert.equal(opWinOverlay.identifier, opManifest.desktop.identifier);
+    assert.equal(opWinOverlay.version, opManifest.version);
+    assert.equal(opWinOverlay.build.frontendDist, `../${opManifest.frontend.outDir}`);
+    assert.deepEqual(opWinOverlay.bundle.targets, ['nsis']);
+    assert.deepEqual(opWinOverlay.bundle.resources, ['resources/suites/operator-client/**/*']);
+    assert.ok(typeof opWinOverlay.app?.security?.csp === 'string' && opWinOverlay.app.security.csp.length > 0);
+    assert.deepEqual(opWinOverlay.app?.security?.capabilities, ['operator-default']);
 });
 
 test('operator-client Vite pruning config, isolation guard, source audit & built dist-profiles G2 scan', () => {
@@ -241,10 +274,17 @@ test('stage-resources.mjs --product operator-client --dry-run enforces strict al
 
     const dstPaths = opPlan.files.map((f) => f.dstRel);
     assert.ok(dstPaths.includes('desktop/client-entry.mjs'), 'must include desktop/client-entry.mjs');
+    assert.ok(dstPaths.includes('desktop/cloud-client-server.mjs'), 'must include desktop/cloud-client-server.mjs for client-entry.mjs dynamic boot');
     assert.ok(dstPaths.includes('desktop/browser-hud.py'), 'must include desktop/browser-hud.py');
+    assert.ok(dstPaths.some((p) => p.startsWith('desktop/core/')), 'must include desktop/core/*');
     assert.ok(dstPaths.some((p) => p.startsWith('src/camoufox/')), 'must include src/camoufox/*');
     assert.ok(dstPaths.some((p) => p.startsWith('src/transport/')), 'must include src/transport/*');
     assert.ok(dstPaths.some((p) => p.startsWith('shared/')), 'must include shared/*');
+    assert.deepEqual(opPlan.sidecars, {
+        bundleNetd: true,
+        bundleOfflineNode: true,
+        bundleOfflineCamoufox: true
+    });
 
     for (const forbidden of [
         'account-manager-store.mjs',
@@ -273,4 +313,44 @@ test('stage-resources.mjs --product operator-client --dry-run enforces strict al
     assert.equal(parsedCli.productId, 'operator-client');
     assert.equal(parsedCli.mode, 'manifest-allowlist');
     assert.ok(parsedCli.files.length > 0);
+    assert.ok(parsedCli.files.some((f) => f.dstRel === 'desktop/cloud-client-server.mjs'));
+});
+
+test('verifyStagedEsmImports catches missing client-entry.mjs target and browser-branding forwards HUD actions', async () => {
+    const os = await import('node:os');
+    const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-stage-client-entry-'));
+    try {
+        fs.mkdirSync(path.join(tmpStage, 'desktop'), { recursive: true });
+        fs.writeFileSync(path.join(tmpStage, 'desktop', 'client-entry.mjs'), "await import('./cloud-client-server.mjs');\n");
+        assert.throws(
+            () => verifyStagedEsmImports(tmpStage),
+            /cloud-client-server\.mjs or \.\/local-server\.mjs/
+        );
+        fs.writeFileSync(path.join(tmpStage, 'desktop', 'cloud-client-server.mjs'), 'export const ok = true;\n');
+        assert.doesNotThrow(() => verifyStagedEsmImports(tmpStage));
+    } finally {
+        fs.rmSync(tmpStage, { recursive: true, force: true });
+    }
+
+    // P1-5: browser-branding.mjs supports forwarding declarative HUD actions
+    const customActions = [{ id: 'custom_act', label: '自定义', rpcMethod: 'ext.custom' }];
+    const withActions = buildBrowserHudPayload({
+        profile: { id: 'p-1', serial_number: 3, account_email: 'a@example.test' },
+        pid: 4242,
+        rpcPort: 17420,
+        rpcToken: 'tok-1',
+        actions: customActions
+    });
+    assert.deepEqual(withActions.actions, customActions);
+
+    const emptyActions = buildBrowserHudPayload({
+        profile: { id: 'p-2' },
+        pid: 4243,
+        actions: []
+    });
+    assert.deepEqual(emptyActions.actions, []);
+
+    const brandingSrc = fs.readFileSync(path.join(DESKTOP_ROOT, 'browser-branding.mjs'), 'utf8');
+    assert.match(brandingSrc, /export function spawnBrowserAccountHud\(\{[^}]*actions\s*=\s*null/);
+    assert.match(brandingSrc, /buildBrowserHudPayload\(\{[^}]*actions\s*\}\)/);
 });

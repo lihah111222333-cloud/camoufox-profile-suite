@@ -21,6 +21,7 @@ import {
     resolveProductId
 } from './product-manifest.mjs';
 import { sanitizeNpmTarballName } from './pack-sdk.mjs';
+import { computeNextVersion } from '../../fingerprint/desktop/scripts/bump-version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,7 +117,7 @@ function shellPreviewArg(arg) {
     return JSON.stringify(s);
 }
 
-function makeStep({ id, title, host, cmd, args = [], env = {} }) {
+function makeStep({ id, title, host, cmd, args = [], env = {}, cwd = null }) {
     const envPrefix = Object.entries(env)
         .map(([k, v]) => `${k}=${shellPreviewArg(v)}`)
         .join(' ');
@@ -128,6 +129,7 @@ function makeStep({ id, title, host, cmd, args = [], env = {} }) {
         cmd,
         args: [...args],
         env: { ...env },
+        cwd: cwd ? String(cwd) : null,
         commandLine: cmdLine
     };
 }
@@ -182,12 +184,13 @@ export function planProductBuild({
     const steps = [];
     const frontendRepoOutDir = resolveFrontendRepoOutDir(manifest);
     const nonDefaultProduct = canonicalId !== 'platform-studio';
+    const effectiveVersion = bump ? computeNextVersion(manifest.version, bump) : manifest.version;
 
     // Optional Step 0: Version bump
     if (bump) {
         steps.push(makeStep({
             id: 'bump-version',
-            title: `Bump ${canonicalId} version (${bump})`,
+            title: `Bump ${canonicalId} version (${manifest.version} -> ${effectiveVersion})`,
             host: 'local',
             cmd: 'node',
             args: ['fingerprint/desktop/scripts/bump-version.mjs', bump, '--product', canonicalId]
@@ -197,21 +200,21 @@ export function planProductBuild({
     let outputPath = null;
 
     if (resolvedPlatform === 'sdk') {
-        const filename = sanitizeNpmTarballName(manifest.npmPackageName, manifest.version);
+        const filename = sanitizeNpmTarballName(manifest.npmPackageName, effectiveVersion);
         const isExplicitTgz = Boolean(out && /\.(?:tgz|tar\.gz)$/i.test(out));
-        const outArg = out || `dist/sdk`;
-        outputPath = isExplicitTgz ? outArg : path.posix.join(outArg.replace(/\\/g, '/'), filename);
+        const outBase = out || 'dist/sdk';
+        outputPath = isExplicitTgz ? outBase : path.posix.join(outBase.replace(/\\/g, '/'), filename);
 
         const packArgs = [
             'ops/scripts/remote-ops.mjs', 'exec', '--',
             'node', 'ops/scripts/pack-sdk.mjs',
             '--product', canonicalId,
-            '--out', outArg
+            '--out', outputPath
         ];
         if (skipGate) packArgs.push('--skip-gate');
         steps.push(makeStep({
             id: 'pack-sdk',
-            title: `Package isolated npm-sdk tarball on TP5 (${manifest.npmPackageName})`,
+            title: `Package isolated npm-sdk tarball on TP5 (${manifest.npmPackageName}@${effectiveVersion})`,
             host: 'tp5',
             cmd: 'node',
             args: packArgs
@@ -233,7 +236,7 @@ export function planProductBuild({
             }));
         }
     } else if (resolvedPlatform === 'cloud') {
-        outputPath = out || `dist/cloud/${canonicalId}-${manifest.version}.tar.gz`;
+        outputPath = out || `dist/cloud/${canonicalId}-${effectiveVersion}.tar.gz`;
 
         if (manifest.frontend !== null) {
             const uiArgs = ['ops/scripts/remote-ops.mjs', 'build:ui', '--product', canonicalId];
@@ -326,22 +329,35 @@ export function planProductBuild({
                 'core-shell',
                 ...(Array.isArray(manifest.desktop?.cargoFeatures) ? manifest.desktop.cargoFeatures : [])
             ]));
-            const tauriArgs = ['--prefix', 'fingerprint/desktop', 'tauri', 'build'];
-            if (manifest.desktop?.tauriOverlay) {
-                tauriArgs.push('--config', manifest.desktop.tauriOverlay);
+            const desktopCwd = path.join(resolvedRepo, 'fingerprint', 'desktop');
+            const overlayAbs = manifest.desktop?.tauriOverlay
+                ? path.resolve(resolvedRepo, manifest.desktop.tauriOverlay)
+                : null;
+            const tauriArgs = ['tauri', 'build'];
+            const tauriEnv = {
+                CAMOUFOX_SKIP_UI_BUILD: '1',
+                CAMOUFOX_PRODUCT: canonicalId,
+                CAMOUFOX_CLOUD_TARGET: normTarget
+            };
+            if (overlayAbs) {
+                tauriArgs.push('--config', overlayAbs);
+                if (fs.existsSync(overlayAbs)) {
+                    try {
+                        tauriEnv.TAURI_CONFIG = JSON.stringify(JSON.parse(fs.readFileSync(overlayAbs, 'utf8')));
+                    } catch {
+                        // Tauri CLI still reads --config overlayAbs
+                    }
+                }
             }
             tauriArgs.push('--', '--no-default-features', '--features', cargoFeatures.join(','));
             steps.push(makeStep({
                 id: 'tauri-build',
                 title: `Build macOS Tauri desktop bundle (${manifest.displayName}, features=${cargoFeatures.join(',')})`,
                 host: 'local-macos',
+                cwd: desktopCwd,
                 cmd: 'npx',
                 args: tauriArgs,
-                env: {
-                    CAMOUFOX_SKIP_UI_BUILD: '1',
-                    CAMOUFOX_PRODUCT: canonicalId,
-                    CAMOUFOX_CLOUD_TARGET: normTarget
-                }
+                env: tauriEnv
             }));
         }
 
@@ -376,12 +392,11 @@ export function planProductBuild({
         }));
 
         // 2. Remote Windows NSIS cross-compile on TP5
-        const edition = manifest.desktop?.edition || (canonicalId === 'operator-client' ? 'client' : 'admin');
         const winArgs = [
             'ops/scripts/remote-ops.mjs', 'exec', '--',
             'node', 'fingerprint/desktop/scripts/build-windows.mjs',
-            '--tag', normTarget,
-            '--edition', edition
+            '--product', canonicalId,
+            '--tag', normTarget
         ];
         if (out) winArgs.push('--out-dir', out);
         steps.push(makeStep({
@@ -413,6 +428,8 @@ export function planProductBuild({
         product: canonicalId,
         displayName: manifest.displayName,
         version: manifest.version,
+        effectiveVersion,
+        nextVersion: bump ? effectiveVersion : null,
         executionPolicy: manifest.executionPolicy,
         platform: resolvedPlatform,
         target: normTarget,
@@ -439,7 +456,7 @@ export function executeProductBuild(plan, {
         }
         const t0 = Date.now();
         const res = spawnFn(step.cmd, step.args, {
-            cwd: repoRoot,
+            cwd: step.cwd || repoRoot,
             stdio: 'inherit',
             env: { ...process.env, ...step.env }
         });

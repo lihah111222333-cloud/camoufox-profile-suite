@@ -252,10 +252,13 @@ fn resolve_node_binary(suite_root: Option<&Path>) -> Option<PathBuf> {
 
 fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let product_suite_rel = format!("suites/{}", product_policy::PRODUCT_ID);
+    let product_suite_rel = PathBuf::from("suites").join(product_policy::PRODUCT_ID);
+    let resources_product_suite_rel = PathBuf::from("resources")
+        .join("suites")
+        .join(product_policy::PRODUCT_ID);
 
     if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir.join("resources").join(&product_suite_rel));
+        candidates.push(res_dir.join(&resources_product_suite_rel));
         candidates.push(res_dir.join(&product_suite_rel));
         candidates.push(res_dir.join("resources").join("suite"));
         candidates.push(res_dir.join("suite"));
@@ -275,11 +278,11 @@ fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, S
         for exe in exe_variants {
             if let Some(exe_dir) = exe.parent() {
                 let macos_res = exe_dir.join("..").join("Resources");
-                candidates.push(macos_res.join("resources").join(&product_suite_rel));
+                candidates.push(macos_res.join(&resources_product_suite_rel));
                 candidates.push(macos_res.join(&product_suite_rel));
                 candidates.push(macos_res.join("resources").join("suite"));
                 candidates.push(macos_res.join("suite"));
-                candidates.push(exe_dir.join("resources").join(&product_suite_rel));
+                candidates.push(exe_dir.join(&resources_product_suite_rel));
                 candidates.push(exe_dir.join(&product_suite_rel));
                 candidates.push(exe_dir.join("resources").join("suite"));
                 candidates.push(exe_dir.join("suite"));

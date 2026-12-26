@@ -13,6 +13,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    WEBHOOK_SIGNATURE_HEADER,
+    WEBHOOK_TIMESTAMP_HEADER
+} from '../fingerprint/shared/sdk-core/client.mjs';
+import {
     CLOUD_BROWSER_EVENT_TYPES,
     CloudBrowserSdkError,
     buildViewerUrl,
@@ -158,6 +162,38 @@ test('P3.2 sdk-core: pure-JS HMAC-SHA256 matches node:crypto and verifyWebhookSi
     const structuredHeader = `t=${ts},v1=${sigTs.slice('sha256='.length)}`;
     assert.equal(verifyWebhookSignature({ rawBody, signatureHeader: structuredHeader, secret }), true);
     assert.equal(verifyWebhookSignature({ rawBody, signatureHeader: 'malformed', secret }), false);
+
+    // 4. P2-1: header constants & direct headers extraction (plain object + Fetch Headers + toleranceSec)
+    assert.equal(WEBHOOK_SIGNATURE_HEADER, 'x-camoufox-signature-256');
+    assert.equal(WEBHOOK_TIMESTAMP_HEADER, 'x-camoufox-timestamp');
+
+    const plainHeaders = {
+        'X-Camoufox-Signature-256': sigTs,
+        'X-Camoufox-Timestamp': ts
+    };
+    assert.equal(
+        verifyWebhookSignature({ rawBody, headers: plainHeaders, secret, toleranceSec: 300, nowSec: 1735200200 }),
+        true
+    );
+    assert.equal(
+        verifyWebhookSignature({ rawBody, headers: plainHeaders, secret, toleranceSec: 30, nowSec: 1735200500 }),
+        false,
+        'toleranceSec skew violation must be rejected when extracting headers'
+    );
+
+    const webHeaders = new Headers({
+        'X-Camoufox-Signature-256': sigTs,
+        'X-Camoufox-Timestamp': ts
+    });
+    assert.equal(
+        verifyWebhookSignature({ rawBody, headers: webHeaders, secret, toleranceSec: 300, nowSec: 1735200200 }),
+        true
+    );
+    assert.equal(
+        verifyWebhookSignature({ rawBody, headers: new Headers({ 'X-Camoufox-Signature-256': sigTs }), secret }),
+        false,
+        'missing timestamp header on timestamp-signed payload must fail cleanly'
+    );
 });
 
 test('P3.2 sdk-core: createCloudBrowserClient covers session lifecycle and rejects unsafe URLs', async () => {
@@ -336,7 +372,7 @@ test('P3.2 sdk-pool-platform: OAuth ephemeral onboarding, persistent pool accoun
         redirectHosts: ['localhost', '127.0.0.1'],
         loopbackPorts: [51121],
         autoCloseOnCallback: true,
-        promoteOnClose: true,
+        promoteOnClose: { deviceId: 'dev-promo-1', saveStorageState: true },
         webhookUrl: 'https://pool.example.com/hooks/oauth',
         maxDurationSec: 900
     });
@@ -351,23 +387,53 @@ test('P3.2 sdk-pool-platform: OAuth ephemeral onboarding, persistent pool accoun
         redirectHosts: ['localhost', '127.0.0.1'],
         loopbackPorts: [51121]
     });
-    assert.equal(calls[0].body.promoteOnClose, true);
+    assert.deepEqual(calls[0].body.promoteOnClose, { deviceId: 'dev-promo-1', saveStorageState: true });
+    assert.equal('watermarkText' in calls[0].body, false, 'dead watermarkText parameter must not be emitted');
+
+    // P1-3: omitting callbackPattern/redirectHosts/loopbackPorts MUST NOT send an empty captureCallback object
+    await sdk.openOAuthOnboarding({
+        oauthUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=no-cb',
+        operatorId: 'op-pool-nocb',
+        promoteOnClose: true,
+        watermarkText: 'should-be-ignored'
+    });
+    assert.equal('captureCallback' in calls[1].body, false, 'must omit captureCallback when no callback matcher is provided');
+    assert.equal(calls[1].body.promoteOnClose, true, 'boolean promoteOnClose remains preserved');
+    assert.equal('watermarkText' in calls[1].body, false, 'watermarkText must be omitted even if passed');
 
     await sdk.openPoolAccount({
         accountId: 'acct-9001',
         operatorId: 'op-pool-2',
-        watermarkText: 'POOL · op-pool-2',
         maxDurationSec: 1200,
         embed: false
     });
-    assert.equal(calls[1].body.sessionMode, 'persistent');
-    assert.equal(calls[1].body.subjectId, 'acct-9001');
+    assert.equal(calls[2].body.sessionMode, 'persistent');
+    assert.equal(calls[2].body.subjectId, 'acct-9001');
+    assert.equal('watermarkText' in calls[2].body, false);
 
-    // Webhook verification with default SDK secret
+    // Webhook verification with explicit timestamp AND convenient headers object / Headers instance
     const rawBody = JSON.stringify({ event: 'callback.captured', code: 'xyz' });
     const sig = signWebhookPayload({ rawBody, secret: 'pool_secret_1', timestamp: '1735200000' });
     assert.equal(sdk.verifyOAuthWebhook({ rawBody, signatureHeader: sig, timestamp: '1735200000' }), true);
     assert.equal(sdk.verifyOAuthWebhook({ rawBody, signatureHeader: sig, timestamp: '1735200999' }), false);
+    assert.equal(
+        sdk.verifyOAuthWebhook({
+            rawBody,
+            headers: { 'X-Camoufox-Signature-256': sig, 'X-Camoufox-Timestamp': '1735200000' },
+            toleranceSec: 300,
+            nowSec: 1735200100
+        }),
+        true
+    );
+    assert.equal(
+        sdk.verifyOAuthWebhook({
+            rawBody,
+            headers: new Headers({ 'X-Camoufox-Signature-256': sig, 'X-Camoufox-Timestamp': '1735200000' }),
+            toleranceSec: 300,
+            nowSec: 1735200100
+        }),
+        true
+    );
 
     // Modal helper wires OAuth callback + auto-closes on stopped + unsubscribes cleanly
     const { documentObj, windowObj, body } = makeMockDom();

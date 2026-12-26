@@ -16,8 +16,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
-import { verifyStagedEsmImports } from './stage-resources.mjs';
+import { planProductStaging, verifyStagedEsmImports } from './stage-resources.mjs';
 import { installIntoApp as installKernelCameraIntoApp } from '../../../camera/kernel/install.mjs';
+
+export const WINDOWS_BUNDLED_EXTENSIONS = Object.freeze(['google-antigravity', 'account-vault']);
+const PRODUCT_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
+const DEFAULT_PRODUCT_ALIASES = Object.freeze({
+    admin: 'platform-studio',
+    studio: 'platform-studio',
+    unified: 'platform-studio',
+    client: 'operator-client'
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,9 +57,10 @@ const CLOUD_TARGET_PRESETS = Object.freeze({
     }
 });
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
     const defaultCacheBase = process.env.CAMOUFOX_REMOTE_CACHE_DIR || '/root/.cache/camoufox-remote-build';
     const opts = {
+        product: '',
         edition: 'admin', // unified dual-role Camoufox Studio (auto-routes Admin vs Sub-Account on login)
         target: (process.env.CAMOUFOX_CLOUD_TARGET || '').trim().toLowerCase(),
         profileTag: (process.env.CAMOUFOX_CLOUD_PROFILE_TAG || '').trim(),
@@ -68,7 +78,9 @@ function parseArgs(argv) {
     };
     for (let i = 0; i < argv.length; i += 1) {
         const a = argv[i];
-        if (a === '--edition' && argv[i + 1]) opts.edition = argv[++i].trim().toLowerCase();
+        if (a === '--product' && argv[i + 1]) opts.product = argv[++i].trim().toLowerCase();
+        else if (a.startsWith('--product=')) opts.product = a.slice('--product='.length).trim().toLowerCase();
+        else if (a === '--edition' && argv[i + 1]) opts.edition = argv[++i].trim().toLowerCase();
         else if ((a === '--target' || a === '--env') && argv[i + 1]) opts.target = argv[++i].trim().toLowerCase();
         else if (a === '--tag' && argv[i + 1]) opts.profileTag = argv[++i].trim();
         else if (a === '--server-url' && argv[i + 1]) opts.serverUrl = argv[++i].trim();
@@ -84,6 +96,9 @@ function parseArgs(argv) {
         else if (a === '--dry-run') opts.dryRun = true;
     }
 
+    if (opts.product && !PRODUCT_ID_RE.test(opts.product)) {
+        throw new Error(`Invalid --product "${opts.product}". Expected kebab-case product identifier.`);
+    }
     if (!['admin', 'client', 'both'].includes(opts.edition)) {
         throw new Error(`Invalid --edition "${opts.edition}". Expected admin, client, or both.`);
     }
@@ -551,73 +566,293 @@ function writeCloudDefaultsJson(suiteDir, { serverUrl, knockToken, tlsPin }) {
     fs.writeFileSync(dst, JSON.stringify(payload, null, 2) + '\n', { mode: 0o644 });
 }
 
-function copyRelFile(rel) {
+function isPlainObject(v) {
+    return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function deepMergeJson(base, overlay) {
+    if (!isPlainObject(overlay)) return overlay;
+    const out = isPlainObject(base) ? { ...base } : {};
+    for (const [k, v] of Object.entries(overlay)) {
+        if (v === null) {
+            delete out[k];
+        } else if (isPlainObject(v) && isPlainObject(out[k])) {
+            out[k] = deepMergeJson(out[k], v);
+        } else {
+            out[k] = Array.isArray(v) ? [...v] : v;
+        }
+    }
+    return out;
+}
+
+export function resolveWindowsProductManifest(rawProductId, { repoRoot: customRepoRoot = repoRoot } = {}) {
+    const resolvedRoot = path.resolve(customRepoRoot);
+    const aliases = { ...DEFAULT_PRODUCT_ALIASES };
+    const regPath = path.join(resolvedRoot, 'products', 'registry.json');
+    let registry = null;
+    if (fs.existsSync(regPath)) {
+        try {
+            registry = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+            if (isPlainObject(registry?.aliases)) {
+                for (const [k, v] of Object.entries(registry.aliases)) {
+                    if (typeof k === 'string' && typeof v === 'string') {
+                        aliases[k.trim().toLowerCase()] = v.trim().toLowerCase();
+                    }
+                }
+            }
+        } catch {
+            registry = null;
+        }
+    }
+    const normalized = String(rawProductId || 'platform-studio').trim().toLowerCase();
+    const productId = aliases[normalized] || normalized;
+    const relManifest = registry?.products?.[productId]?.manifest || `products/${productId}/product.manifest.json`;
+    const manifestPath = path.resolve(resolvedRoot, relManifest);
+    if (!fs.existsSync(manifestPath)) {
+        throw new Error(`Product manifest not found for "${productId}": ${manifestPath}`);
+    }
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const targets = Array.isArray(manifest?.targets) ? manifest.targets : [];
+    if (!targets.includes('windows-nsis') && !targets.includes('desktop-windows')) {
+        throw new Error(
+            `Product "${productId}" does not support Windows NSIS target (targets: [${targets.join(', ')}])`
+        );
+    }
+    if (!manifest?.desktop) {
+        throw new Error(`Product "${productId}" has desktop=null and cannot build a Windows desktop installer.`);
+    }
+    return { productId, manifest, manifestPath };
+}
+
+export function collectWindowsSuiteCopyPlan({
+    repoRoot: customRepoRoot = repoRoot,
+    desktopDir: customDesktopDir = desktopDir,
+    productId = '',
+    manifest = null
+} = {}) {
+    const resolvedRoot = path.resolve(customRepoRoot);
+    const resolvedDesktop = path.resolve(customDesktopDir);
+    const canonicalProduct = String(productId || '').trim().toLowerCase();
+    const isRestrictedProduct = Boolean(canonicalProduct && canonicalProduct !== 'platform-studio');
+
+    if (isRestrictedProduct) {
+        const stagedPlan = planProductStaging({
+            product: canonicalProduct,
+            useProductDir: true,
+            repoRoot: resolvedRoot,
+            desktopDir: resolvedDesktop
+        });
+        const frontendOutRel = String(manifest?.frontend?.outDir || `dist-profiles/${canonicalProduct}`).replace(/^\/+|\/+$/g, '');
+        return {
+            mode: 'product-allowlist',
+            productId: canonicalProduct,
+            targetStageRoot: stagedPlan.targetDir,
+            frontendIndexAbs: path.join(resolvedDesktop, frontendOutRel, 'index.html'),
+            files: stagedPlan.files,
+            missingIncludeGlobs: stagedPlan.missingIncludeGlobs,
+            directories: []
+        };
+    }
+
+    const dirs = [
+        { src: path.join(resolvedDesktop, 'core'), dstRel: 'desktop/core', required: true },
+        { src: path.join(resolvedDesktop, 'dist'), dstRel: 'desktop/dist', required: true },
+        { src: path.join(resolvedDesktop, 'vendor', 'extensions'), dstRel: 'desktop/vendor/extensions', required: false },
+        { src: path.join(resolvedRoot, 'fingerprint', 'shared'), fallbackSrc: path.join(resolvedRoot, 'shared'), dstRel: 'shared', required: true },
+        { src: path.join(resolvedRoot, 'fingerprint', 'shared', 'contracts'), dstRel: 'shared/contracts', required: false },
+        { src: path.join(resolvedRoot, 'fingerprint', 'src', 'camoufox'), fallbackSrc: path.join(resolvedRoot, 'src', 'camoufox'), dstRel: 'src/camoufox', required: true },
+        { src: path.join(resolvedRoot, 'fingerprint', 'src', 'transport'), fallbackSrc: path.join(resolvedRoot, 'src', 'transport'), dstRel: 'src/transport', required: true },
+        { src: path.join(resolvedRoot, 'fingerprint', 'src', 'utils'), fallbackSrc: path.join(resolvedRoot, 'src', 'utils'), dstRel: 'src/utils', required: true },
+        ...WINDOWS_BUNDLED_EXTENSIONS.map((extId) => ({
+            src: path.join(resolvedRoot, 'extensions', extId),
+            dstRel: `extensions/${extId}`,
+            required: false
+        }))
+    ];
+
+    const resolvedDirs = dirs.map((d) => {
+        const actualSrc = fs.existsSync(d.src) ? d.src : (d.fallbackSrc && fs.existsSync(d.fallbackSrc) ? d.fallbackSrc : d.src);
+        return {
+            src: actualSrc,
+            dstRel: d.dstRel,
+            required: d.required,
+            exists: fs.existsSync(actualSrc)
+        };
+    });
+
+    return {
+        mode: 'studio-full',
+        productId: canonicalProduct || 'platform-studio',
+        targetStageRoot: path.join(resolvedDesktop, 'src-tauri', 'resources', 'suite'),
+        frontendIndexAbs: path.join(resolvedDesktop, 'dist', 'index.html'),
+        directories: resolvedDirs,
+        files: []
+    };
+}
+
+export function buildWindowsProductBuildSpec({
+    productId,
+    manifest,
+    repoRoot: customRepoRoot = repoRoot,
+    desktopDir: customDesktopDir = desktopDir
+} = {}) {
+    const resolvedRoot = path.resolve(customRepoRoot);
+    const resolvedDesktop = path.resolve(customDesktopDir);
+    const cargoFeatures = Array.from(new Set([
+        'core-shell',
+        ...(Array.isArray(manifest?.desktop?.cargoFeatures) ? manifest.desktop.cargoFeatures : [])
+    ]));
+
+    const overlayPaths = [];
+    for (const rel of [manifest?.desktop?.tauriOverlay, manifest?.desktop?.tauriWindowsOverlay]) {
+        if (rel && typeof rel === 'string' && rel.trim()) {
+            const abs = path.resolve(resolvedRoot, rel.trim());
+            if (fs.existsSync(abs)) {
+                overlayPaths.push(abs);
+            }
+        }
+    }
+
+    let mergedOverlay = {};
+    for (const overlayAbs of overlayPaths) {
+        const parsed = JSON.parse(fs.readFileSync(overlayAbs, 'utf8'));
+        mergedOverlay = deepMergeJson(mergedOverlay, parsed);
+    }
+
+    // Align default platform-studio Windows build overlay with studio-full staging layout
+    // (collectWindowsSuiteCopyPlan stages to resources/suite and UI builds into ../dist).
+    if (productId === 'platform-studio') {
+        mergedOverlay = deepMergeJson(mergedOverlay, {
+            build: { frontendDist: '../dist' },
+            bundle: { resources: ['resources/suite/**/*'] }
+        });
+    }
+
+    const productName = String(
+        mergedOverlay.productName
+        || manifest?.desktop?.productName
+        || manifest?.displayName
+        || 'Camoufox Studio'
+    ).trim();
+    const mainBinaryName = String(
+        mergedOverlay.mainBinaryName
+        || (productId === 'operator-client' ? 'camoufox-operator' : 'camoufox-studio')
+    ).trim();
+    const version = String(manifest?.version || mergedOverlay.version || readDesktopVersion()).trim();
+
+    return {
+        productId,
+        version,
+        productName,
+        mainBinaryName,
+        expectedNsisPrefix: `${productName}_`,
+        outputFilenamePrefix: productName.replace(/\s+/g, '-'),
+        cargoFeatures,
+        overlayPaths,
+        mergedOverlay,
+        frontendIndexAbs: productId === 'platform-studio'
+            ? path.join(resolvedDesktop, 'dist', 'index.html')
+            : path.join(resolvedDesktop, String(manifest?.frontend?.outDir || `dist-profiles/${productId}`), 'index.html')
+    };
+}
+
+function copyRelFile(rel, targetRoot = stageRoot) {
     const src = path.join(repoRoot, rel);
-    const dst = path.join(stageRoot, rel);
+    const dst = path.join(targetRoot, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
 }
 
-async function stageWindowsSuite({ opts, version, winNodeExe, winImpitDir, winCamoufox }) {
-    packageGoogleQrSmsHelper({ repoRoot });
+async function stageWindowsSuite({ opts, version, winNodeExe, winImpitDir, winCamoufox, productId = '', manifest = null }) {
+    const plan = collectWindowsSuiteCopyPlan({ repoRoot, desktopDir, productId, manifest });
+    const targetStageRoot = plan.targetStageRoot;
 
-    fs.rmSync(stageRoot, { recursive: true, force: true });
-    fs.mkdirSync(stageRoot, { recursive: true });
+    fs.rmSync(targetStageRoot, { recursive: true, force: true });
+    fs.mkdirSync(targetStageRoot, { recursive: true });
 
-    fs.writeFileSync(
-        path.join(stageRoot, 'package.json'),
-        JSON.stringify({ name: 'camoufox-studio-runtime', version, private: true, type: 'module' }, null, 2) + '\n'
-    );
-
-    copyRelFile('desktop/telemetry.mjs');
-    copyRelFile('desktop/log-collector.mjs');
-    copyRelFile('shared/zstd-duplex-dict.mjs');
-    copyDir(fs.realpathSync(path.join(repoRoot, 'shared')), path.join(stageRoot, 'shared'));
-    for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
-        if (!/\.(mjs|py)$/i.test(entry.name)) continue;
-        copyRelFile(`desktop/${entry.name}`);
-    }
-    copyDir(path.join(desktopDir, 'dist'), path.join(stageRoot, 'desktop', 'dist'));
-
-    const vendorExtensions = path.join(desktopDir, 'vendor', 'extensions');
-    if (fs.existsSync(vendorExtensions)) {
-        copyDir(vendorExtensions, path.join(stageRoot, 'desktop', 'vendor', 'extensions'));
-    }
-
-    copyDir(path.join(repoRoot, 'src', 'camoufox'), path.join(stageRoot, 'src', 'camoufox'));
-    copyDir(path.join(repoRoot, 'src', 'utils'), path.join(stageRoot, 'src', 'utils'));
-
-    // Canonical camera-inject path: suite/shared/camera-inject/*.mjs (never sources.json)
-    const cameraInjectSrc = path.join(repoRoot, 'camera', 'inject');
-    const cameraInjectDst = path.join(stageRoot, 'shared', 'camera-inject');
-    if (fs.existsSync(cameraInjectSrc)) {
-        fs.mkdirSync(cameraInjectDst, { recursive: true });
-        for (const entry of fs.readdirSync(cameraInjectSrc, { withFileTypes: true })) {
-            if (!entry.isFile() || entry.name === 'sources.json' || !/\.mjs$/i.test(entry.name)) continue;
-            fs.copyFileSync(path.join(cameraInjectSrc, entry.name), path.join(cameraInjectDst, entry.name));
+    if (plan.mode === 'product-allowlist') {
+        fs.writeFileSync(
+            path.join(targetStageRoot, 'package.json'),
+            JSON.stringify({ name: `camoufox-${plan.productId}-runtime`, version, private: true, type: 'module' }, null, 2) + '\n'
+        );
+        for (const item of plan.files) {
+            const srcAbs = path.join(repoRoot, item.srcRel);
+            const dstAbs = path.join(targetStageRoot, item.dstRel);
+            if (!fs.existsSync(srcAbs)) continue;
+            fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+            fs.copyFileSync(srcAbs, dstAbs);
         }
+        const entrySrc = path.join(repoRoot, manifest?.packaging?.desktopEntry || 'fingerprint/desktop/client-entry.mjs');
+        if (fs.existsSync(entrySrc)) {
+            const entryDst = path.join(targetStageRoot, 'desktop', 'server.mjs');
+            fs.mkdirSync(path.dirname(entryDst), { recursive: true });
+            fs.copyFileSync(entrySrc, entryDst);
+        }
+        const desktopPkgSrc = path.join(desktopDir, 'package.json');
+        if (fs.existsSync(desktopPkgSrc)) {
+            const desktopPkgDst = path.join(targetStageRoot, 'desktop', 'package.json');
+            fs.mkdirSync(path.dirname(desktopPkgDst), { recursive: true });
+            fs.copyFileSync(desktopPkgSrc, desktopPkgDst);
+        }
+        verifyStagedEsmImports(targetStageRoot);
+    } else {
+        packageGoogleQrSmsHelper({ repoRoot });
+
+        fs.writeFileSync(
+            path.join(targetStageRoot, 'package.json'),
+            JSON.stringify({ name: 'camoufox-studio-runtime', version, private: true, type: 'module' }, null, 2) + '\n'
+        );
+
+        copyRelFile('desktop/telemetry.mjs', targetStageRoot);
+        copyRelFile('desktop/log-collector.mjs', targetStageRoot);
+        copyRelFile('shared/zstd-duplex-dict.mjs', targetStageRoot);
+        for (const d of plan.directories) {
+            if (!d.exists) {
+                if (d.required) {
+                    throw new Error(`Required Windows suite source directory missing: ${d.src}`);
+                }
+                continue;
+            }
+            copyDir(fs.realpathSync(d.src), path.join(targetStageRoot, d.dstRel));
+        }
+
+        for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
+            if (!entry.isFile()) continue;
+            if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
+            if (!/\.(mjs|py)$/i.test(entry.name)) continue;
+            copyRelFile(`desktop/${entry.name}`, targetStageRoot);
+        }
+
+        // Canonical camera-inject path: suite/shared/camera-inject/*.mjs (never sources.json)
+        const cameraInjectSrc = path.join(repoRoot, 'camera', 'inject');
+        const cameraInjectDst = path.join(targetStageRoot, 'shared', 'camera-inject');
+        if (fs.existsSync(cameraInjectSrc)) {
+            fs.mkdirSync(cameraInjectDst, { recursive: true });
+            for (const entry of fs.readdirSync(cameraInjectSrc, { withFileTypes: true })) {
+                if (!entry.isFile() || entry.name === 'sources.json' || !/\.mjs$/i.test(entry.name)) continue;
+                fs.copyFileSync(path.join(cameraInjectSrc, entry.name), path.join(cameraInjectDst, entry.name));
+            }
+        }
+
+        copyRelFile('src/config.js', targetStageRoot);
+        copyRelFile('scripts/audit-adspower-profiles.js', targetStageRoot);
+        copyRelFile('scripts/ensure-camoufox-baseline.js', targetStageRoot);
+        copyRelFile('scripts/query-traffic-attribution.js', targetStageRoot);
+        copyRelFile('scripts/verify-camoufox-coherence.js', targetStageRoot);
+        copyRelFile('config/names.json', targetStageRoot);
+        verifyStagedEsmImports(targetStageRoot);
     }
 
-    copyRelFile('src/config.js');
-    copyRelFile('scripts/audit-adspower-profiles.js');
-    copyRelFile('scripts/ensure-camoufox-baseline.js');
-    copyRelFile('scripts/query-traffic-attribution.js');
-    copyRelFile('scripts/verify-camoufox-coherence.js');
-    copyRelFile('config/names.json');
-    verifyStagedEsmImports(stageRoot);
-
-    stageNodeModulesForWindows(path.join(stageRoot, 'node_modules'), winImpitDir);
+    stageNodeModulesForWindows(path.join(targetStageRoot, 'node_modules'), winImpitDir);
 
     // Bundle Windows x64 Node.js runtime
-    const stagedNodeExe = path.join(stageRoot, 'runtime', 'node', 'node.exe');
+    const stagedNodeExe = path.join(targetStageRoot, 'runtime', 'node', 'node.exe');
     fs.mkdirSync(path.dirname(stagedNodeExe), { recursive: true });
     fs.copyFileSync(winNodeExe, stagedNodeExe);
 
     // Bundle Windows x64 Camoufox browser kernel + fpgen + geoip
     if (winCamoufox) {
-        const bundledCamoufoxRoot = path.join(stageRoot, 'runtime', 'camoufox');
+        const bundledCamoufoxRoot = path.join(targetStageRoot, 'runtime', 'camoufox');
         const dstBrowserDir = path.join(bundledCamoufoxRoot, winCamoufox.activeRel);
         // Always omit raw 2.1 GB fonts/ directory from NSIS payload.
         // By default, emit fonts-manifest.json so server.mjs auto-detects missing fonts
@@ -680,11 +915,12 @@ async function stageWindowsSuite({ opts, version, winNodeExe, winImpitDir, winCa
         }
     }
 
-    writeCloudDefaultsJson(stageRoot, {
+    writeCloudDefaultsJson(targetStageRoot, {
         serverUrl: opts.serverUrl,
         knockToken: opts.knockToken,
         tlsPin: opts.tlsPin
     });
+    return targetStageRoot;
 }
 
 function switchStagedSuiteToClientEdition(version) {
@@ -718,12 +954,15 @@ function buildCargoEnv() {
     };
 }
 
-function runTauriNsisBuild({ configRel, env, expectedPrefix }) {
+function runTauriNsisBuild({ configPath, env, expectedPrefix, cargoFeatures = null }) {
     const tauriBin = path.join(desktopDir, 'node_modules', '.bin', 'tauri');
     const cmd = fs.existsSync(tauriBin) ? tauriBin : 'npx';
-    const args = fs.existsSync(tauriBin)
-        ? ['build', '--target', TARGET_TRIPLE, '--runner', 'cargo-xwin', '--bundles', 'nsis', '--config', configRel]
-        : ['tauri', 'build', '--target', TARGET_TRIPLE, '--runner', 'cargo-xwin', '--bundles', 'nsis', '--config', configRel];
+    const baseArgs = fs.existsSync(tauriBin)
+        ? ['build', '--target', TARGET_TRIPLE, '--runner', 'cargo-xwin', '--bundles', 'nsis', '--config', configPath]
+        : ['tauri', 'build', '--target', TARGET_TRIPLE, '--runner', 'cargo-xwin', '--bundles', 'nsis', '--config', configPath];
+    const args = Array.isArray(cargoFeatures) && cargoFeatures.length > 0
+        ? [...baseArgs, '--', '--no-default-features', '--features', cargoFeatures.join(',')]
+        : baseArgs;
 
     execFileSync(cmd, args, {
         cwd: desktopDir,
@@ -747,17 +986,98 @@ function runTauriNsisBuild({ configRel, env, expectedPrefix }) {
 
 async function main() {
     const opts = parseArgs(process.argv.slice(2));
-    const version = readDesktopVersion();
     const tagSuffix = opts.profileTag ? `_${opts.profileTag}` : '';
-    const distIndex = path.join(desktopDir, 'dist', 'index.html');
-    if (!fs.existsSync(distIndex)) {
-        throw new Error(`Frontend UI dist missing (${distIndex}). Build UI first with "npm run ui:build".`);
-    }
-
     const outDir = opts.outDir || path.join(
         process.env.CAMOUFOX_REMOTE_CACHE_DIR || '/root/.cache/camoufox-remote-build',
         'win-dist'
     );
+
+    if (opts.product) {
+        const { productId, manifest } = resolveWindowsProductManifest(opts.product, { repoRoot });
+        const spec = buildWindowsProductBuildSpec({ productId, manifest, repoRoot, desktopDir });
+        if (!fs.existsSync(spec.frontendIndexAbs)) {
+            throw new Error(
+                `Frontend UI dist missing for product "${productId}" (${spec.frontendIndexAbs}). `
+                + `Build UI first with "node ops/scripts/remote-ops.mjs build:ui --product ${productId}${productId !== 'platform-studio' ? ' --use-product-outdir' : ''}".`
+            );
+        }
+
+        const summaryPlan = {
+            mode: 'product',
+            product: productId,
+            productName: spec.productName,
+            version: spec.version,
+            cargoFeatures: spec.cargoFeatures,
+            overlayPaths: spec.overlayPaths,
+            target: opts.resolvedPreset,
+            tag: opts.profileTag || null,
+            nodeVersion: opts.nodeVersion,
+            offlineCamoufox: !opts.skipCamoufox,
+            serverUrl: opts.serverUrl,
+            tlsPin: `${opts.tlsPin.slice(0, 17)}...`,
+            hasKnockToken: Boolean(opts.knockToken),
+            cacheDir: opts.cacheDir,
+            outDir
+        };
+        console.log('[build-windows] Plan:', JSON.stringify(summaryPlan, null, 2));
+        if (opts.dryRun) return;
+
+        fs.mkdirSync(opts.cacheDir, { recursive: true });
+        fs.mkdirSync(outDir, { recursive: true });
+
+        const winNodeExe = ensureWindowsNode(opts.cacheDir, opts.nodeVersion);
+        const winImpitDir = ensureWindowsImpitPkg(opts.cacheDir);
+        const winCamoufox = opts.skipCamoufox ? null : await ensureWindowsCamoufox(opts.cacheDir);
+
+        await stageWindowsSuite({
+            opts,
+            version: spec.version,
+            winNodeExe,
+            winImpitDir,
+            winCamoufox,
+            productId,
+            manifest
+        });
+
+        const tmpOverlayDir = fs.mkdtempSync(path.join(os.tmpdir(), `cfx-win-overlay-${productId}-`));
+        const mergedOverlayPath = path.join(tmpOverlayDir, `${productId}.windows.merged.json`);
+        try {
+            fs.writeFileSync(mergedOverlayPath, JSON.stringify(spec.mergedOverlay, null, 2) + '\n', 'utf8');
+            const buildEnv = {
+                ...buildCargoEnv(),
+                CAMOUFOX_PRODUCT: productId,
+                TAURI_CONFIG: JSON.stringify(spec.mergedOverlay)
+            };
+            console.log(`\n========== [WIN Product] Building ${spec.productName} (${productId}, features=${spec.cargoFeatures.join(',')}) ==========`);
+            const builtExe = runTauriNsisBuild({
+                configPath: mergedOverlayPath,
+                env: buildEnv,
+                expectedPrefix: spec.expectedNsisPrefix,
+                cargoFeatures: spec.cargoFeatures
+            });
+            const builtMainExe = path.join(buildEnv.CARGO_TARGET_DIR, TARGET_TRIPLE, 'release', `${spec.mainBinaryName}.exe`);
+            if (fs.existsSync(builtMainExe)) assertPe64Executable(builtMainExe, `${spec.mainBinaryName}.exe`);
+            const finalName = `${spec.outputFilenamePrefix}${tagSuffix}_${spec.version}_x64-setup.exe`;
+            const finalPath = path.join(outDir, finalName);
+            fs.copyFileSync(builtExe, finalPath);
+            assertPeExecutable(finalPath, finalName);
+            const sizeBytes = fs.statSync(finalPath).size;
+            const sha256 = sha256File(finalPath);
+            const outputs = [{ product: productId, filename: finalName, path: finalPath, sizeBytes, sha256 }];
+            console.log(`[build-windows] PRODUCT OK -> ${finalPath} (${(sizeBytes / 1048576).toFixed(1)} MB, sha256=${sha256})`);
+            console.log('\n[build-windows] Summary:');
+            console.log(JSON.stringify({ ok: true, product: productId, version: spec.version, target: opts.resolvedPreset, outputs }, null, 2));
+        } finally {
+            fs.rmSync(tmpOverlayDir, { recursive: true, force: true });
+        }
+        return;
+    }
+
+    const version = readDesktopVersion();
+    const distIndex = path.join(desktopDir, 'dist', 'index.html');
+    if (!fs.existsSync(distIndex)) {
+        throw new Error(`Frontend UI dist missing (${distIndex}). Build UI first with "npm run ui:build".`);
+    }
 
     const summaryPlan = {
         target: opts.resolvedPreset,
@@ -791,7 +1111,7 @@ async function main() {
     if (opts.edition === 'admin' || opts.edition === 'both') {
         console.log('\n========== [WIN Admin] Building Camoufox Studio (NSIS x64) ==========');
         const builtExe = runTauriNsisBuild({
-            configRel: 'src-tauri/tauri.windows.conf.json',
+            configPath: 'src-tauri/tauri.windows.conf.json',
             env: buildEnv,
             expectedPrefix: 'Camoufox Studio_'
         });
@@ -816,7 +1136,7 @@ async function main() {
             tlsPin: opts.tlsPin
         });
         const builtExe = runTauriNsisBuild({
-            configRel: 'src-tauri/tauri.windows.client.conf.json',
+            configPath: 'src-tauri/tauri.windows.client.conf.json',
             env: buildEnv,
             expectedPrefix: 'Camoufox Cloud_'
         });
@@ -836,7 +1156,17 @@ async function main() {
     console.log(JSON.stringify({ ok: true, version, target: opts.resolvedPreset, outputs }, null, 2));
 }
 
-main().catch((err) => {
-    console.error('[build-windows] ERROR:', err?.stack || err?.message || err);
-    process.exit(1);
-});
+const isMain = Boolean(process.argv[1]) && (() => {
+    try {
+        return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);
+    } catch {
+        return path.resolve(process.argv[1]) === __filename;
+    }
+})();
+
+if (isMain) {
+    main().catch((err) => {
+        console.error('[build-windows] ERROR:', err?.stack || err?.message || err);
+        process.exit(1);
+    });
+}

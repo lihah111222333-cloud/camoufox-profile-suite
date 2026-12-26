@@ -3516,15 +3516,33 @@ export function purgeStaleHudPayloads(runtimeRoot, { maxAgeMs = 15000, nowMs = D
 }
 
 /**
+ * Build the private 0600 JSON payload handed to `browser-hud.py`, forwarding declarative
+ * plugin `actions` when provided (empty array hides legacy hardcoded Google buttons).
+ */
+export function buildBrowserHudPayload({ profile, pid, rpcPort = 0, rpcToken = '', actions = null } = {}) {
+    const email = String(profile?.account_email || '').trim();
+    const password = String(profile?.account_password || '');
+    const totp = String(profile?.account_totp || '').trim();
+    return {
+        pid: Number(pid || 0),
+        profile_id: String(profile?.id || ''),
+        rpc_port: Number(rpcPort || 0),
+        rpc_token: String(rpcToken || '').trim(),
+        serial: profile?.serial_number != null ? String(profile.serial_number) : '•',
+        email,
+        password,
+        totp,
+        ...(Array.isArray(actions) ? { actions } : {})
+    };
+}
+
+/**
  * Launch the native macOS non-activating floating 2FA & One-Click Autofill HUD
  * bound to a specific browser PID. Automatically hides when another app/window is
  * frontmost and exits automatically when the browser closes.
  */
-export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0, rpcToken = '', onTelemetry = null }) {
+export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0, rpcToken = '', actions = null, onTelemetry = null }) {
     if (process.platform !== 'darwin' || !pid || !profile) return null;
-    const email = String(profile.account_email || '').trim();
-    const password = String(profile.account_password || '');
-    const totp = String(profile.account_totp || '').trim();
 
     purgeStaleHudPayloads(runtimeRoot);
 
@@ -3543,16 +3561,7 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0,
     }
 
     const payloadPath = path.join(runtimeRoot, `.hud-${pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`);
-    const payload = {
-        pid: Number(pid),
-        profile_id: String(profile.id || ''),
-        rpc_port: Number(rpcPort || 0),
-        rpc_token: String(rpcToken || '').trim(),
-        serial: profile.serial_number != null ? String(profile.serial_number) : '•',
-        email,
-        password,
-        totp
-    };
+    const payload = buildBrowserHudPayload({ profile, pid, rpcPort, rpcToken, actions });
     writePrivateFile(payloadPath, JSON.stringify(payload), { requireOwner: true });
 
     const cleanupPayload = () => {

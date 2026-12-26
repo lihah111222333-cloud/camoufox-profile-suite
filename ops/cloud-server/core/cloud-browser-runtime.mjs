@@ -24,6 +24,25 @@ export const DEFAULT_CONNECT_ATTEMPT_TIMEOUT_MS = 1000;
 export const DEFAULT_TERMINATE_TIMEOUT_MS = 1500;
 export const DEFAULT_OPENBOX_SETTLE_MS = 250;
 export const DEFAULT_WAIT_TIMEOUT_MS = 8000;
+export const RFB_WS_HIGH_WATERMARK = 512 * 1024;
+export const RFB_WS_LOW_WATERMARK = 128 * 1024;
+export const WS_CLOSE_GRACE_MS = 200;
+
+function closeWsGracefullyThenTerminate(ws, code = 4003, reason = 'stopped', graceMs = WS_CLOSE_GRACE_MS) {
+    if (!ws) return;
+    const cleanReason = String(reason || 'stopped').slice(0, 120);
+    try { ws.close?.(code, cleanReason); } catch {}
+    if (typeof ws.terminate === 'function') {
+        const timer = setTimeout(() => {
+            try {
+                if (ws.readyState !== 3) {
+                    ws.terminate();
+                }
+            } catch {}
+        }, Math.max(10, Number(graceMs) || WS_CLOSE_GRACE_MS));
+        timer.unref?.();
+    }
+}
 
 export function waitForEndpointOpen(target, timeoutMs = DEFAULT_WAIT_TIMEOUT_MS, attemptTimeoutMs = DEFAULT_CONNECT_ATTEMPT_TIMEOUT_MS) {
     const deadline = Date.now() + timeoutMs;
@@ -618,6 +637,20 @@ export function createLocalStreamNodeAdapter({
         return session;
     }
 
+    function disconnectSessionSockets(sessionId, { closeCode = 4003, reason = 'force_kicked' } = {}) {
+        const key = String(sessionId || '').trim();
+        const session = sessions.get(key);
+        if (!session) return 0;
+        let disconnected = 0;
+        for (const entry of [...session.wsClients]) {
+            disconnected += 1;
+            closeWsGracefullyThenTerminate(entry.ws, closeCode, reason);
+            try { entry.rfbSocket?.destroy?.(); } catch {}
+        }
+        session.wsClients.clear();
+        return disconnected;
+    }
+
     async function stopSession(sessionId, reason = 'stopped') {
         const key = String(sessionId || '').trim();
         const session = sessions.get(key);
@@ -632,8 +665,7 @@ export function createLocalStreamNodeAdapter({
         sessions.delete(key);
 
         for (const entry of [...session.wsClients]) {
-            try { entry.ws.close?.(4003, reason); } catch {}
-            try { entry.ws.terminate?.(); } catch {}
+            closeWsGracefullyThenTerminate(entry.ws, 4003, reason);
             try { entry.rfbSocket?.destroy?.(); } catch {}
         }
         session.wsClients.clear();
@@ -685,6 +717,8 @@ export function createLocalStreamNodeAdapter({
         session.wsClients.add(entry);
 
         let cleaned = false;
+        let rfbPaused = false;
+        let wsPaused = false;
         const cleanup = () => {
             if (cleaned) return;
             cleaned = true;
@@ -693,8 +727,25 @@ export function createLocalStreamNodeAdapter({
         };
 
         rfbSocket.on?.('data', (chunk) => {
-            if (ws.readyState === 1 || typeof ws.send === 'function') {
-                try { ws.send(chunk); } catch { cleanup(); }
+            if (ws.readyState !== 1) return;
+            try {
+                const trackBackpressure = typeof ws.bufferedAmount === 'number' && typeof ws.send === 'function' && ws.send.length >= 2;
+                if (trackBackpressure && ws.bufferedAmount > RFB_WS_HIGH_WATERMARK && !rfbPaused) {
+                    rfbPaused = true;
+                    rfbSocket.pause?.();
+                }
+                if (trackBackpressure) {
+                    ws.send(chunk, { binary: true }, () => {
+                        if (rfbPaused && ws.bufferedAmount < RFB_WS_LOW_WATERMARK && !rfbSocket.destroyed) {
+                            rfbPaused = false;
+                            rfbSocket.resume?.();
+                        }
+                    });
+                } else {
+                    ws.send(chunk);
+                }
+            } catch {
+                cleanup();
             }
         });
         rfbSocket.once?.('close', () => {
@@ -707,8 +758,23 @@ export function createLocalStreamNodeAdapter({
         });
 
         ws.on?.('message', (data) => {
+            if (rfbSocket.destroyed) return;
             const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-            try { rfbSocket.write(buf); } catch { cleanup(); }
+            try {
+                const ok = rfbSocket.write(buf);
+                if (ok === false && !wsPaused) {
+                    wsPaused = true;
+                    try { ws.pause?.(); } catch {}
+                    rfbSocket.once?.('drain', () => {
+                        wsPaused = false;
+                        if (ws.readyState === 1) {
+                            try { ws.resume?.(); } catch {}
+                        }
+                    });
+                }
+            } catch {
+                cleanup();
+            }
         });
         ws.once?.('close', cleanup);
         ws.on?.('error', cleanup);
@@ -762,6 +828,7 @@ export function createLocalStreamNodeAdapter({
         nodeId,
         startSession,
         stopSession,
+        disconnectSessionSockets,
         attachRfbStream,
         getHealth,
         getSession,
@@ -782,11 +849,22 @@ function isLoopbackHostname(hostname) {
 function redactRuntimeProxySummary(rawProxy) {
     if (!rawProxy) return null;
     if (typeof rawProxy === 'string') {
-        const clean = rawProxy
-            .trim()
-            .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s@"'<>]+)@/gi, '$1[REDACTED]@')
-            .slice(0, 160);
-        return clean ? { proxy: clean } : null;
+        const trimmed = rawProxy.trim();
+        if (!trimmed) return null;
+        try {
+            const parsed = new URL(trimmed);
+            if (parsed.username || parsed.password) {
+                const pathPart = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+                return { proxy: `${parsed.protocol}//[REDACTED]@${parsed.host}${pathPart}`.slice(0, 160) };
+            }
+            return { proxy: `${parsed.protocol}//${parsed.host}`.slice(0, 160) };
+        } catch {
+            // Greedy up to the last '@' inside authority so passwords containing raw '@' never leak
+            const clean = trimmed
+                .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s"'<>]+)@/gi, '$1[REDACTED]@')
+                .slice(0, 160);
+            return clean ? { proxy: clean } : null;
+        }
     }
     if (typeof rawProxy === 'object' && !Array.isArray(rawProxy)) {
         if (typeof rawProxy.server === 'string' && rawProxy.server.trim()) {
@@ -1116,6 +1194,7 @@ export function createCamoufoxEphemeralLauncher({
             const width = Math.max(800, Math.min(3840, Number(ctx.width || preset.width) || 1440));
             const height = Math.max(600, Math.min(2160, Number(ctx.height || preset.height) || 900));
 
+            const resolvedTimezoneId = preset.timezoneId || preset.timezone || '';
             const launchSpec = {
                 id: profileId,
                 profileId,
@@ -1125,8 +1204,9 @@ export function createCamoufoxEphemeralLauncher({
                     ...(preset.os ? { os: preset.os } : {}),
                     ...(preset.country ? { country: preset.country } : {}),
                     ...(preset.locale ? { locale: preset.locale } : {}),
-                    ...(preset.timezone ? { timezone: preset.timezone } : {}),
+                    ...(resolvedTimezoneId ? { timezoneId: resolvedTimezoneId } : {}),
                     ...(preset.presetId ? { presetId: preset.presetId } : {}),
+                    ...(normalizedProxy ? { geoip: false } : {}),
                     window: [width, height],
                     ...(ctx.display ? { env: { ...process.env, DISPLAY: ctx.display } } : {})
                 }
@@ -1159,6 +1239,8 @@ export function createCamoufoxEphemeralLauncher({
                 });
             };
 
+            let stopped = false;
+            let navigationPromise = null;
             if (playwrightCtx) {
                 const existingPages = typeof playwrightCtx.pages === 'function' ? playwrightCtx.pages() : [];
                 for (const p of existingPages) attachPageCapture(p);
@@ -1170,15 +1252,21 @@ export function createCamoufoxEphemeralLauncher({
                     if (targetPage) {
                         attachPageCapture(targetPage);
                         if (typeof targetPage.goto === 'function') {
-                            await targetPage.goto(ctx.startUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
-                            const finalUrl = typeof targetPage.url === 'function' ? targetPage.url() : '';
-                            if (finalUrl) handlePotentialCallbackUrl(finalUrl);
+                            // Kick off navigation after capture listeners are attached without blocking session creation on slow hosts
+                            navigationPromise = Promise.resolve(
+                                targetPage.goto(ctx.startUrl, { waitUntil: 'domcontentloaded' })
+                            )
+                                .then(() => {
+                                    if (stopped) return;
+                                    const finalUrl = typeof targetPage.url === 'function' ? targetPage.url() : '';
+                                    if (finalUrl) handlePotentialCallbackUrl(finalUrl);
+                                })
+                                .catch(() => {});
                         }
                     }
                 }
             }
 
-            let stopped = false;
             return {
                 sessionId,
                 profileId: managed?.profileId || profileId,
@@ -1187,6 +1275,7 @@ export function createCamoufoxEphemeralLauncher({
                 specHash: managed?.specHash || null,
                 exitSummary: redactRuntimeProxySummary(rawProxy),
                 capturedCallbacks,
+                navigationPromise,
                 managed,
                 async gracefulStop(reason = 'stopped') {
                     if (stopped) {

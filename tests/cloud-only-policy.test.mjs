@@ -962,6 +962,15 @@ async function createPolicyHarness({
             project_id: 'proj-1',
             project_name: 'Group A',
             proxy_id: 'px-1',
+            proxy: {
+                id: 'px-1',
+                name: 'US-1',
+                kind: 'socks5',
+                host: '203.0.113.10',
+                port: 1080,
+                username: 'px_secret_user',
+                password: 'SYNTH_PROXY_PASSWORD_HIDDEN'
+            },
             account_email: 'sync@example.test',
             account_password: 'SYNTH_SYNC_PROFILE_PASS',
             account_totp: 'JBSWY3DPEHPK3PXP',
@@ -969,7 +978,15 @@ async function createPolicyHarness({
         }
     ];
     const mockProjects = [{ id: 'proj-1', name: 'Group A', profile_count: 1 }];
-    const mockProxies = [{ id: 'px-1', name: 'US-1', kind: 'socks5', host: '203.0.113.10', port: 1080 }];
+    const mockProxies = [{
+        id: 'px-1',
+        name: 'US-1',
+        kind: 'socks5',
+        host: '203.0.113.10',
+        port: 1080,
+        username: 'px_secret_user',
+        password: 'SYNTH_PROXY_PASSWORD_HIDDEN'
+    }];
 
     const mockStreamManager = {
         getSession: () => null,
@@ -1570,5 +1587,59 @@ test('CLOUD_ALLOW_RAW_SECRET_REVEAL=0 blocks reveal on local_sync/hybrid gateway
         else process.env.CLOUD_PRODUCT_ID = prevProduct;
         if (prevReveal === undefined) delete process.env.CLOUD_ALLOW_RAW_SECRET_REVEAL;
         else process.env.CLOUD_ALLOW_RAW_SECRET_REVEAL = prevReveal;
+    }
+});
+
+// ===========================================================================
+// 6. P0-3 Audit Hardening: Close /api/v1/devices/:id/bundle, /leases/acquire,
+//    /api/sync/lease/*, redactProfileForUser, and proxy-qr bypasses
+// ===========================================================================
+test('P0-3: cloud_only blocks device bundle & lease routes; allowRawSecretReveal=false scrubs GET /api/profiles secrets and blocks proxy-qr', async () => {
+    const h = await createPolicyHarness({
+        executionPolicy: 'cloud_only',
+        productId: 'cloud-baas',
+        allowRawSecretReveal: false
+    });
+    try {
+        const acc = await h.seedVaultAccount('p03.audit@example.test', 'acct-p03audit');
+
+        // 1) cloud_only hard-blocks /api/v1/devices/:id/bundle (GET/POST/PUT), /api/v1/leases/acquire, /api/sync/lease/*
+        const blockedBundleAndLeaseCalls = [
+            ['GET', '/api/v1/devices/dev-audit-1/bundle'],
+            ['POST', '/api/v1/devices/dev-audit-1/bundle'],
+            ['PUT', '/api/v1/devices/dev-audit-1/bundle'],
+            ['POST', '/api/v1/leases/acquire'],
+            ['POST', '/api/sync/lease/acquire'],
+            ['POST', '/api/sync/lease/release']
+        ];
+        for (const [method, route] of blockedBundleAndLeaseCalls) {
+            const res = await h.api(method, route, {
+                cookie: h.adminCookie,
+                body: method === 'GET' ? undefined : { deviceId: 'dev-audit-1', profileId: 'prof-sync-1' }
+            });
+            assert.equal(res.status, 403, `${method} ${route} must be blocked under cloud_only even for admin`);
+            assert.equal(res.json?.code, 'cloud_only_policy');
+        }
+
+        // 2) GET /api/profiles MUST redact account_password, account_totp, and proxy credentials even for admin when allowRawSecretReveal=false
+        const listRes = await h.api('GET', '/api/profiles', { cookie: h.adminCookie });
+        assert.equal(listRes.status, 200);
+        assert.equal(listRes.text.includes('SYNTH_SYNC_PROFILE_PASS'), false, 'GET /api/profiles must not leak account_password');
+        assert.equal(listRes.text.includes('JBSWY3DPEHPK3PXP'), false, 'GET /api/profiles must not leak account_totp');
+        assert.equal(listRes.text.includes('SYNTH_PROXY_PASSWORD_HIDDEN'), false, 'GET /api/profiles must not leak proxy password');
+        assert.equal(listRes.text.includes('px_secret_user'), false, 'GET /api/profiles must not leak proxy username');
+        assert.equal(listRes.json.profiles[0].account_password, '••••••••');
+        assert.equal(listRes.json.profiles[0].account_totp, '••••••••');
+
+        // 3) proxy-qr routes MUST return 403 raw_secret_reveal_disabled under allowRawSecretReveal=false
+        const profQr = await h.api('GET', '/api/profiles/prof-sync-1/proxy-qr', { cookie: h.adminCookie });
+        assert.equal(profQr.status, 403);
+        assert.equal(profQr.json?.code, 'raw_secret_reveal_disabled');
+
+        const wsQr = await h.api('GET', `/api/workspaces/accounts/${acc.accountId}/proxy-qr`, { cookie: h.adminCookie });
+        assert.equal(wsQr.status, 403);
+        assert.equal(wsQr.json?.code, 'raw_secret_reveal_disabled');
+    } finally {
+        await h.close();
     }
 });

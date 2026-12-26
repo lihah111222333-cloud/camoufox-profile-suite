@@ -42,8 +42,7 @@ export function createPoolPlatformBrowserSdk({
         promoteOnClose = undefined,
         webhookUrl = undefined,
         maxDurationSec = undefined,
-        embed = true,
-        watermarkText = undefined
+        embed = true
     } = {}) {
         const startUrl = assertValidHttpUrl(oauthUrl, 'oauthUrl');
         const cleanOperator = String(operatorId || '').trim();
@@ -53,35 +52,47 @@ export function createPoolPlatformBrowserSdk({
             });
         }
 
-        const captureCallback = {
-            autoCloseOnCallback: Boolean(autoCloseOnCallback)
-        };
-        if (callbackPattern) {
-            captureCallback.urlPattern = String(callbackPattern);
-        }
-        if (Array.isArray(redirectHosts) && redirectHosts.length > 0) {
-            captureCallback.redirectHosts = redirectHosts.map((h) => String(h).trim()).filter(Boolean);
-        }
-        if (Array.isArray(loopbackPorts) && loopbackPorts.length > 0) {
-            captureCallback.loopbackPorts = loopbackPorts
+        const cleanPattern = typeof callbackPattern === 'string' && callbackPattern.trim()
+            ? callbackPattern.trim()
+            : '';
+        const cleanHosts = Array.isArray(redirectHosts)
+            ? redirectHosts.map((h) => String(h).trim()).filter(Boolean)
+            : [];
+        const cleanPorts = Array.isArray(loopbackPorts)
+            ? loopbackPorts
                 .map((p) => Number(p))
-                .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
-        }
+                .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+            : [];
 
         const payload = {
             sessionMode: 'ephemeral',
             executionPolicy: 'cloud_only',
             startUrl,
             operatorId: cleanOperator,
-            captureCallback,
             embed: Boolean(embed)
         };
+
+        if (cleanPattern || cleanHosts.length > 0 || cleanPorts.length > 0) {
+            const captureCallback = {
+                autoCloseOnCallback: Boolean(autoCloseOnCallback)
+            };
+            if (cleanPattern) captureCallback.urlPattern = cleanPattern;
+            if (cleanHosts.length > 0) captureCallback.redirectHosts = cleanHosts;
+            if (cleanPorts.length > 0) captureCallback.loopbackPorts = cleanPorts;
+            payload.captureCallback = captureCallback;
+        }
+
         if (proxy !== undefined && proxy !== null) payload.proxy = proxy;
         if (fingerprintPreset !== undefined && fingerprintPreset !== null) payload.fingerprintPreset = fingerprintPreset;
-        if (promoteOnClose !== undefined) payload.promoteOnClose = Boolean(promoteOnClose);
+        if (promoteOnClose !== undefined && promoteOnClose !== null) {
+            if (typeof promoteOnClose === 'object' && !Array.isArray(promoteOnClose)) {
+                payload.promoteOnClose = { ...promoteOnClose };
+            } else if (typeof promoteOnClose === 'boolean') {
+                payload.promoteOnClose = promoteOnClose;
+            }
+        }
         if (webhookUrl) payload.webhookUrl = assertValidHttpUrl(webhookUrl, 'webhookUrl');
         if (maxDurationSec !== undefined && maxDurationSec !== null) payload.maxDurationSec = maxDurationSec;
-        if (watermarkText) payload.watermarkText = String(watermarkText);
 
         return client.openEphemeral(payload);
     }
@@ -90,7 +101,6 @@ export function createPoolPlatformBrowserSdk({
         accountId,
         operatorId = 'operator',
         proxyOverride = undefined,
-        watermarkText = undefined,
         maxDurationSec = undefined,
         embed = false
     } = {}) {
@@ -106,7 +116,6 @@ export function createPoolPlatformBrowserSdk({
             embed: Boolean(embed)
         };
         if (proxyOverride !== undefined && proxyOverride !== null) payload.proxyOverride = proxyOverride;
-        if (watermarkText) payload.watermarkText = String(watermarkText);
         if (maxDurationSec !== undefined && maxDurationSec !== null) payload.maxDurationSec = maxDurationSec;
 
         return client.openPersistent(payload);
@@ -114,17 +123,21 @@ export function createPoolPlatformBrowserSdk({
 
     function verifyOAuthWebhook({
         rawBody,
-        signatureHeader,
+        headers = null,
+        signatureHeader = null,
         timestamp = null,
         secret = defaultWebhookSecret,
+        toleranceSec = null,
         maxSkewSec = null,
         nowSec = undefined
     } = {}) {
         return verifyWebhookSignature({
             rawBody,
+            headers,
             signatureHeader,
             timestamp,
             secret,
+            toleranceSec,
             maxSkewSec,
             ...(nowSec !== undefined ? { nowSec } : {})
         });

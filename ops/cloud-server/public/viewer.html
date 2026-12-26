@@ -274,6 +274,7 @@
     let baasSessionMode = 'persistent';
     let baasWsPath = '';
     let baasWsProtocol = 'cfx-vnc-v1';
+    let baasAllowedFrameAncestors = [];
     let baasExpiresAtMs = 0;
     let countdownTimer = null;
     let callbackPollTimer = null;
@@ -282,31 +283,62 @@
     let expiredEmitted = false;
 
     const rawParentOriginParam = (params.get('parentOrigin') || '').trim();
-    const postMessageTargetOrigin = (() => {
-      if (rawParentOriginParam) {
-        try {
-          const u = new URL(rawParentOriginParam);
-          if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
-        } catch {}
+
+    function normalizeOriginSafe(raw) {
+      const text = String(raw || '').trim();
+      if (!text) return '';
+      try {
+        const u = new URL(text);
+        if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
+      } catch {}
+      return '';
+    }
+
+    function resolvePostMessageTargetOrigins() {
+      const allowedSet = new Set();
+      const selfOrigin = normalizeOriginSafe(location.origin);
+      if (selfOrigin) allowedSet.add(selfOrigin);
+      for (const item of baasAllowedFrameAncestors) {
+        const norm = normalizeOriginSafe(item);
+        if (norm) allowedSet.add(norm);
       }
-      return '*';
-    })();
+
+      const explicitOrigin = normalizeOriginSafe(rawParentOriginParam);
+      if (explicitOrigin && allowedSet.has(explicitOrigin)) {
+        return [explicitOrigin];
+      }
+
+      const refOrigin = normalizeOriginSafe(document.referrer);
+      if (refOrigin) {
+        return allowedSet.has(refOrigin) ? [refOrigin] : [];
+      }
+
+      if (baasAllowedFrameAncestors.length > 0) {
+        return Array.from(allowedSet);
+      }
+      return selfOrigin ? [selfOrigin] : [];
+    }
 
     function emitParentLifecycle(eventType, detail = {}) {
       if (!(isEmbedMode || isFramed)) return;
       if (!window.parent || window.parent === window) return;
-      try {
-        window.parent.postMessage({
-          type: eventType,
-          source: 'camoufox-cloud-viewer',
-          sessionId: baasSessionId || vaultSession || profileId || null,
-          productId: baasProductId || null,
-          sessionMode: baasSessionMode || null,
-          embed: isEmbedMode,
-          timestamp: new Date().toISOString(),
-          ...detail
-        }, postMessageTargetOrigin);
-      } catch {}
+      const targets = resolvePostMessageTargetOrigins();
+      if (targets.length === 0) return;
+      const payload = {
+        type: eventType,
+        source: 'camoufox-cloud-viewer',
+        sessionId: baasSessionId || vaultSession || profileId || null,
+        productId: baasProductId || null,
+        sessionMode: baasSessionMode || null,
+        embed: isEmbedMode,
+        timestamp: new Date().toISOString(),
+        ...detail
+      };
+      for (const targetOrigin of targets) {
+        try {
+          window.parent.postMessage(payload, targetOrigin);
+        } catch {}
+      }
     }
 
     function stopCallbackPolling() {
@@ -697,6 +729,9 @@
       baasSessionMode = data.sessionMode === 'ephemeral' ? 'ephemeral' : 'persistent';
       baasWsPath = String(data.wsPath || `/ws/cloud-vnc/${encodeURIComponent(baasSessionId)}`);
       baasWsProtocol = String(data.wsProtocol || 'cfx-vnc-v1');
+      baasAllowedFrameAncestors = Array.isArray(data.allowedFrameAncestors)
+        ? data.allowedFrameAncestors.map((o) => normalizeOriginSafe(o)).filter(Boolean)
+        : [];
       if (ephemeralBadge) {
         if (baasSessionMode === 'ephemeral') ephemeralBadge.classList.remove('hidden');
         else ephemeralBadge.classList.add('hidden');

@@ -27,8 +27,12 @@ import WebSocket from 'ws';
 import {
     CLOUD_VNC_SUBPROTOCOL,
     buildViewerCspHeader,
+    createCloudBaasSessionManager,
+    isPrivateOrBlockedIp,
+    redactProxyForSummary,
     validateWebhookUrl
 } from '../ops/cloud-server/core/cloud-baas-sessions.mjs';
+import { createLocalStreamNodeAdapter } from '../ops/cloud-server/core/cloud-browser-runtime.mjs';
 import {
     createCloudBaasGateway,
     parseCloudBaasGatewayArgs
@@ -333,6 +337,9 @@ test('cloud-baas-gateway enforces S2S auth, 1-time ticket replay/rotation, scope
         assert.equal(redeemed.sessionId, s1.sessionId);
         assert.equal(redeemed.embed, true);
         assert.equal(redeemed.wsProtocol, CLOUD_VNC_SUBPROTOCOL);
+        assert.ok(Array.isArray(redeemed.allowedFrameAncestors));
+        assert.ok(redeemed.allowedFrameAncestors.includes('https://taizi.example.com'));
+        assert.ok(redeemed.allowedFrameAncestors.includes('https://embed-alpha.example.com'));
 
         // 1h. Second redeem of same ticket MUST fail (410 ticket_already_used)
         const replayRes = await fetch(`${base}/api/cloud/v1/sessions/redeem`, {
@@ -730,6 +737,10 @@ test('viewer.html, cloud-baas Nginx template, and Phase 2 P2.1 code pass static 
     }
     assert.equal(viewerSrc.includes('watermarkLayer'), false, 'viewer.html must not contain removed watermarkLayer');
     assert.equal(viewerSrc.includes('to_remote_only'), false, 'viewer.html must not contain removed to_remote_only restriction');
+    assert.ok(viewerSrc.includes('allowedFrameAncestors'), 'viewer.html must consume server allowedFrameAncestors');
+    assert.ok(viewerSrc.includes('document.referrer'), 'viewer.html must match document.referrer against allowlist');
+    assert.ok(viewerSrc.includes('resolvePostMessageTargetOrigins'), 'viewer.html must resolve strict targetOrigin(s)');
+    assert.equal(/postMessage\([^)]*,\s*['"]\*['"]\s*\)/.test(viewerSrc), false, 'viewer.html must never blindly postMessage with wildcard "*"');
 
     // Nginx template audit
     const nginxPath = path.join(REPO_ROOT, 'ops', 'cloud-server', 'nginx', 'cloud-baas.conf.example');
@@ -761,4 +772,221 @@ test('viewer.html, cloud-baas Nginx template, and Phase 2 P2.1 code pass static 
         [],
         `Unexpected dependency boundary violations: ${JSON.stringify(ownedViolations, null, 2)}`
     );
+});
+
+// ===========================================================================
+// 5. Audit Hardening Regressions (P0-1, P0-4, P1-4, P1-5, P2-3)
+// ===========================================================================
+test('P0-1/P0-4/P1-4/P1-5/P2-3: gateway default launcher + shared usedDisplays, webhook DNS/redirect/IPv6 SSRF, @ password redaction, mixed /novnc, and adapter forceKick RFB destroy', async () => {
+    // P1-5: proxy password containing multiple raw '@' characters never leaks tail segment
+    const redactedAt = redactProxyForSummary('socks5://alice:p@ss@word@198.51.100.10:1080');
+    assert.equal(redactedAt, 'socks5://[REDACTED]@198.51.100.10:1080');
+    assert.equal(redactedAt.includes('ss'), false);
+    assert.equal(redactedAt.includes('word'), false);
+
+    // P0-4: IPv6 SIIT (::ffff:0:0/96), 6to4 (2002::/16), site-local (fec0::/10), Teredo (2001:0000::/32) blocked
+    for (const blockedIpv6 of [
+        '::ffff:0:127.0.0.1',
+        '::ffff:0:7f00:1',
+        '2002:7f00:0001::1',
+        'fec0::1',
+        '2001:0000:4136:e378:8000:63bf:3fff:fdd2'
+    ]) {
+        assert.equal(isPrivateOrBlockedIp(blockedIpv6), true, `IPv6 ${blockedIpv6} must be blocked`);
+        assert.throws(
+            () => validateWebhookUrl(`https://[${blockedIpv6}]/hook`, { allowPrivateHosts: false }),
+            (err) => err.code === 'webhook_ssrf_blocked' && err.status === 403
+        );
+    }
+    assert.equal(isPrivateOrBlockedIp('2606:4700:4700::1111'), false, 'Public IPv6 must be allowed');
+
+    // P0-4: DNS resolution returning private/IPv6-private IP aborts webhook before fetchImpl; public IP passes redirect:'error'
+    const fetchCalls = [];
+    const auditEvents = [];
+    const dnsAnswers = new Map([
+        ['rebind-v4.example.com', [{ address: '127.0.0.1', family: 4 }]],
+        ['rebind-v6.example.com', [{ address: 'fec0::1', family: 6 }]],
+        ['ok-public.example.com', [{ address: '93.184.216.34', family: 4 }]]
+    ]);
+    const ssrfTok = 'cfx_s2s_ssrf_test_01';
+    const mgr = createCloudBaasSessionManager({
+        s2sTokens: { [ssrfTok]: { tenantId: 't-ssrf' } },
+        allowPrivateWebhookHosts: false,
+        dnsLookupImpl: async (host) => dnsAnswers.get(host) || [],
+        fetchImpl: async (url, init) => {
+            fetchCalls.push({ url, init });
+            return { ok: true, status: 200 };
+        },
+        onAudit: (ev) => auditEvents.push(ev),
+        sessionLauncher: async () => ({
+            endpoint: { host: '127.0.0.1', port: 1 },
+            async gracefulStop() { return { stateSaved: false }; }
+        })
+    });
+
+    const mockReq = (method, pathname, body, token) => {
+        const chunks = body ? [Buffer.from(JSON.stringify(body))] : [];
+        const listeners = {};
+        const req = {
+            method,
+            url: pathname,
+            headers: {
+                host: '127.0.0.1:8450',
+                'content-type': 'application/json',
+                ...(token ? { authorization: `Bearer ${token}` } : {})
+            },
+            socket: { remoteAddress: '127.0.0.1' },
+            on(ev, fn) {
+                listeners[ev] = fn;
+                if (ev === 'end') {
+                    setImmediate(() => {
+                        for (const c of chunks) listeners.data?.(c);
+                        listeners.end?.();
+                    });
+                }
+            }
+        };
+        let status = 0;
+        let outBody = '';
+        const res = {
+            writeHead(s) { status = s; },
+            end(b) { outBody = String(b || ''); }
+        };
+        return { req, res, getResult: () => ({ status, json: outBody ? JSON.parse(outBody) : null }) };
+    };
+
+    try {
+        // Rebinding hostname -> private IPv4: fetchImpl must NOT be called
+        const c1 = mockReq('POST', '/api/cloud/v1/sessions', {
+            tenantId: 't-ssrf',
+            webhookUrl: 'https://rebind-v4.example.com/hook'
+        }, ssrfTok);
+        await mgr.handleHttpRequest(c1.req, c1.res, new URL('http://127.0.0.1:8450/api/cloud/v1/sessions'));
+        assert.equal(c1.getResult().status, 201);
+        await mgr.stopSession(c1.getResult().json.sessionId, { reason: 'ssrf_check' });
+        await mgr.waitForPendingWebhooks();
+        assert.equal(fetchCalls.length, 0, 'DNS resolving to 127.0.0.1 must block fetchImpl');
+        assert.ok(auditEvents.some((e) => e.action === 'cloud_baas.webhook.ssrf_blocked' && e.resolvedIp === '127.0.0.1'));
+
+        // Rebinding hostname -> site-local IPv6: fetchImpl must NOT be called
+        const c2 = mockReq('POST', '/api/cloud/v1/sessions', {
+            tenantId: 't-ssrf',
+            webhookUrl: 'https://rebind-v6.example.com/hook'
+        }, ssrfTok);
+        await mgr.handleHttpRequest(c2.req, c2.res, new URL('http://127.0.0.1:8450/api/cloud/v1/sessions'));
+        await mgr.stopSession(c2.getResult().json.sessionId, { reason: 'ssrf_check_v6' });
+        await mgr.waitForPendingWebhooks();
+        assert.equal(fetchCalls.length, 0, 'DNS resolving to fec0::1 must block fetchImpl');
+
+        // Public IP hostname -> fetchImpl invoked WITH redirect: 'error'
+        const c3 = mockReq('POST', '/api/cloud/v1/sessions', {
+            tenantId: 't-ssrf',
+            webhookUrl: 'https://ok-public.example.com/hook'
+        }, ssrfTok);
+        await mgr.handleHttpRequest(c3.req, c3.res, new URL('http://127.0.0.1:8450/api/cloud/v1/sessions'));
+        await mgr.stopSession(c3.getResult().json.sessionId, { reason: 'public_ok' });
+        await mgr.waitForPendingWebhooks();
+        assert.equal(fetchCalls.length, 1);
+        assert.equal(fetchCalls[0].url, 'https://ok-public.example.com/hook');
+        assert.equal(fetchCalls[0].init.redirect, 'error', 'Webhook fetch MUST set redirect:"error"');
+    } finally {
+        await mgr.close();
+    }
+
+    // P0-1 & P1-4: gateway.mjs wires default ephemeral launcher + shared usedDisplays, and serves /novnc/* in mixed mode
+    const dirMix = makeTempDir('cfx-gw-mix-');
+    const novncDir = path.join(dirMix, 'novnc');
+    fs.mkdirSync(path.join(novncDir, 'core'), { recursive: true });
+    fs.writeFileSync(path.join(novncDir, 'core', 'rfb.js'), 'export default class RFB {}');
+    const gwMix = createCloudGateway({
+        dbPath: path.join(dirMix, 'cloud.sqlite'),
+        credentialsFile: path.join(dirMix, 'admin.json'),
+        novncDir,
+        useTls: false,
+        mode: 'internal_knock',
+        s2sTokens: { cfx_s2s_mix_01: { tenantId: 'mix-tenant' } },
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => ({}),
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async () => []
+    });
+    await new Promise((resolve) => gwMix.server.listen(0, '127.0.0.1', resolve));
+    const baseMix = `http://127.0.0.1:${gwMix.server.address().port}`;
+    try {
+        assert.equal(gwMix.cloudBaasSessions.hasDefaultEphemeralLauncher, true, 'gateway.mjs must default to Camoufox ephemeral launcher');
+        assert.ok(gwMix.cloudBaasSessions.usedDisplays instanceof Set, 'gateway.mjs must pass shared usedDisplays Set');
+
+        // P1-4: mixed-mode gateway with cloudBaasSessions enabled serves /novnc/* without 401
+        const novncRes = await fetch(`${baseMix}/novnc/core/rfb.js`);
+        assert.equal(novncRes.status, 200, 'Mixed-mode gateway with cloudBaasSessions must serve /novnc/* without login cookie');
+    } finally {
+        await gwMix.close();
+    }
+
+    // P2-3: forceKickSession on a usedAdapter session immediately destroys the underlying RFB socket
+    const rfbMock = await startMockRfbServer();
+    let rfbDestroyed = false;
+    const fakeAdapter = createLocalStreamNodeAdapter({
+        useUnixSocket: false,
+        openboxSettleMs: 0,
+        pathExistsImpl: () => false,
+        checkPortFreeImpl: async () => true,
+        waitForEndpointImpl: async () => true,
+        spawnImpl: () => ({ on: () => {}, once: () => {}, stderr: { on: () => {} }, exitCode: 0, signalCode: null, kill: () => {} }),
+        connectRfbImpl: async () => {
+            const s = net.createConnection({ host: '127.0.0.1', port: rfbMock.port });
+            await new Promise((resolve) => s.once('connect', resolve));
+            const origDestroy = s.destroy.bind(s);
+            s.destroy = (...args) => {
+                rfbDestroyed = true;
+                return origDestroy(...args);
+            };
+            return s;
+        }
+    });
+    const kickTok = 'cfx_s2s_kick_adapter_01';
+    const gwKick = createCloudBaasGateway({
+        dataDir: makeTempDir('cfx-kick-adp-'),
+        streamNodeAdapter: fakeAdapter,
+        s2sTokens: { [kickTok]: { tenantId: 't-kick' } }
+    });
+    await new Promise((resolve) => gwKick.server.listen(0, '127.0.0.1', resolve));
+    const kickPort = gwKick.server.address().port;
+    const kickBase = `http://127.0.0.1:${kickPort}`;
+    try {
+        const cr = await (await fetch(`${kickBase}/api/cloud/v1/sessions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${kickTok}` },
+            body: JSON.stringify({ tenantId: 't-kick', subjectId: 'kick-1' })
+        })).json();
+        const rd = await (await fetch(`${kickBase}/api/cloud/v1/sessions/redeem`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: kickBase },
+            body: JSON.stringify({ ticket: cr.launchTicket })
+        })).json();
+        const { ws: kickWs } = await openWsWithSubprotocols(
+            `ws://127.0.0.1:${kickPort}/ws/cloud-vnc/${encodeURIComponent(cr.sessionId)}`,
+            [CLOUD_VNC_SUBPROTOCOL, `bearer.${rd.scopedToken}`],
+            { Origin: kickBase }
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        const closedP = new Promise((resolve) => {
+            kickWs.once('close', (code, reasonBuf) => resolve({ code, reason: reasonBuf.toString('utf8') }));
+        });
+        assert.equal(gwKick.sessionManager.forceKickSession(cr.sessionId, 'kick_rfb_now'), true);
+        assert.equal(rfbDestroyed, true, 'forceKickSession must immediately destroy underlying RFB socket on usedAdapter session');
+        const closeInfo = await closedP;
+        assert.equal(closeInfo.code, 4003, 'Delayed terminate must preserve exact 4003 close code');
+        assert.equal(closeInfo.reason, 'kick_rfb_now');
+    } finally {
+        await gwKick.close();
+        await rfbMock.close();
+    }
 });

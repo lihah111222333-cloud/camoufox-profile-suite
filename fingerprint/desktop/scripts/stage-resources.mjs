@@ -279,6 +279,21 @@ export function planProductStaging({
 
     files.sort((a, b) => (a.dstRel < b.dstRel ? -1 : a.dstRel > b.dstRel ? 1 : 0));
 
+    const sidecars = {
+        bundleNetd: manifest.packaging?.bundleNetd !== undefined
+            ? Boolean(manifest.packaging.bundleNetd)
+            : manifest.features?.netdSidecar !== false,
+        bundleOfflineNode: manifest.packaging?.bundleOfflineNode !== undefined
+            ? Boolean(manifest.packaging.bundleOfflineNode)
+            : true,
+        bundleOfflineCamoufox: manifest.packaging?.bundleOfflineCamoufox !== undefined
+            ? Boolean(manifest.packaging.bundleOfflineCamoufox)
+            : manifest.features?.localCamoufoxEngine !== false
+    };
+
+    const desktopEntry = manifest.packaging?.desktopEntry || 'fingerprint/desktop/client-entry.mjs';
+    const desktopEntryDst = mapRepoRelToStagedRel(toPosixPath(desktopEntry), productId);
+
     return {
         productId,
         mode: 'manifest-allowlist',
@@ -286,7 +301,9 @@ export function planProductStaging({
         targetDirRel,
         manifestPath: toPosixPath(path.relative(customRepoRoot, manifestPath)),
         manifestVersion: manifest.version || '1.0.0',
-        desktopEntry: manifest.packaging?.desktopEntry || 'fingerprint/desktop/client-entry.mjs',
+        desktopEntry,
+        desktopEntryDst,
+        sidecars,
         includeGlobs,
         excludeGlobs,
         files,
@@ -529,8 +546,235 @@ export function verifyStagedEsmImports(targetStageRoot) {
     for (const sub of ['desktop', 'src', 'shared', 'extensions']) {
         walk(path.join(targetStageRoot, sub));
     }
+
+    // Dynamic entrypoints imported conditionally by desktop/client-entry.mjs
+    const clientEntryPath = path.join(targetStageRoot, 'desktop', 'client-entry.mjs');
+    if (fs.existsSync(clientEntryPath)) {
+        const hasCloudClient = fs.existsSync(path.join(targetStageRoot, 'desktop', 'cloud-client-server.mjs'));
+        const hasLocalServer = fs.existsSync(path.join(targetStageRoot, 'desktop', 'local-server.mjs'));
+        if (!hasCloudClient && !hasLocalServer) {
+            missing.push('desktop/client-entry.mjs -> ./cloud-client-server.mjs or ./local-server.mjs (both missing)');
+        }
+    }
+
     if (missing.length > 0) {
         throw new Error(`[stage-resources] Staged runtime failed static ESM import completeness check:\n  - ${missing.join('\n  - ')}`);
+    }
+}
+
+function stageRuntimeNodeModulesForRoot(targetRoot, { includeCamoufox = true, includePlaywright = true, includePg = false } = {}) {
+    const moduleSearchRoots = [
+        path.join(desktopDir, 'node_modules'),
+        path.join(repoRoot, 'node_modules')
+    ].filter((p) => fs.existsSync(p));
+
+    const findPkgDir = (pkgName, parentDir = null) => {
+        let cur = parentDir;
+        while (cur && cur.startsWith(repoRoot)) {
+            const nested = path.join(cur, 'node_modules', pkgName);
+            if (fs.existsSync(path.join(nested, 'package.json'))) return nested;
+            const next = path.dirname(cur);
+            if (next === cur) break;
+            cur = next;
+        }
+        for (const root of moduleSearchRoots) {
+            const candidate = path.join(root, pkgName);
+            if (fs.existsSync(path.join(candidate, 'package.json'))) return candidate;
+        }
+        return null;
+    };
+
+    const dstNodeModules = path.join(targetRoot, 'node_modules');
+    fs.mkdirSync(dstNodeModules, { recursive: true });
+    const stagedTopPackages = new Map();
+    const visitedSrcDirs = new Set();
+    const queue = [{ name: 'dotenv', parentSrcDir: null, parentDstDir: null, required: true }];
+    if (includeCamoufox) queue.unshift({ name: 'camoufox', parentSrcDir: null, parentDstDir: null, required: true });
+    if (includePlaywright) queue.unshift({ name: 'playwright-core', parentSrcDir: null, parentDstDir: null, required: true });
+    if (includePg) queue.push({ name: 'pg', parentSrcDir: null, parentDstDir: null, required: false });
+
+    while (queue.length > 0) {
+        const { name, parentSrcDir, parentDstDir, required } = queue.shift();
+        const pkgDir = findPkgDir(name, parentSrcDir);
+        if (!pkgDir) {
+            if (required) {
+                throw new Error(`Required runtime dependency "${name}" is not installed in desktop/ or root node_modules.`);
+            }
+            continue;
+        }
+        const isNestedOverride = Boolean(parentSrcDir && pkgDir.startsWith(parentSrcDir + path.sep));
+        let targetDstDir;
+        if (isNestedOverride && parentDstDir) {
+            targetDstDir = path.join(parentDstDir, 'node_modules', name);
+        } else {
+            if (stagedTopPackages.has(name)) continue;
+            stagedTopPackages.set(name, pkgDir);
+            targetDstDir = path.join(dstNodeModules, name);
+        }
+        const visitKey = `${pkgDir}=>${targetDstDir}`;
+        if (visitedSrcDirs.has(visitKey)) continue;
+        visitedSrcDirs.add(visitKey);
+
+        copyDir(pkgDir, targetDstDir, { skipNodeModules: true });
+        try {
+            const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            const deps = {
+                ...(pkgJson.dependencies || {}),
+                ...(pkgJson.optionalDependencies || {})
+            };
+            for (const depName of Object.keys(deps)) {
+                queue.push({ name: depName, parentSrcDir: pkgDir, parentDstDir: targetDstDir });
+            }
+        } catch {
+            // ignore unreadable package.json
+        }
+    }
+}
+
+function stageVendoredNetdForRoot(targetRoot) {
+    const vendorNetd = path.join(desktopDir, 'vendor', 'netd');
+    if (!fs.existsSync(vendorNetd)) return false;
+    const stagedVendorNetd = path.join(targetRoot, 'desktop', 'vendor', 'netd');
+    copyDir(vendorNetd, stagedVendorNetd);
+    fs.chmodSync(stagedVendorNetd, 0o755);
+    const stagedPlugins = path.join(stagedVendorNetd, 'plugins');
+    if (fs.existsSync(stagedPlugins)) {
+        fs.chmodSync(stagedPlugins, 0o755);
+        for (const f of fs.readdirSync(stagedPlugins)) {
+            if (f.endsWith('.dylib') || f.endsWith('.so')) {
+                fs.chmodSync(path.join(stagedPlugins, f), 0o755);
+            }
+        }
+    }
+    for (const binName of ['netd', 'libnetd.dylib', 'libnetd.so', 'nexus-doh']) {
+        const p = path.join(stagedVendorNetd, binName);
+        if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+    }
+    return true;
+}
+
+function stageOfflineRuntimeForRoot(targetRoot, { bundleNode = true, bundleCamoufox = true } = {}) {
+    if (bundleNode) {
+        const bundledNodeDst = path.join(targetRoot, 'runtime', 'node', 'bin', 'node');
+        const nodeSrc = fs.realpathSync(process.execPath);
+        fs.mkdirSync(path.dirname(bundledNodeDst), { recursive: true });
+        fs.copyFileSync(nodeSrc, bundledNodeDst);
+        fs.chmodSync(bundledNodeDst, 0o755);
+        if (process.platform === 'darwin') {
+            if (!fs.existsSync('/usr/bin/codesign')) {
+                throw new Error('[stage-resources] /usr/bin/codesign not found; cannot sign bundled Node.js binary.');
+            }
+            try {
+                execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', bundledNodeDst], { stdio: 'pipe' });
+                execFileSync('/usr/bin/codesign', ['--verify', '--strict', bundledNodeDst], { stdio: 'pipe' });
+            } catch (err) {
+                throw new Error(`[stage-resources] Bundled Node.js codesign failed: ${err?.message || err}`);
+            }
+        }
+        console.log(`[stage-resources] Bundled Node.js runtime (${process.version}) -> ${bundledNodeDst}`);
+    }
+
+    if (!bundleCamoufox) return;
+    const cacheRoot = process.platform === 'darwin'
+        ? path.join(os.homedir(), 'Library', 'Caches', 'camoufox')
+        : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'camoufox');
+    const bundledCamoufoxRoot = path.join(targetRoot, 'runtime', 'camoufox');
+    if (!fs.existsSync(cacheRoot)) {
+        throw new Error(`Camoufox cache directory not found: ${cacheRoot}. Run "npm run setup:camoufox" first.`);
+    }
+
+    let activeRel = null;
+    try {
+        const cfg = JSON.parse(fs.readFileSync(path.join(cacheRoot, 'config.json'), 'utf8'));
+        if (cfg?.active_version) activeRel = cfg.active_version;
+    } catch {}
+    let activeDir = activeRel ? path.join(cacheRoot, activeRel) : null;
+    if (!activeDir || !fs.existsSync(path.join(activeDir, 'Camoufox.app'))) {
+        const browsersRoot = path.join(cacheRoot, 'browsers');
+        if (fs.existsSync(browsersRoot)) {
+            outer: for (const repoEntry of fs.readdirSync(browsersRoot, { withFileTypes: true })) {
+                if (!repoEntry.isDirectory() || repoEntry.name.startsWith('.')) continue;
+                const repoDir = path.join(browsersRoot, repoEntry.name);
+                const versions = fs.readdirSync(repoDir, { withFileTypes: true })
+                    .filter((d) => d.isDirectory())
+                    .map((d) => d.name)
+                    .sort()
+                    .reverse();
+                for (const ver of versions) {
+                    const cand = path.join(repoDir, ver);
+                    if (fs.existsSync(path.join(cand, 'Camoufox.app'))) {
+                        activeRel = `browsers/${repoEntry.name}/${ver}`;
+                        activeDir = cand;
+                        break outer;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!activeDir || !activeRel || !fs.existsSync(path.join(activeDir, 'Camoufox.app'))) {
+        throw new Error(`Camoufox browser kernel not found under ${cacheRoot}. Run "npm run setup:camoufox" first.`);
+    }
+
+    const dstVersionDir = path.join(bundledCamoufoxRoot, activeRel);
+    const dstApp = path.join(dstVersionDir, 'Camoufox.app');
+    fs.mkdirSync(dstVersionDir, { recursive: true });
+    const srcApp = path.join(activeDir, 'Camoufox.app');
+    if (process.platform === 'darwin') {
+        execFileSync('/bin/cp', ['-R', srcApp, dstApp], { stdio: 'inherit' });
+    } else {
+        copyDir(srcApp, dstApp);
+    }
+    const srcVerJson = path.join(activeDir, 'version.json');
+    if (fs.existsSync(srcVerJson)) {
+        fs.copyFileSync(srcVerJson, path.join(dstVersionDir, 'version.json'));
+    }
+    purgeLegacyBundledAppExtensions(dstApp);
+    const kernelCameraDir = path.join(repoRoot, 'camera', 'kernel');
+    if (fs.existsSync(path.join(kernelCameraDir, 'bootstrap.sys.mjs'))) {
+        installKernelCameraIntoApp(dstApp, kernelCameraDir);
+    }
+    if (process.platform === 'darwin') {
+        const plistPath = path.join(dstApp, 'Contents', 'Info.plist');
+        if (fs.existsSync(plistPath)) {
+            for (const [key, val] of [
+                ['CFBundleIdentifier', 'org.mozilla.camoufox'],
+                ['CFBundleName', 'Camoufox'],
+                ['CFBundleDisplayName', 'Camoufox']
+            ]) {
+                try {
+                    execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :${key} ${val}`, plistPath], { stdio: 'pipe' });
+                } catch {
+                    try {
+                        execFileSync('/usr/libexec/PlistBuddy', ['-c', `Add :${key} string ${val}`, plistPath], { stdio: 'pipe' });
+                    } catch {}
+                }
+            }
+        }
+        if (fs.existsSync('/usr/bin/xattr')) {
+            execFileSync('/usr/bin/xattr', ['-cr', dstApp], { stdio: 'pipe' });
+        }
+        if (!fs.existsSync('/usr/bin/codesign')) {
+            throw new Error('[stage-resources] /usr/bin/codesign not found; cannot sign staged Camoufox.app.');
+        }
+        execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', dstApp], { stdio: 'pipe' });
+        execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', dstApp], { stdio: 'pipe' });
+    }
+    fs.writeFileSync(path.join(bundledCamoufoxRoot, 'config.json'), JSON.stringify({ active_version: activeRel }, null, 2) + '\n');
+    fs.writeFileSync(path.join(bundledCamoufoxRoot, '.0.5_FLAG'), '');
+
+    const srcFpgen = path.join(cacheRoot, 'fpgen');
+    if (fs.existsSync(srcFpgen)) {
+        const dstFpgen = path.join(bundledCamoufoxRoot, 'fpgen');
+        fs.mkdirSync(dstFpgen, { recursive: true });
+        for (const entry of fs.readdirSync(srcFpgen, { withFileTypes: true })) {
+            if (!entry.isFile() || entry.name === 'values.dat') continue;
+            fs.copyFileSync(path.join(srcFpgen, entry.name), path.join(dstFpgen, entry.name));
+        }
+    }
+    const srcGeoip = path.join(cacheRoot, 'geoip');
+    if (fs.existsSync(srcGeoip)) {
+        copyDir(srcGeoip, path.join(bundledCamoufoxRoot, 'geoip'));
     }
 }
 
@@ -552,6 +796,11 @@ function runProductAllowlistStaging(plan, { dryRun = false, json = false } = {})
     }
 
     const targetRoot = plan.targetDir;
+    const sidecars = plan.sidecars || { bundleNetd: true, bundleOfflineNode: true, bundleOfflineCamoufox: true };
+    if (sidecars.bundleNetd) {
+        linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
+    }
+
     fs.rmSync(targetRoot, { recursive: true, force: true });
     fs.mkdirSync(targetRoot, { recursive: true });
 
@@ -572,10 +821,43 @@ function runProductAllowlistStaging(plan, { dryRun = false, json = false } = {})
         fs.copyFileSync(srcAbs, dstAbs);
     }
 
+    // Verify configured runtimeEntry (and client-entry.mjs target cloud-client-server.mjs) are present
+    const entryDstRel = plan.desktopEntryDst || mapRepoRelToStagedRel(toPosixPath(plan.desktopEntry), plan.productId);
+    if (!fs.existsSync(path.join(targetRoot, entryDstRel))) {
+        throw new Error(`[stage-resources] Staged product "${plan.productId}" is missing required desktopEntry: ${entryDstRel}`);
+    }
+    if (entryDstRel === 'desktop/client-entry.mjs') {
+        const hasCloudClient = fs.existsSync(path.join(targetRoot, 'desktop', 'cloud-client-server.mjs'));
+        const hasLocalServer = fs.existsSync(path.join(targetRoot, 'desktop', 'local-server.mjs'));
+        if (!hasCloudClient && !hasLocalServer) {
+            throw new Error(
+                `[stage-resources] Staged product "${plan.productId}" includes desktop/client-entry.mjs without desktop/cloud-client-server.mjs or desktop/local-server.mjs.`
+            );
+        }
+    }
+
     // Ship desktop/package.json so runtime version detection remains consistent
     const dstDesktopPkg = path.join(targetRoot, 'desktop', 'package.json');
     fs.mkdirSync(path.dirname(dstDesktopPkg), { recursive: true });
     fs.copyFileSync(path.join(desktopDir, 'package.json'), dstDesktopPkg);
+
+    if (sidecars.bundleNetd) {
+        stageVendoredNetdForRoot(targetRoot);
+    }
+
+    stageRuntimeNodeModulesForRoot(targetRoot, {
+        includeCamoufox: sidecars.bundleOfflineCamoufox,
+        includePlaywright: sidecars.bundleOfflineCamoufox,
+        includePg: false
+    });
+
+    const bundleOffline = !['0', 'false'].includes(String(process.env.CAMOUFOX_BUNDLE_OFFLINE ?? '1').toLowerCase());
+    if (bundleOffline && (sidecars.bundleOfflineNode || sidecars.bundleOfflineCamoufox)) {
+        stageOfflineRuntimeForRoot(targetRoot, {
+            bundleNode: sidecars.bundleOfflineNode,
+            bundleCamoufox: sidecars.bundleOfflineCamoufox
+        });
+    }
 
     fs.writeFileSync(
         path.join(targetRoot, '.stage-meta.json'),
@@ -584,12 +866,17 @@ function runProductAllowlistStaging(plan, { dryRun = false, json = false } = {})
             product: plan.productId,
             version: plan.manifestVersion,
             desktopEntry: plan.desktopEntry,
+            sidecars,
             stagedFiles: plan.files.length,
             stagedAt: new Date().toISOString()
         }, null, 2) + '\n'
     );
 
     normalizeStagedPermissions(targetRoot);
+    const stagedProductApp = getStagedCamoufoxAppPath(targetRoot);
+    if (process.platform === 'darwin' && stagedProductApp) {
+        execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedProductApp], { stdio: 'pipe' });
+    }
     verifyStagedMachOMinos(targetRoot, getConfiguredMinSystemVersion());
     verifyStagedEsmImports(targetRoot);
 

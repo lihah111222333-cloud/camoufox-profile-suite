@@ -20,6 +20,7 @@
 // Zero dependency on farm/, biz/, extensions/, or products/.
 
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -238,15 +239,32 @@ function isPrivateOrBlockedIpv6(rawIp) {
     }
     if (val === 0n || val === 1n) return true;
     const upper96 = val >> 32n;
-    if (upper96 === 0xffffn || upper96 === 0n || upper96 === 0x0064ff9b0000000000000000n) {
+    // IPv4-mapped (::ffff:0.0.0.0/96), IPv4-compatible (::/96), NAT64 (64:ff9b::/96), SIIT (::ffff:0:0/96)
+    if (
+        upper96 === 0xffffn
+        || upper96 === 0n
+        || upper96 === 0x0064ff9b0000000000000000n
+        || upper96 === 0xffff0000n
+    ) {
+        if (upper96 === 0xffff0000n) return true; // SIIT reserved range (::ffff:0:0/96)
         const low32 = Number(val & 0xffffffffn);
         const mappedV4 = `${(low32 >>> 24) & 0xff}.${(low32 >>> 16) & 0xff}.${(low32 >>> 8) & 0xff}.${low32 & 0xff}`;
         return isPrivateOrBlockedIpv4(mappedV4);
     }
-    if ((val >> 121n) === 0x7en) return true; // fc00::/7
-    if ((val >> 118n) === 0x3fan) return true; // fe80::/10
-    if ((val >> 120n) === 0xffn) return true; // ff00::/8
+    if ((val >> 112n) === 0x2002n) return true; // 6to4 (2002::/16)
+    if ((val >> 96n) === 0x20010000n) return true; // Teredo (2001:0000::/32)
+    if ((val >> 121n) === 0x7en) return true; // Unique local fc00::/7
+    if ((val >> 118n) === 0x3fan) return true; // Link-local fe80::/10
+    if ((val >> 118n) === 0x3fbn) return true; // Deprecated site-local fec0::/10
+    if ((val >> 120n) === 0xffn) return true; // Multicast ff00::/8
     return false;
+}
+
+export function isPrivateOrBlockedIp(rawIp) {
+    const clean = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
+    if (net.isIPv4(clean)) return isPrivateOrBlockedIpv4(clean);
+    if (net.isIPv6(clean)) return isPrivateOrBlockedIpv6(clean);
+    return true;
 }
 
 export function validateWebhookUrl(rawUrl, { allowPrivateHosts = false } = {}) {
@@ -434,10 +452,21 @@ export function redactCallbackForViewer(payload, { autoClosing = false } = {}) {
 export function redactProxyForSummary(proxyOverride) {
     if (!proxyOverride) return null;
     if (typeof proxyOverride === 'string') {
-        return proxyOverride
-            .trim()
-            .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s@"'<>]+)@/gi, '$1[REDACTED]@')
-            .slice(0, 160);
+        const trimmed = proxyOverride.trim();
+        if (!trimmed) return null;
+        try {
+            const parsed = new URL(trimmed);
+            if (parsed.username || parsed.password) {
+                const pathPart = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+                return `${parsed.protocol}//[REDACTED]@${parsed.host}${pathPart}`.slice(0, 160);
+            }
+            return `${parsed.protocol}//${parsed.host}`.slice(0, 160);
+        } catch {
+            // Greedy up to the last '@' inside authority so passwords containing raw '@' never leak
+            return trimmed
+                .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s"'<>]+)@/gi, '$1[REDACTED]@')
+                .slice(0, 160);
+        }
     }
     if (typeof proxyOverride === 'object') {
         const scheme = String(proxyOverride.type || proxyOverride.kind || 'socks5').trim().toLowerCase();
@@ -639,6 +668,8 @@ export function createCloudBaasSessionManager({
     s2sTokens = process.env.CLOUD_S2S_TOKENS_JSON || null,
     streamNodeAdapter = null,
     sessionLauncher = null,
+    usedDisplays = null,
+    ephemeralLauncherOptions = null,
     allowedFrameAncestors = process.env.CLOUD_ALLOWED_FRAME_ANCESTORS || '',
     defaultMaxDurationSec = Number(process.env.CLOUD_DEFAULT_MAX_DURATION_SEC || DEFAULT_MAX_DURATION_SEC),
     maxDurationCapSec = Number(process.env.CLOUD_MAX_DURATION_CAP_SEC || MAX_ALLOWED_DURATION_SEC),
@@ -648,6 +679,7 @@ export function createCloudBaasSessionManager({
     webhookSecret = process.env.CLOUD_WEBHOOK_SECRET || '',
     webhookTimeoutMs = 5000,
     allowPrivateWebhookHosts = false,
+    dnsLookupImpl = null,
     callbackAutoCloseDelayMs = DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS,
     trustProxy = process.env.CLOUD_TRUST_PROXY === '1',
     policyHooks = [],
@@ -673,10 +705,24 @@ export function createCloudBaasSessionManager({
         Math.min(30_000, Number.isFinite(Number(callbackAutoCloseDelayMs)) ? Number(callbackAutoCloseDelayMs) : DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS)
     );
     const cleanPublicBaseUrl = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+    const effectiveDnsLookup = typeof dnsLookupImpl === 'function'
+        ? dnsLookupImpl
+        : (host, opts) => dns.promises.lookup(host, opts);
 
     const s2sEntries = parseS2sTokensConfig(s2sTokens);
     const activePolicyHooks = Array.isArray(policyHooks) ? policyHooks.filter((fn) => typeof fn === 'function') : [];
-    const adapter = streamNodeAdapter || (typeof sessionLauncher === 'function' ? null : createLocalStreamNodeAdapter());
+    const defaultLauncherUsed = !streamNodeAdapter && typeof sessionLauncher !== 'function';
+    const adapter = streamNodeAdapter
+        || (typeof sessionLauncher === 'function'
+            ? null
+            : createLocalStreamNodeAdapter({
+                ...(usedDisplays instanceof Set ? { usedDisplays } : {}),
+                launchBrowserImpl: createCamoufoxEphemeralLauncher(
+                    ephemeralLauncherOptions && typeof ephemeralLauncherOptions === 'object'
+                        ? ephemeralLauncherOptions
+                        : {}
+                )
+            }));
 
     const sessions = new Map(); // sessionId -> sessionRecord
     const subjectIndex = new Map(); // `${tenantId}:${subjectId}` -> sessionId
@@ -919,10 +965,47 @@ export function createCloudBaasSessionManager({
             const timer = setTimeout(() => ac.abort(), webhookTimeoutMs);
             timer.unref?.();
             try {
+                if (!allowPrivateWebhookHosts) {
+                    const parsedUrl = new URL(session.webhookUrl);
+                    let host = String(parsedUrl.hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+                    if (host.startsWith('[') && host.endsWith(']')) {
+                        host = host.slice(1, -1);
+                    }
+                    if (!host) return;
+                    if (net.isIP(host)) {
+                        if (isPrivateOrBlockedIp(host)) {
+                            emitAudit('cloud_baas.webhook.ssrf_blocked', {
+                                sessionId: session.sessionId,
+                                event: eventName,
+                                host,
+                                reason: 'blocked_literal_ip'
+                            });
+                            return;
+                        }
+                    } else {
+                        const resolved = await effectiveDnsLookup(host, { all: true, verbatim: true });
+                        const records = Array.isArray(resolved) ? resolved : (resolved?.address ? [resolved] : []);
+                        if (records.length === 0) return;
+                        for (const rec of records) {
+                            const addr = String(rec?.address || '').trim();
+                            if (!addr || isPrivateOrBlockedIp(addr)) {
+                                emitAudit('cloud_baas.webhook.ssrf_blocked', {
+                                    sessionId: session.sessionId,
+                                    event: eventName,
+                                    host,
+                                    resolvedIp: addr || null,
+                                    reason: 'dns_resolved_private_ip'
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
                 await fetchImpl(session.webhookUrl, {
                     method: 'POST',
                     headers,
                     body: rawBody,
+                    redirect: 'error',
                     signal: ac.signal
                 });
             } catch {
@@ -1076,11 +1159,25 @@ export function createCloudBaasSessionManager({
             try {
                 client.ws?.close?.(closeCode, cleanReason);
             } catch {}
+            if (typeof client.ws?.terminate === 'function') {
+                const wsRef = client.ws;
+                const t = setTimeout(() => {
+                    try {
+                        if (wsRef.readyState !== 3) wsRef.terminate();
+                    } catch {}
+                }, 200);
+                t.unref?.();
+            }
             try {
                 client.rfbSocket?.destroy?.();
             } catch {}
         }
         session.wsClients.clear();
+        if (session.usedAdapter && adapter && typeof adapter.disconnectSessionSockets === 'function') {
+            try {
+                adapter.disconnectSessionSockets(session.sessionId, { closeCode, reason: cleanReason });
+            } catch {}
+        }
     }
 
     async function stopSession(sessionId, { reason = 'stopped', closeCode = 4003 } = {}) {
@@ -1347,6 +1444,18 @@ export function createCloudBaasSessionManager({
         const sessionId = sessionIdPreview;
         const proxyRedacted = redactProxyForSummary(rawProxy);
 
+        // Buffer any callbacks that fire during startSession / first-hop startUrl redirect
+        // before sessions.set(sessionId, session) runs so early OAuth callbacks are never lost.
+        const earlyCallbackQueue = [];
+        let sessionRegistered = false;
+        const handleLaunchCallback = (payload) => {
+            if (!sessionRegistered) {
+                earlyCallbackQueue.push(payload);
+                return { recorded: true, buffered: true, sessionId };
+            }
+            return recordSessionCallback(sessionId, payload);
+        };
+
         const launchSpec = {
             sessionId,
             tenantId: requestedTenantId,
@@ -1365,7 +1474,7 @@ export function createCloudBaasSessionManager({
             width: Number(body?.width) || 1440,
             height: Number(body?.height) || 900,
             maxDurationSec,
-            onCallbackCaptured: (payload) => recordSessionCallback(sessionId, payload)
+            onCallbackCaptured: handleLaunchCallback
         };
 
         let streamHandle = null;
@@ -1428,6 +1537,13 @@ export function createCloudBaasSessionManager({
             subjectIndex.set(subjectKey, sessionId);
         }
         resetIdleTimer(session);
+        sessionRegistered = true;
+        if (earlyCallbackQueue.length > 0) {
+            for (const earlyPayload of earlyCallbackQueue) {
+                recordSessionCallback(sessionId, earlyPayload);
+            }
+            earlyCallbackQueue.length = 0;
+        }
 
         const ticketInfo = issueTicketForSession(session, { embed });
         emitAudit('cloud_baas.session.created', {
@@ -1534,6 +1650,7 @@ export function createCloudBaasSessionManager({
                     })
                     : null,
                 embed: Boolean(tRec.embed),
+                allowedFrameAncestors: [...session.allowedFrameAncestors],
                 expiresAt: session.expiresAt,
                 remainingSec: Math.max(0, Math.ceil((session.expiresAtMs - now) / 1000)),
                 wsPath: `/ws/cloud-vnc/${encodeURIComponent(session.sessionId)}`,
@@ -1908,6 +2025,9 @@ export function createCloudBaasSessionManager({
 
     return {
         productId: cleanProductId,
+        hasDefaultEphemeralLauncher: defaultLauncherUsed,
+        adapter,
+        usedDisplays: usedDisplays instanceof Set ? usedDisplays : null,
         addPolicyHook,
         addS2sToken,
         handleHttpRequest,
@@ -2175,6 +2295,7 @@ export function createPublicBaasServer({
     publicBaseUrl = process.env.CLOUD_PUBLIC_BASE_URL || '',
     webhookSecret = process.env.CLOUD_WEBHOOK_SECRET || '',
     allowPrivateWebhookHosts = false,
+    dnsLookupImpl = null,
     callbackAutoCloseDelayMs = DEFAULT_CALLBACK_AUTO_CLOSE_DELAY_MS,
     trustProxy = process.env.CLOUD_TRUST_PROXY === '1',
     allowedExtensions = [],
@@ -2183,6 +2304,7 @@ export function createPublicBaasServer({
     disabledExtensions = process.env.CAMOUFOX_DISABLED_EXTENSIONS || '',
     streamNodeAdapter = null,
     sessionLauncher = null,
+    usedDisplays = null,
     ephemeralLauncherOptions = null,
     fetchImpl = globalThis.fetch,
     nowImpl = () => Date.now(),
@@ -2215,22 +2337,13 @@ export function createPublicBaasServer({
         return candidates.find((d) => fs.existsSync(d)) || path.join(publicDir, 'novnc');
     })();
 
-    const effectiveStreamNodeAdapter = streamNodeAdapter
-        || (typeof sessionLauncher === 'function'
-            ? null
-            : createLocalStreamNodeAdapter({
-                launchBrowserImpl: createCamoufoxEphemeralLauncher(
-                    ephemeralLauncherOptions && typeof ephemeralLauncherOptions === 'object'
-                        ? ephemeralLauncherOptions
-                        : {}
-                )
-            }));
-
     const sessionManager = createCloudBaasSessionManager({
         productId,
         s2sTokens,
-        streamNodeAdapter: effectiveStreamNodeAdapter,
+        streamNodeAdapter,
         sessionLauncher,
+        usedDisplays,
+        ephemeralLauncherOptions,
         allowedFrameAncestors,
         defaultMaxDurationSec,
         maxDurationCapSec,
@@ -2239,6 +2352,7 @@ export function createPublicBaasServer({
         publicBaseUrl,
         webhookSecret,
         allowPrivateWebhookHosts,
+        dnsLookupImpl,
         callbackAutoCloseDelayMs,
         trustProxy,
         fetchImpl,

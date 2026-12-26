@@ -140,10 +140,34 @@ impl<'a> JsonParser<'a> {
                             let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                                 .map_err(|e| e.to_string())?;
                             self.pos += 4;
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    out.push(ch);
+                            let code = u16::from_str_radix(hex, 16)
+                                .map_err(|_| format!("Invalid \\u escape: {hex}"))?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.pos + 6 <= self.bytes.len()
+                                    && self.bytes[self.pos] == b'\\'
+                                    && self.bytes[self.pos + 1] == b'u'
+                                {
+                                    let low_hex = std::str::from_utf8(&self.bytes[self.pos + 2..self.pos + 6])
+                                        .map_err(|e| e.to_string())?;
+                                    let low = u16::from_str_radix(low_hex, 16)
+                                        .map_err(|_| format!("Invalid low surrogate \\u escape: {low_hex}"))?;
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        self.pos += 6;
+                                        let combined = 0x10000u32
+                                            + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                        }
+                                    } else {
+                                        return Err(format!("Expected UTF-16 low surrogate after \\u{hex}, got \\u{low_hex}"));
+                                    }
+                                } else {
+                                    return Err(format!("Lone UTF-16 high surrogate \\u{hex}"));
                                 }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(format!("Lone UTF-16 low surrogate \\u{hex}"));
+                            } else if let Some(ch) = char::from_u32(code as u32) {
+                                out.push(ch);
                             }
                         }
                         other => out.push(other as char),
@@ -379,12 +403,26 @@ pub fn emit_and_verify() {
     let base_tauri_conf = read_json_file(&base_tauri_conf_path)
         .unwrap_or_else(|e| panic!("[build-policy] {e}"));
 
+    let raw_tauri_cfg = std::env::var("TAURI_CONFIG").ok().unwrap_or_default();
+    let trimmed_tauri_cfg = raw_tauri_cfg.trim();
+    if is_operator_client && trimmed_tauri_cfg.is_empty() {
+        panic!(
+            "[build-policy] product-operator-client requires TAURI_CONFIG overlay \
+             (e.g. TAURI_CONFIG=\"$(cat products/operator-client/tauri.overlay.json)\" or \
+             `tauri build --config products/operator-client/tauri.overlay.json`) so base \
+             tauri.conf.json (dev.camoufox.studio / ../dist) can never be compiled into a \
+             restricted operator binary."
+        );
+    }
+
     if let Some(repo_root) = find_repo_root(&manifest_dir) {
         let product_dir = repo_root.join("products").join(product_id);
         let manifest_path = product_dir.join("product.manifest.json");
         let overlay_path = product_dir.join("tauri.overlay.json");
+        let win_overlay_path = product_dir.join("tauri.windows.overlay.json");
         println!("cargo:rerun-if-changed={}", manifest_path.display());
         println!("cargo:rerun-if-changed={}", overlay_path.display());
+        println!("cargo:rerun-if-changed={}", win_overlay_path.display());
 
         let manifest = read_json_file(&manifest_path)
             .unwrap_or_else(|e| panic!("[build-policy] {e}"));
@@ -411,7 +449,7 @@ pub fn emit_and_verify() {
             .unwrap_or_else(|| panic!("[build-policy] Missing frontend.outDir in {}", manifest_path.display()));
         let expected_frontend_dist = format!("../{}", expected_out_dir.trim_start_matches('/'));
 
-        // Always validate the product's checked-in tauri.overlay.json when present
+        // Always validate the product's checked-in tauri.overlay.json & tauri.windows.overlay.json when present
         if overlay_path.is_file() {
             let overlay_val = read_json_file(&overlay_path)
                 .unwrap_or_else(|e| panic!("[build-policy] {e}"));
@@ -427,38 +465,60 @@ pub fn emit_and_verify() {
                 is_operator_client,
             );
         }
+        if win_overlay_path.is_file() {
+            let win_overlay_val = read_json_file(&win_overlay_path)
+                .unwrap_or_else(|e| panic!("[build-policy] {e}"));
+            let merged_win_overlay = merge_json(base_tauri_conf.clone(), win_overlay_val);
+            verify_effective_config(
+                product_id,
+                "tauri.windows.overlay.json",
+                &merged_win_overlay,
+                expected_identifier,
+                expected_product_name,
+                &expected_frontend_dist,
+                true,
+                is_operator_client,
+            );
+        }
 
-        // If TAURI_CONFIG is provided (inline JSON or file path), strictly validate merged config
-        if let Ok(raw_tauri_cfg) = std::env::var("TAURI_CONFIG") {
-            let trimmed = raw_tauri_cfg.trim();
-            if !trimmed.is_empty() {
-                let overlay_val = if trimmed.starts_with('{') {
-                    parse_json(trimmed)
-                        .unwrap_or_else(|e| panic!("[build-policy] Invalid TAURI_CONFIG JSON: {e}"))
+        // Fail-closed TAURI_CONFIG verification (mandatory for product-operator-client; optional for default platform-studio)
+        if !trimmed_tauri_cfg.is_empty() {
+            let overlay_val = if trimmed_tauri_cfg.starts_with('{') {
+                parse_json(trimmed_tauri_cfg)
+                    .unwrap_or_else(|e| panic!("[build-policy] Invalid TAURI_CONFIG JSON: {e}"))
+            } else {
+                let cfg_path = PathBuf::from(trimmed_tauri_cfg);
+                let resolved = if cfg_path.is_absolute() {
+                    cfg_path
                 } else {
-                    let cfg_path = PathBuf::from(trimmed);
-                    let resolved = if cfg_path.is_absolute() {
-                        cfg_path
+                    let from_manifest = manifest_dir.join(&cfg_path);
+                    if from_manifest.is_file() {
+                        from_manifest
                     } else {
-                        manifest_dir.join(cfg_path)
-                    };
-                    println!("cargo:rerun-if-changed={}", resolved.display());
-                    read_json_file(&resolved)
-                        .unwrap_or_else(|e| panic!("[build-policy] {e}"))
+                        let from_repo = repo_root.join(&cfg_path);
+                        if from_repo.is_file() {
+                            from_repo
+                        } else {
+                            from_manifest
+                        }
+                    }
                 };
-                let effective = merge_json(base_tauri_conf.clone(), overlay_val);
-                verify_effective_config(
-                    product_id,
-                    "TAURI_CONFIG",
-                    &effective,
-                    expected_identifier,
-                    expected_product_name,
-                    &expected_frontend_dist,
-                    true,
-                    is_operator_client,
-                );
-            }
-        } else if !is_operator_client {
+                println!("cargo:rerun-if-changed={}", resolved.display());
+                read_json_file(&resolved)
+                    .unwrap_or_else(|e| panic!("[build-policy] {e}"))
+            };
+            let effective = merge_json(base_tauri_conf.clone(), overlay_val);
+            verify_effective_config(
+                product_id,
+                "TAURI_CONFIG",
+                &effective,
+                expected_identifier,
+                expected_product_name,
+                &expected_frontend_dist,
+                true,
+                is_operator_client,
+            );
+        } else {
             // Default `cargo check` without TAURI_CONFIG for platform-studio checks base tauri.conf.json
             verify_effective_config(
                 product_id,

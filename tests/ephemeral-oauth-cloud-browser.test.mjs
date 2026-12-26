@@ -24,7 +24,9 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
 import {
+    RFB_WS_HIGH_WATERMARK,
     createCamoufoxEphemeralLauncher,
+    createLocalStreamNodeAdapter,
     extractCallbackPayload,
     matchCallbackUrl
 } from '../ops/cloud-server/core/cloud-browser-runtime.mjs';
@@ -251,8 +253,8 @@ test('matchCallbackUrl, extractCallbackPayload, and createCamoufoxEphemeralLaunc
         sessionId: 'sess-eph-01',
         sessionMode: 'ephemeral',
         startUrl: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=demo',
-        proxy: 'socks5h://user_x:SUPER_SECRET_PW@198.51.100.10:1080',
-        fingerprintPreset: { os: 'windows', country: 'US', locale: 'en-US' },
+        proxy: 'socks5h://user_x:SUPER@SECRET@PW@198.51.100.10:1080',
+        fingerprintPreset: { os: 'windows', country: 'US', locale: 'en-US', timezone: 'America/New_York' },
         captureCallback: {
             urlPattern: 'https://taizi.example.com/oauth/cb*',
             autoCloseOnCallback: true
@@ -266,9 +268,15 @@ test('matchCallbackUrl, extractCallbackPayload, and createCamoufoxEphemeralLaunc
     assert.deepEqual(navCalls, ['https://accounts.google.com/o/oauth2/v2/auth?client_id=demo']);
     assert.equal(engineLaunches.length, 1);
     assert.equal(engineLaunches[0].spec.options.country, 'US');
-    // Proxy password must NEVER appear in exitSummary
-    assert.equal(JSON.stringify(handle.exitSummary).includes('SUPER_SECRET_PW'), false);
-    assert.ok(handle.exitSummary.proxy.includes('[REDACTED]@'));
+    // P1-1: timezone maps to client.js timezoneId; P2-2: proxy launch forces geoip:false
+    assert.equal(engineLaunches[0].spec.options.timezoneId, 'America/New_York');
+    assert.equal(engineLaunches[0].spec.options.timezone, undefined);
+    assert.equal(engineLaunches[0].spec.options.geoip, false);
+    // P1-5: proxy password containing '@' must NEVER leak any segment in exitSummary
+    assert.equal(JSON.stringify(handle.exitSummary).includes('SUPER'), false);
+    assert.equal(JSON.stringify(handle.exitSummary).includes('SECRET'), false);
+    assert.equal(JSON.stringify(handle.exitSummary).includes('PW'), false);
+    assert.equal(handle.exitSummary.proxy, 'socks5h://[REDACTED]@198.51.100.10:1080');
 
     // Trigger Playwright framenavigated to matching OAuth callback URL (duplicate ignored)
     fakePage.emit('framenavigated', { url: () => 'https://taizi.example.com/oauth/cb?code=OAUTH_CODE_777&state=ST_888' });
@@ -654,4 +662,173 @@ test('viewer.html supports ephemeral badge & OAuth callback broadcast with zero 
     const scan = scanDepBoundaries({ repoRoot: REPO_ROOT });
     const cloudViolations = scan.violations.filter((v) => v.file.startsWith('ops/cloud-server/'));
     assert.deepEqual(cloudViolations, [], `Unexpected dep-boundary violations: ${JSON.stringify(cloudViolations, null, 2)}`);
+});
+
+// ===========================================================================
+// 5. Audit Hardening Regressions (P0-2 Early Callback Replay, P1-2 Delayed 4003 & Backpressure, P2-2 Non-Blocking Goto)
+// ===========================================================================
+test('P0-2/P1-2/P2-2: buffers first-hop OAuth callback during startSession, does not block on slow goto, delays ws.terminate after 4003, and applies RFB backpressure', async () => {
+    // P0-2: callback firing synchronously inside sessionLauncher BEFORE sessions.set() is buffered & replayed
+    const webhookMock = await startMockWebhookServer();
+    const s2sToken = 'cfx_s2s_early_cb_01';
+    const webhookSecret = 'whsec_early_cb_hmac';
+    const stopReasons = [];
+
+    const gw = createCloudBaasGateway({
+        dataDir: makeTempDir('cfx-early-cb-'),
+        allowPrivateWebhookHosts: true,
+        webhookSecret,
+        callbackAutoCloseDelayMs: 50,
+        s2sTokens: { [s2sToken]: { tenantId: 'pool-early', webhookSecret } },
+        sessionLauncher: async (spec) => {
+            // Simulate first-hop redirect callback arriving BEFORE startSession returns & BEFORE sessions.set()
+            const earlyRes = spec.onCallbackCaptured({
+                url: 'https://taizi.example.com/oauth/cb?code=FIRST_HOP_CODE&state=st_early',
+                origin: 'https://taizi.example.com',
+                pathname: '/oauth/cb',
+                code: 'FIRST_HOP_CODE',
+                state: 'st_early',
+                error: null,
+                params: { code: 'FIRST_HOP_CODE', state: 'st_early' },
+                capturedAt: new Date().toISOString()
+            });
+            assert.equal(earlyRes.buffered, true, 'Early callback during startSession must be buffered');
+            return {
+                endpoint: { host: '127.0.0.1', port: 1 },
+                async gracefulStop(reason) {
+                    stopReasons.push(reason);
+                    return { stateSaved: false };
+                }
+            };
+        }
+    });
+    await new Promise((resolve) => gw.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gw.server.address().port}`;
+    try {
+        const res = await fetch(`${base}/api/cloud/v1/sessions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${s2sToken}` },
+            body: JSON.stringify({
+                tenantId: 'pool-early',
+                startUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+                captureCallback: {
+                    urlPattern: 'https://taizi.example.com/oauth/cb*',
+                    autoCloseOnCallback: true
+                },
+                webhookUrl: webhookMock.url
+            })
+        });
+        assert.equal(res.status, 201);
+        const created = await res.json();
+
+        // Immediately after POST returns, S2S GET must ALREADY see replayed callback payload
+        const s2sGet = await (await fetch(`${base}/api/cloud/v1/sessions/${encodeURIComponent(created.sessionId)}`, {
+            headers: { Authorization: `Bearer ${s2sToken}` }
+        })).json();
+        assert.equal(s2sGet.session.callbackCaptured, true);
+        assert.equal(s2sGet.session.callbackEvent.code, 'FIRST_HOP_CODE');
+
+        // Wait for autoCloseOnCallback & HMAC webhooks
+        await new Promise((r) => setTimeout(r, 120));
+        await gw.sessionManager.waitForPendingWebhooks();
+        assert.deepEqual(stopReasons, ['oauth_callback_captured']);
+        assert.ok(webhookMock.received.some((w) => w.headers['x-camoufox-event'] === 'callback.captured' && w.json.callback.code === 'FIRST_HOP_CODE'));
+        assert.ok(webhookMock.received.some((w) => w.headers['x-camoufox-event'] === 'session.stopped'));
+    } finally {
+        await gw.close();
+        await webhookMock.close();
+    }
+
+    // P2-2: slow page.goto(startUrl) must NOT block createCamoufoxEphemeralLauncher
+    let resolveSlowGoto;
+    const slowPage = new EventEmitter();
+    slowPage.url = () => 'https://slow.example.com/login';
+    slowPage.goto = () => new Promise((resolve) => { resolveSlowGoto = resolve; });
+    const slowCtx = new EventEmitter();
+    slowCtx.pages = () => [slowPage];
+
+    const slowLauncher = createCamoufoxEphemeralLauncher({
+        tmpRoot: makeTempDir('cfx-slow-goto-'),
+        sessionEngine: {
+            async launch(spec) {
+                return {
+                    profileId: spec.profileId,
+                    specHash: 'slow-hash',
+                    getPlaywrightContext: () => slowCtx,
+                    async gracefulStop() { return { stateSaved: false }; }
+                };
+            }
+        }
+    });
+    const t0 = Date.now();
+    const slowHandle = await slowLauncher({
+        sessionId: 'sess-slow-01',
+        sessionMode: 'ephemeral',
+        startUrl: 'https://slow.example.com/login'
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 500, `launcher must not block waiting on slow goto (took ${elapsedMs}ms)`);
+    resolveSlowGoto?.();
+    await slowHandle.gracefulStop('done');
+
+    // P1-2: stopSession delays ws.terminate() after ws.close(4003), and attachRfbStream enforces readyState===1 & backpressure
+    let fakeRfbPaused = false;
+    let fakeRfbResumed = false;
+    const fakeRfbSock = new EventEmitter();
+    fakeRfbSock.destroyed = false;
+    fakeRfbSock.pause = () => { fakeRfbPaused = true; };
+    fakeRfbSock.resume = () => { fakeRfbResumed = true; };
+    fakeRfbSock.write = () => true;
+    fakeRfbSock.destroy = () => { fakeRfbSock.destroyed = true; };
+
+    const bpAdapter = createLocalStreamNodeAdapter({
+        useUnixSocket: false,
+        openboxSettleMs: 0,
+        pathExistsImpl: () => false,
+        checkPortFreeImpl: async () => true,
+        waitForEndpointImpl: async () => true,
+        spawnImpl: () => ({ on: () => {}, once: () => {}, stderr: { on: () => {} }, exitCode: 0, signalCode: null, kill: () => {} }),
+        connectRfbImpl: async () => fakeRfbSock
+    });
+    await bpAdapter.startSession({ sessionId: 'sess-bp-01' });
+
+    const events = [];
+    const sendCallbacks = [];
+    const fakeWs = new EventEmitter();
+    fakeWs.readyState = 1;
+    fakeWs.bufferedAmount = RFB_WS_HIGH_WATERMARK + 1024;
+    fakeWs.send = (_chunk, _opts, cb) => {
+        events.push('send');
+        if (typeof cb === 'function') sendCallbacks.push(cb);
+    };
+    fakeWs.close = (code, reason) => {
+        events.push(`close:${code}:${reason}`);
+    };
+    fakeWs.terminate = () => {
+        events.push('terminate');
+        fakeWs.readyState = 3;
+    };
+
+    const attached = await bpAdapter.attachRfbStream('sess-bp-01', fakeWs);
+    assert.equal(attached, true);
+
+    // High watermark pauses rfbSocket; draining bufferedAmount resumes it
+    fakeRfbSock.emit('data', Buffer.from('CHUNK_1'));
+    assert.equal(fakeRfbPaused, true, 'rfbSocket must pause when ws.bufferedAmount exceeds high watermark');
+    fakeWs.bufferedAmount = 0;
+    sendCallbacks.shift()?.();
+    assert.equal(fakeRfbResumed, true, 'rfbSocket must resume once ws.bufferedAmount drops below low watermark');
+
+    // Closed WS (readyState !== 1) must NOT receive ws.send calls
+    const sentBefore = events.filter((e) => e === 'send').length;
+    fakeWs.readyState = 3;
+    fakeRfbSock.emit('data', Buffer.from('IGNORED_CHUNK'));
+    assert.equal(events.filter((e) => e === 'send').length, sentBefore, 'Must not call ws.send when readyState !== 1');
+
+    // Restore open readyState and verify stopSession does NOT call terminate() synchronously with close(4003)
+    fakeWs.readyState = 1;
+    await bpAdapter.stopSession('sess-bp-01', 'bp_stop');
+    assert.ok(events.includes('close:4003:bp_stop'), 'stopSession must send 4003 close frame');
+    assert.equal(events.includes('terminate'), false, 'stopSession must NOT synchronously call ws.terminate() before close frame flushes');
+    assert.equal(fakeRfbSock.destroyed, true, 'stopSession must immediately destroy underlying rfbSocket');
 });

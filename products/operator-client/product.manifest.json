@@ -61,6 +61,7 @@
     "desktopEntry": "fingerprint/desktop/client-entry.mjs",
     "include": [
       "fingerprint/desktop/client-entry.mjs",
+      "fingerprint/desktop/cloud-client-server.mjs",
       "fingerprint/desktop/cloud-bridge.mjs",
       "fingerprint/desktop/app-updater.mjs",
       "fingerprint/desktop/local-cloud-sync.mjs",
@@ -69,6 +70,7 @@
       "fingerprint/desktop/log-collector.mjs",
       "fingerprint/desktop/browser-telemetry.mjs",
       "fingerprint/desktop/browser-hud.py",
+      "fingerprint/desktop/core/**",
       "fingerprint/desktop/dist-profiles/operator-client/**",
       "fingerprint/src/camoufox/**",
       "fingerprint/src/transport/**",
@@ -76,6 +78,9 @@
       "fingerprint/shared/**"
     ],
     "exclude": [
+      "fingerprint/desktop/server.mjs",
+      "fingerprint/desktop/account-manager-store.mjs",
+      "fingerprint/desktop/account-ops-runner.mjs",
       "ops/cloud-server/**",
       "farm/**",
       "biz/**",

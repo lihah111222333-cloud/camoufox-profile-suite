@@ -30,6 +30,14 @@ import {
 } from '../ops/scripts/product-build.mjs';
 
 import {
+    buildWindowsProductBuildSpec,
+    collectWindowsSuiteCopyPlan,
+    deepMergeJson,
+    parseArgs as parseBuildWindowsArgs,
+    resolveWindowsProductManifest
+} from '../fingerprint/desktop/scripts/build-windows.mjs';
+
+import {
     isNpmSdkProduct,
     runG1ManifestInterlock,
     runG3ArchiveAudit,
@@ -356,7 +364,7 @@ test('product-build routes all 6 canonical products cleanly under --dry-run and 
     assert.match(poolPlan.steps[0].commandLine, /remote-ops\.mjs exec -- node ops\/scripts\/pack-sdk\.mjs --product sdk-pool-platform/);
     assert.match(poolPlan.steps[1].commandLine, /product-security-gate\.mjs --product sdk-pool-platform .* --probe/);
 
-    // 2. sdk-promo with --bump & --out
+    // 2. sdk-promo with --bump & --out (P1-6: Step 1 --out and Step 2 --artifact MUST match bumped nextVersion!)
     const promoSdkPlan = planProductBuild({
         product: 'sdk-promo',
         bump: 'patch',
@@ -364,9 +372,30 @@ test('product-build routes all 6 canonical products cleanly under --dry-run and 
         repoRoot: REPO_ROOT
     });
     assert.equal(promoSdkPlan.platform, 'sdk');
+    assert.equal(promoSdkPlan.nextVersion, '1.0.1');
+    assert.equal(promoSdkPlan.effectiveVersion, '1.0.1');
     assert.deepEqual(promoSdkPlan.steps.map((s) => s.id), ['bump-version', 'pack-sdk', 'security-gate']);
     assert.match(promoSdkPlan.steps[0].commandLine, /bump-version\.mjs patch --product sdk-promo/);
-    assert.match(promoSdkPlan.outputPath, /\/tmp\/sdk-out\/camoufox-suite-sdk-promo-/);
+    assert.equal(promoSdkPlan.outputPath, '/tmp/sdk-out/camoufox-suite-sdk-promo-1.0.1.tgz');
+    assert.ok(
+        promoSdkPlan.steps[1].args.includes(promoSdkPlan.outputPath),
+        `pack-sdk step must receive exact bumped outputPath: ${promoSdkPlan.steps[1].commandLine}`
+    );
+    assert.ok(
+        promoSdkPlan.steps[2].args.includes(promoSdkPlan.outputPath),
+        `security-gate step must receive exact bumped outputPath: ${promoSdkPlan.steps[2].commandLine}`
+    );
+
+    // 2b. promo-cloud with --bump minor also aligns publish-cloud-release and security-gate output paths
+    const promoCloudBump = planProductBuild({
+        product: 'promo-cloud',
+        bump: 'minor',
+        repoRoot: REPO_ROOT
+    });
+    assert.equal(promoCloudBump.nextVersion, '1.1.0');
+    assert.equal(promoCloudBump.outputPath, 'dist/cloud/promo-cloud-1.1.0.tar.gz');
+    assert.ok(promoCloudBump.steps.find((s) => s.id === 'publish-cloud-release').args.includes('dist/cloud/promo-cloud-1.1.0.tar.gz'));
+    assert.ok(promoCloudBump.steps.find((s) => s.id === 'security-gate').args.includes('dist/cloud/promo-cloud-1.1.0.tar.gz'));
 
     // 3. promo-cloud (default -> cloud, all steps on tp5)
     const promoCloudPlan = planProductBuild({ product: 'promo-cloud', repoRoot: REPO_ROOT });
@@ -401,22 +430,29 @@ test('product-build routes all 6 canonical products cleanly under --dry-run and 
     assert.equal(studioWin.platform, 'windows');
     assert.deepEqual(studioWin.steps.map((s) => s.id), ['build-ui', 'windows-build', 'security-gate']);
     assert.ok(studioWin.steps.every((s) => s.host === 'tp5'));
-    assert.match(studioWin.steps[1].commandLine, /build-windows\.mjs --tag vpn1 --edition admin/);
+    assert.match(studioWin.steps[1].commandLine, /build-windows\.mjs --product platform-studio --tag vpn1/);
 
-    // 6. operator-client (via alias 'client') across macos & windows
+    // 6. operator-client (via alias 'client') across macos & windows (P0-5: explicit cwd + absolute --config + TAURI_CONFIG + --product)
     const opMac = planProductBuild({ product: 'client', target: 'tp5', repoRoot: REPO_ROOT });
     assert.equal(opMac.product, 'operator-client');
     assert.equal(opMac.platform, 'macos');
     assert.deepEqual(opMac.steps.map((s) => s.id), ['build-ui', 'stage-resources', 'tauri-build', 'security-gate']);
     assert.match(opMac.steps[0].commandLine, /build:ui --product operator-client --use-product-outdir/);
     assert.match(opMac.steps[1].commandLine, /stage-resources\.mjs --product operator-client --use-product-dir/);
-    assert.match(opMac.steps[2].commandLine, /--config products\/operator-client\/tauri\.overlay\.json/);
+    const expectedOverlayAbs = path.resolve(REPO_ROOT, 'products/operator-client/tauri.overlay.json');
+    assert.equal(opMac.steps[2].cwd, path.join(REPO_ROOT, 'fingerprint', 'desktop'));
+    assert.equal(opMac.steps[2].cmd, 'npx');
+    assert.equal(opMac.steps[2].args[0], 'tauri');
+    assert.equal(opMac.steps[2].args[1], 'build');
+    assert.ok(opMac.steps[2].args.includes(expectedOverlayAbs));
     assert.match(opMac.steps[2].commandLine, /--no-default-features --features core-shell,product-operator-client/);
     assert.equal(opMac.steps[2].env.CAMOUFOX_SKIP_UI_BUILD, '1');
+    assert.equal(JSON.parse(opMac.steps[2].env.TAURI_CONFIG).identifier, 'dev.camoufox.operator');
 
     const opWin = planProductBuild({ product: 'operator-client', platform: 'windows', repoRoot: REPO_ROOT });
     assert.equal(opWin.platform, 'windows');
-    assert.match(opWin.steps[1].commandLine, /build-windows\.mjs --tag tp5 --edition client/);
+    assert.match(opWin.steps[1].commandLine, /build-windows\.mjs --product operator-client --tag tp5/);
+    assert.doesNotMatch(opWin.steps[1].commandLine, /--edition client/);
 
     // Verify helper exports directly
     const promoManifest = loadProductManifest('promo-cloud', { repoRoot: REPO_ROOT });
@@ -439,17 +475,34 @@ test('product-build routes all 6 canonical products cleanly under --dry-run and 
     assert.throws(() => planProductBuild({ product: 'promo-cloud', platform: 'ios', repoRoot: REPO_ROOT }), /Invalid --platform/);
     assert.throws(() => planProductBuild({ product: 'promo-cloud', bump: 'invalid', repoRoot: REPO_ROOT }), /Invalid --bump/);
 
-    // executeProductBuild invokes steps sequentially via mock spawnFn and aborts on failure
+    // executeProductBuild invokes steps sequentially via mock spawnFn (forwarding step.cwd) and aborts on failure
     const executed = [];
     const execOk = executeProductBuild(promoCloudPlan, {
         repoRoot: REPO_ROOT,
-        spawnFn: (cmd, args) => {
-            executed.push([cmd, ...args].join(' '));
+        spawnFn: (cmd, args, opts) => {
+            executed.push({ line: [cmd, ...args].join(' '), cwd: opts.cwd });
             return { status: 0 };
         }
     });
     assert.equal(execOk.ok, true);
     assert.equal(executed.length, 3);
+    assert.equal(executed[0].cwd, REPO_ROOT);
+
+    // Step-level custom cwd (used for non-default macOS tauri build) is forwarded to spawnFn
+    const customCwdSeen = [];
+    executeProductBuild({
+        product: 'operator-client',
+        platform: 'macos',
+        outputPath: '/tmp/out',
+        steps: [{ ...opMac.steps[2], host: 'local' }]
+    }, {
+        repoRoot: REPO_ROOT,
+        spawnFn: (_cmd, _args, opts) => {
+            customCwdSeen.push(opts.cwd);
+            return { status: 0 };
+        }
+    });
+    assert.deepEqual(customCwdSeen, [path.join(REPO_ROOT, 'fingerprint', 'desktop')]);
 
     assert.throws(() => executeProductBuild(promoCloudPlan, {
         repoRoot: REPO_ROOT,
@@ -475,4 +528,92 @@ test('product-build routes all 6 canonical products cleanly under --dry-run and 
     );
     assert.equal(cliReject.status, 1);
     assert.match(cliReject.stderr, /does not support platform "macos"/);
+});
+
+// ===========================================================================
+// 5. build-windows.mjs P0-5 staging completeness & --product support
+// ===========================================================================
+
+test('build-windows stages Phase 1 desktop/core, src/transport, shared/contracts, extensions/* and supports --product overlays', () => {
+    const parsed = parseBuildWindowsArgs(['--product', 'operator-client', '--tag', 'tp5', '--dry-run']);
+    assert.equal(parsed.product, 'operator-client');
+    assert.equal(parsed.profileTag, 'tp5');
+    assert.equal(parsed.dryRun, true);
+
+    assert.deepEqual(
+        deepMergeJson({ a: 1, nested: { x: 1, y: 2 } }, { nested: { y: 3, z: 4 }, b: 2 }),
+        { a: 1, nested: { x: 1, y: 3, z: 4 }, b: 2 }
+    );
+
+    // 1. Default platform-studio Windows suite copy plan covers all Phase 1 L0/plugin modules
+    const studioPlan = collectWindowsSuiteCopyPlan({ repoRoot: REPO_ROOT });
+    assert.equal(studioPlan.mode, 'studio-full');
+    const dirMap = new Map(studioPlan.directories.map((d) => [d.dstRel, d]));
+    for (const requiredRel of [
+        'desktop/core',
+        'src/transport',
+        'src/camoufox',
+        'src/utils',
+        'shared',
+        'shared/contracts',
+        'extensions/google-antigravity',
+        'extensions/account-vault'
+    ]) {
+        assert.ok(dirMap.has(requiredRel), `missing Windows staged directory: ${requiredRel}`);
+        assert.equal(dirMap.get(requiredRel).exists, true, `source missing on disk for ${requiredRel}`);
+    }
+
+    // 2. --product operator-client resolves manifest, allowlist staging plan, cargo features, and merged overlays
+    const opResolved = resolveWindowsProductManifest('client', { repoRoot: REPO_ROOT });
+    assert.equal(opResolved.productId, 'operator-client');
+    const opPlan = collectWindowsSuiteCopyPlan({
+        repoRoot: REPO_ROOT,
+        productId: opResolved.productId,
+        manifest: opResolved.manifest
+    });
+    assert.equal(opPlan.mode, 'product-allowlist');
+    assert.ok(opPlan.targetStageRoot.endsWith(path.join('resources', 'suites', 'operator-client')));
+    assert.ok(opPlan.frontendIndexAbs.endsWith(path.join('dist-profiles', 'operator-client', 'index.html')));
+    const stagedDsts = opPlan.files.map((f) => f.dstRel);
+    assert.ok(stagedDsts.includes('desktop/client-entry.mjs'));
+    assert.ok(stagedDsts.includes('desktop/cloud-client-server.mjs'));
+    assert.ok(stagedDsts.some((f) => f.startsWith('desktop/core/')));
+    assert.ok(stagedDsts.some((f) => f.startsWith('src/transport/')));
+    assert.ok(!stagedDsts.includes('desktop/server.mjs'));
+    assert.ok(!stagedDsts.includes('desktop/account-manager-store.mjs'));
+    assert.ok(!stagedDsts.some((f) => f.startsWith('farm/') || f.startsWith('biz/')));
+
+    const opSpec = buildWindowsProductBuildSpec({
+        productId: opResolved.productId,
+        manifest: opResolved.manifest,
+        repoRoot: REPO_ROOT
+    });
+    assert.equal(opSpec.productId, 'operator-client');
+    assert.equal(opSpec.productName, 'Camoufox Operator');
+    assert.equal(opSpec.mainBinaryName, 'camoufox-operator');
+    assert.ok(opSpec.cargoFeatures.includes('core-shell'));
+    assert.ok(opSpec.cargoFeatures.includes('product-operator-client'));
+    assert.ok(!opSpec.cargoFeatures.includes('product-platform-studio'));
+    assert.equal(opSpec.mergedOverlay.identifier, 'dev.camoufox.operator');
+
+    // 2b. --product platform-studio mergedOverlay aligns with studio-full staging layout (../dist & resources/suite/***)
+    const studioResolved = resolveWindowsProductManifest('platform-studio', { repoRoot: REPO_ROOT });
+    const studioSpec = buildWindowsProductBuildSpec({
+        productId: studioResolved.productId,
+        manifest: studioResolved.manifest,
+        repoRoot: REPO_ROOT
+    });
+    assert.equal(studioSpec.productId, 'platform-studio');
+    assert.equal(studioSpec.mergedOverlay.build.frontendDist, '../dist');
+    assert.ok(
+        Array.isArray(studioSpec.mergedOverlay.bundle.resources)
+        && studioSpec.mergedOverlay.bundle.resources.includes('resources/suite/**/*')
+    );
+    assert.ok(studioSpec.frontendIndexAbs.endsWith(path.join('desktop', 'dist', 'index.html')));
+
+    // 3. Cloud-only product is rejected for Windows builds
+    assert.throws(
+        () => resolveWindowsProductManifest('promo-cloud', { repoRoot: REPO_ROOT }),
+        /does not support Windows NSIS target/
+    );
 });
