@@ -292,7 +292,7 @@ export async function verifyWithCloudPhone(page, { signal, log = () => {} } = {}
         number = pick.number;
         log('目标 ' + pick.number + ' | ' + pick.body);
 
-        const devRes = await peer.request('/api/v1/sms/sendable-devices?limit=300');
+        const devRes = await peer.request('/api/v1/sms/sendable-devices?channel=sms&limit=300');
         const devices = (devRes.devices || devRes.items || [])
             .filter((d) => !(d.imessage_account_type === 'email' && !String(d.imessage_account || '').startsWith('+')))
             .slice(0, MAX_CARDS_PER_ROUND);
@@ -389,7 +389,7 @@ export async function passUplevelingGate(page, { signal, log = () => {}, mode = 
     const pick = await cp.pickSms({ url, padId });
     log('upleveling: 目标 ' + pick.number);
 
-    const devRes = await peer.request('/api/v1/sms/sendable-devices?limit=300');
+    const devRes = await peer.request('/api/v1/sms/sendable-devices?channel=sms&limit=300');
     const devices = (devRes.devices || devRes.items || [])
         .filter((d) => !(d.imessage_account_type === 'email' && !String(d.imessage_account || '').startsWith('+')))
         .slice(0, MAX_CARDS_PER_ROUND);

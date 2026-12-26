@@ -691,7 +691,8 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   // 先看最近的发送记录：把 smc_unreachable / not_transmitted 的设备暂时排除，
   // 有 phone-edge 发送记录即可；delivered 只是一个任务终态，不代表没有它就不能用。
   await ensureEdge();
-  const recent = await curlJson(EDGE + '/api/v1/sms/tasks?limit=300', 30);
+  const recentLimit = Math.max(100, Number(process.env.SMS_TASKS_LIMIT || 1000) || 1000);
+  const recent = await curlJson(EDGE + '/api/v1/sms/tasks?limit=' + recentLimit, 30);
   const devWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 24) || 24));
   const devVerifyLimit = Math.max(1, Number(process.env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
   const devCutoff = Date.now() - devWindowHours * 3600 * 1000;
@@ -751,7 +752,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   }
   log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次（7d 成功验证上限 ' + devVerifyLimit + ' 次）');
   log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 有发送记录 ' + sentDevs.size + ' 台（仅本时段）');
-  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=2000', 30);
+  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?channel=sms&limit=2000', 30);
   // 按用户要求：不做快卡评分。规则三条 —— 在线、有真实号码能发 SMS、国家与出口 IP 一致；
   // 然后在符合条件的池子里随机打散，避免反复打同一批卡。
   let exitCountry = process.env.EXIT_COUNTRY || '';
@@ -803,7 +804,8 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   log('[' + label + '] 可发设备 ' + list.length + ' 台（phone 型优先，不做 imessage 过滤）');
   if (!list.length) return { ok: false, reason: 'no-device', number: target.number };
   let lastErr = '';
-  // 同一号码最多用 2 台设备：多台重复投递同一内容会被 Google 判无效，越跑越差
+  let submittedNoAdvance = '';
+  // 同一目标号：只有设备明确发送失败（failed/smc 等）才换下一台重试；已提交（sent/pending）后不再重复投递同一内容（会被 Google 判无效）
   for (const dev of list.slice(0, MAX_SMS_DEVICES)) { // SKIP_BAD_IN_RUN：最多尝试 MAX_SMS_DEVICES 台
     const sn = dev.device_number || dev.sn;
     const sendLock = await L.acquireResource(L.lockKeys.smsDevice(dev.device_id || devKey(dev)), {
@@ -920,7 +922,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         recordPhone({ ...usage, http: r.status, taskStatus: st, device_id: dev.device_id || sn, result: 'delivered-not-advanced' });
         return { ok: false, reason: 'delivered-not-advanced', delivered: true, number: target.number, sn, taskStatus: st };
       }
-      log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
+      log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '），回查任务终态');
       // 超时后等任务终态并回查：把真实的 smc_unreachable / device_no_sim 写回 phone-usage，72h 冷却才生效
       try {
         const tEnd = await D.waitSmsResult(EDGE, r.data.task_id || r.data.id, { timeoutMs: 25000, stepMs: 2000 }).catch(() => null);
@@ -929,13 +931,20 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
       const badKind = /smc_unreachable/i.test(failMsg) ? 'smc_unreachable' : /device_no_sim/i.test(failMsg) ? 'device_no_sim' : /not_transmitted/i.test(failMsg) ? 'not_transmitted' : '';
       if (badKind) { try { badDevs.add(devKey(dev)); if (dev.sim_phone_number) badDevs.add(String(dev.sim_phone_number)); } catch { /* ignore */ } }
       recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: st === 'failed' ? (badKind || 'failed') : 'timeout', failReason: badKind || undefined });
+      // 已提交（sent/pending/delivered）→ 不再用下一台设备对同一目标号重发同一内容，直接换新二维码
+      // 只有确认没发出去（failed 或 smc/无卡等）才继续尝试下一台设备
+      if (st !== 'failed' && !badKind) {
+        submittedNoAdvance = st;
+        log('[' + label + '] ' + sn + ' 已提交（status=' + st + '），不对同一目标号重复投递，交给上层换新二维码');
+        break;
+      }
     }
       lastErr = JSON.stringify(r.data).slice(0, 120);
     } finally {
       await sendLock.release();
     }
   }
-  return { ok: false, reason: 'send-failed: ' + lastErr, number: target.number };
+  return { ok: false, reason: submittedNoAdvance ? ('sent-not-advanced: ' + submittedNoAdvance) : ('send-failed: ' + lastErr), number: target.number };
 }
 
 // ===================== 收码段（RECEIVE_UPLEVEL=1）：2FA 之后在同一窗口里过 upleveling =====================
@@ -1359,7 +1368,7 @@ async function runOne(idx, exit) {
     const pa = await A.getPage();
     await S.assertFingerprintCoherent(pa, { log });
     await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
-    await pa.goto('https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await pa.goto('https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp&hl=en', { waitUntil: 'domcontentloaded', timeout: 60000 });
     const { email, password, identity } = await S.fillSignupForm(pa, { log, username: presetUser, password: presetPass });
     // 用户名被占用时表单会偷偷换一个名字，此时 profileId 与真实账号就对不上了。
     // 身份绑定是硬要求，所以直接放弃这一单、下一轮用新身份重来。

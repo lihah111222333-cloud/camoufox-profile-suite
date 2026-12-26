@@ -560,7 +560,7 @@ try {
                 const smsEnv = { ...process.env, AG_SIM_COUNTRY: smsCountry };
                 let devs = [];
                 for (let attempt = 1; attempt <= 6; attempt += 1) {
-                    const sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=2000');
+                    const sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?channel=sms&limit=2000');
                     devs = (sj && sj.devices) || [];
                     if (devs.length) break;
                     log('设备列表为空（edge 502/抖动），5 秒后重试 ' + attempt + '/6');

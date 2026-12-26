@@ -15,7 +15,7 @@ const SD = await import(ROOT + '/farm/core/state-dir.mjs');
 const VO = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const L = await import(ROOT + '/farm/core/resource-lock.mjs');
 
-const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18085';
+const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083'; // 2026-12-23: 默认端口对齐 batch_sms（18085 没人监听，导致 AF 没有可用发信设备）
 const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
   ? path.resolve(String(process.env.SIGNUP_EVENT_SPOOL).trim())
   : SD.resolveFarmStateFile('verification-events.jsonl');
@@ -350,7 +350,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       // 收码/发信设备筛选：在线、有 SIM、排除 SIM 历史 blocked、排除服务端配额/7d 成功>=2。
       let sj = null;
       for (let a = 1; a <= 5; a += 1) {
-        sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=2000').catch(() => null);
+        sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?channel=sms&limit=2000').catch(() => null);
         if (sj && ((sj.devices && sj.devices.length) || (sj.items && sj.items.length))) break;
         log('AF 设备列表为空（edge 502/抖动），3 秒后重试 ' + a + '/5');
         await sleep(3000);
@@ -423,9 +423,11 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       // 同会话验证成功后也会写本地 page_advanced；这里在服务端用量之外再读本地事件，
       // 避免追踪开关关闭时重复使用已经成功两次的设备。
       const localVerifiedCounts = new Map();
+      // 设备尝试封锁窗口（默认 168h=7 天，2026-12-23 从 3 天试验恢复；可用 AF_ATTEMPT_BLOCK_HOURS 调整）
+      const attemptBlockHours = Math.max(1, Number(process.env.AF_ATTEMPT_BLOCK_HOURS || 168) || 168);
       const localBlockedKeys = new Set();
       try {
-        const cutoff = Date.now() - 168 * 3600 * 1000;
+        const cutoff = Date.now() - attemptBlockHours * 3600 * 1000;
         const seenEv = new Set();
         for (const line of fs.readFileSync(VERIFY_EVENTS_FILE, 'utf8').split('\n')) {
           if (!line.trim()) continue;
@@ -433,7 +435,7 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
             const ev = JSON.parse(line);
             const evType = String(ev.event_type || ev.eventType || '');
             const ts0 = Date.parse(String(ev.occurred_at || ev.occurredAt || ev.ts || ''));
-            if (Number.isFinite(ts0) && ts0 < Date.now() - 168 * 3600 * 1000) continue;
+            if (Number.isFinite(ts0) && ts0 < Date.now() - attemptBlockHours * 3600 * 1000) continue;
             const keys0 = [...new Set([ev.device_id, ev.deviceId, ev.sender_device_id, ev.senderDeviceId, ev.scan_device_sn, ev.scanDeviceSn].map((v) => String(v || '').trim()).filter(Boolean))];
             if (evType === 'quota' || evType === 'device_attempt') {
               const isQuotaEv = evType === 'quota' || /quota/i.test(String(ev.reason || ''));
@@ -458,7 +460,8 @@ export async function runValidationInPage({ page, email, exitSn, exitIp = '', pr
       const desiredCountry = desiredCountries[0] || 'VN';
       const ordered = devs.filter((x) => {
         if (!x || x.online === false || x.frozen === true) return false;
-        if (!String(x.sim_phone_number || '').trim()) return false;
+        // channel=sms 已保证设备有卡（sim_phone_number 非空或 sim_present=1）；无号但有卡的设备按 phone-api v225 也可发
+        if (!String(x.sim_phone_number || '').trim() && process.env.AF_ALLOW_NO_NUMBER === '0') return false;
         if (forceSns.length && keysOf(x).some((k) => forceSns.includes(k))) return true;
         if (!allowAnyCountry && !desiredCountries.includes(String(x.country_code || '').toUpperCase())) return false;
         if (PD.isPhoneBlocked(String(x.sim_phone_number), { records: phoneRows })) return false;
