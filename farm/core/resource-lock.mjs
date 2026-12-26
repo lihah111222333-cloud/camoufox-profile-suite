@@ -90,7 +90,7 @@ export function resolveLockBackend({ backend = null, vaultClient = null, stateDi
 
 async function loadVaultClientModule() {
   if (!vaultClientModPromise) {
-    vaultClientModPromise = import('../../fingerprint/desktop/account-vault-client.mjs');
+    vaultClientModPromise = import('../../fingerprint/src/transport/account-vault-client.mjs');
   }
   return vaultClientModPromise;
 }

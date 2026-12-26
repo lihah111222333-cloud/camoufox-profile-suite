@@ -979,12 +979,18 @@ import {
     ensureHudPyObjcInstalledBackground,
     ensureProfileDockExecutable,
     getInternalProfileRuntimeRoot,
+    purgeStaleHudPayloads,
     removeActiveDockStackItem,
     resolvePyObjcPythonSync,
-    spawnBrowserAccountHud,
     writeFirefoxUserChrome,
     writeProfileStartPage
 } from './browser-branding.mjs';
+import {
+    createBridgeRuntimeContext,
+    createRpcRegistry,
+    parseDisabledExtensions,
+    parseEnabledExtensions
+} from './core/rpc-registry.mjs';
 import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
 import { checkIpReputation, evaluateIpAdoption } from './ip-reputation.mjs';
 import { createAccountManagerStore, readOfflineDirtyMarker } from './account-manager-store.mjs';
@@ -12888,7 +12894,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     : (ev) => {
                                         try { getAdminTelemetry().capture(ev); } catch {}
                                     };
-                                session.hud = spawnBrowserAccountHud({
+                                session.hud = spawnDesktopBrowserHud({
                                     profile,
                                     pid: live,
                                     runtimeRoot,
@@ -12899,7 +12905,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 if (!session.hud && process.platform === 'darwin') {
                                     void ensureHudPyObjcInstalledBackground({ onTelemetry: hudOnTelemetry }).then((res) => {
                                         if (res?.ok && !session.hud && !session.closing && activeLocalProcesses.get(profile.id) === session) {
-                                            session.hud = spawnBrowserAccountHud({
+                                            session.hud = spawnDesktopBrowserHud({
                                                 profile,
                                                 pid: live,
                                                 runtimeRoot,
@@ -12985,7 +12991,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         if (browserPid && !session.closing) {
             addActiveDockStackItem({ profile, pid: browserPid, icnsPath: dockIcnsPath });
             void ensureDockFanStackPinned();
-            session.hud = spawnBrowserAccountHud({
+            session.hud = spawnDesktopBrowserHud({
                 profile,
                 pid: browserPid,
                 runtimeRoot,
@@ -17656,8 +17662,7 @@ const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
     'cloud_vault_local_sync_now',
     'cloud_vault_local_release_lease',
     'translate_profile_page',
-    'capture_page_diagnostic',
-    'profile.verifyAccount'
+    'capture_page_diagnostic'
 ]);
 
 const staleCloudProxyCookies = new Set();
@@ -17697,8 +17702,7 @@ const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
     'update_progress',
     'telemetry_report',
     'translate_profile_page',
-    'capture_page_diagnostic',
-    'profile.verifyAccount'
+    'capture_page_diagnostic'
 ]);
 
 const adminGateRuntime = {
@@ -21611,9 +21615,285 @@ async function handleVaultSessionRpc(method, params = {}) {
 }
 
 let cachedDirectUpdateCtx = null;
+let loggedMissingDesktopHudPyObjc = false;
+
+// ---------------------------------------------------------------------------
+// Desktop Bridge Plugin System (BridgeRuntimeContext + RpcRegistry + HUD Actions)
+// ---------------------------------------------------------------------------
+
+const BRIDGE_PRODUCT_ALIASES = Object.freeze({
+    admin: 'platform-studio',
+    client: 'operator-client'
+});
+
+const KNOWN_BRIDGE_EXTENSION_IDS = Object.freeze([
+    'google-antigravity',
+    'account-vault'
+]);
+
+const SAFE_EXTENSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function resolveBridgeExtensionConfig({
+    env = process.env,
+    isClientEdition = IS_CLIENT_EDITION,
+    repoRoot = REPO_ROOT
+} = {}) {
+    const rawProduct = String(env?.CAMOUFOX_PRODUCT || '').trim().toLowerCase();
+    const productId = (rawProduct && (BRIDGE_PRODUCT_ALIASES[rawProduct] || rawProduct))
+        || (isClientEdition ? 'operator-client' : 'platform-studio');
+
+    let manifest = null;
+    if (SAFE_EXTENSION_ID_RE.test(productId) && repoRoot) {
+        const manifestPath = path.join(repoRoot, 'products', productId, 'product.manifest.json');
+        try {
+            if (fs.existsSync(manifestPath)) {
+                const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    manifest = parsed;
+                }
+            }
+        } catch {
+            // Optional manifest file absent or unreadable in packaged builds
+        }
+    }
+
+    const restrictedClient = Boolean(isClientEdition || productId === 'operator-client');
+    const features = {
+        localProfiles: true,
+        cloudSyncProfiles: true,
+        adminConsole: !restrictedClient,
+        accountVaultAdmin: !restrictedClient,
+        googleAntigravity: !restrictedClient,
+        ...(manifest?.features && typeof manifest.features === 'object' ? manifest.features : {})
+    };
+
+    const disabledExtensions = parseDisabledExtensions(env?.CAMOUFOX_DISABLED_EXTENSIONS || '');
+    const explicitEnabledRaw = env?.CAMOUFOX_ENABLED_EXTENSIONS;
+    let enabledExtensions;
+    if (explicitEnabledRaw !== undefined && String(explicitEnabledRaw).trim() !== '') {
+        enabledExtensions = parseEnabledExtensions(explicitEnabledRaw);
+        if (enabledExtensions.has('google-antigravity')) features.googleAntigravity = true;
+        if (enabledExtensions.has('account-vault') && !restrictedClient) features.accountVaultAdmin = true;
+    } else if (Array.isArray(manifest?.extensions)) {
+        enabledExtensions = parseEnabledExtensions(manifest.extensions);
+    } else if (restrictedClient) {
+        enabledExtensions = new Set();
+    } else {
+        enabledExtensions = new Set(KNOWN_BRIDGE_EXTENSION_IDS);
+    }
+
+    return {
+        productId,
+        edition: restrictedClient ? 'client' : 'admin',
+        features,
+        enabledExtensions,
+        disabledExtensions
+    };
+}
+
+function resolveBridgePluginCandidates(pluginId, { repoRoot = REPO_ROOT, desktopDir = null } = {}) {
+    if (!SAFE_EXTENSION_ID_RE.test(String(pluginId || '').trim().toLowerCase())) return [];
+    const id = String(pluginId).trim().toLowerCase();
+    const effectiveDesktopDir = desktopDir || (repoRoot === REPO_ROOT ? __dirname : path.join(repoRoot, 'desktop'));
+    const candidates = [
+        path.join(repoRoot, 'extensions', id, 'bridge-plugin.mjs'),
+        path.resolve(effectiveDesktopDir, '..', '..', 'extensions', id, 'bridge-plugin.mjs'),
+        path.resolve(effectiveDesktopDir, '..', 'extensions', id, 'bridge-plugin.mjs'),
+        path.resolve(effectiveDesktopDir, '..', 'shared', 'extensions', id, 'bridge-plugin.mjs'),
+        path.resolve(effectiveDesktopDir, '..', '..', 'shared', 'extensions', id, 'bridge-plugin.mjs')
+    ];
+    return [...new Set(candidates)];
+}
+
+async function loadBridgePluginById(pluginId, { repoRoot = REPO_ROOT, desktopDir = null } = {}) {
+    const candidates = resolveBridgePluginCandidates(pluginId, { repoRoot, desktopDir });
+    const foundPath = candidates.find((candidate) => {
+        try {
+            return fs.existsSync(candidate);
+        } catch {
+            return false;
+        }
+    });
+    if (!foundPath) {
+        return { found: false, plugin: null, path: null };
+    }
+    try {
+        const mod = await import(pathToFileURL(foundPath).href);
+        const plugin = mod?.default
+            || mod?.plugin
+            || (typeof mod?.createBridgePlugin === 'function' ? mod.createBridgePlugin() : null);
+        if (!plugin || typeof plugin.register !== 'function') {
+            return { found: true, plugin: null, path: foundPath, error: 'invalid_plugin_export' };
+        }
+        return { found: true, plugin, path: foundPath };
+    } catch (err) {
+        console.warn(`[Camoufox Studio] Optional bridge plugin "${pluginId}" failed to load from ${foundPath}: ${err?.message || err}`);
+        return { found: true, plugin: null, path: foundPath, error: String(err?.message || err) };
+    }
+}
+
+async function bootstrapBridgePlugins({
+    env = process.env,
+    isClientEdition = IS_CLIENT_EDITION,
+    repoRoot = REPO_ROOT,
+    desktopDir = null,
+    extraDeps = null
+} = {}) {
+    const cfg = resolveBridgeExtensionConfig({ env, isClientEdition, repoRoot });
+    const runtimeCtx = createBridgeRuntimeContext({
+        productId: cfg.productId,
+        edition: cfg.edition,
+        features: cfg.features,
+        env,
+        RpcError,
+        activeLocalProcesses,
+        openCloudShellVerifyChallenge,
+        classifyQrOutcome,
+        downgradeGoogleQrForProfile,
+        getAccountManagerStore,
+        getAccountOpsRunner,
+        getAccountVaultClient,
+        getAccountStoreMode,
+        assertAdminEdition,
+        loadState,
+        saveState,
+        getStateDir: () => cachedCanonicalStateDir || ensureStateDirectory(),
+        getProfilesDir: () => cachedCanonicalProfilesDir || getDefaultProfilesDirectory(),
+        loadVaultClientConfig,
+        saveVaultClientConfig,
+        redactVaultConfig,
+        sanitizeDeviceIdOrThrow,
+        materializeDeviceBundle,
+        packLocalDeviceForUpload,
+        readOfflineDirtyMarker,
+        redactLogLine,
+        ...(extraDeps && typeof extraDeps === 'object' ? extraDeps : {})
+    });
+
+    const registry = createRpcRegistry({
+        productId: cfg.productId,
+        features: cfg.features,
+        allowedClientMethods: CLIENT_EDITION_ALLOWED_RPC_METHODS,
+        allowedAdminGateLockedMethods: ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS,
+        disabledExtensions: cfg.disabledExtensions,
+        enabledExtensions: cfg.enabledExtensions,
+        ctx: runtimeCtx
+    });
+
+    const candidatePluginIds = new Set(KNOWN_BRIDGE_EXTENSION_IDS);
+    if (cfg.enabledExtensions) {
+        for (const id of cfg.enabledExtensions) {
+            if (SAFE_EXTENSION_ID_RE.test(id)) candidatePluginIds.add(id);
+        }
+    }
+
+    for (const pluginId of candidatePluginIds) {
+        if (cfg.disabledExtensions.has(pluginId)) continue;
+        if (cfg.enabledExtensions !== null && !cfg.enabledExtensions.has(pluginId)) continue;
+        const loaded = await loadBridgePluginById(pluginId, { repoRoot, desktopDir });
+        if (!loaded.found || !loaded.plugin) continue;
+        try {
+            registry.registerPlugin(loaded.plugin, runtimeCtx);
+        } catch (err) {
+            console.warn(`[Camoufox Studio] Failed to register bridge plugin "${pluginId}": ${err?.message || err}`);
+        }
+    }
+
+    return { config: cfg, runtimeCtx, registry };
+}
+
+const _initialBridgePlugins = await bootstrapBridgePlugins();
+const bridgeRuntimeContext = _initialBridgePlugins.runtimeCtx;
+const bridgeRpcRegistry = _initialBridgePlugins.registry;
+
+function buildHudPayload({ profile, pid, rpcPort = 0, rpcToken = '', actions = null, registry = bridgeRpcRegistry } = {}) {
+    const resolvedActions = Array.isArray(actions)
+        ? actions
+        : (registry
+            ? registry.getHudActions({
+                profile,
+                profileId: String(profile?.id || ''),
+                isClientEdition: IS_CLIENT_EDITION,
+                edition: EFFECTIVE_EDITION
+            })
+            : []);
+    return {
+        pid: Number(pid || 0),
+        profile_id: String(profile?.id || ''),
+        rpc_port: Number(rpcPort || 0),
+        rpc_token: String(rpcToken || '').trim(),
+        serial: profile?.serial_number != null ? String(profile.serial_number) : '•',
+        email: String(profile?.account_email || '').trim(),
+        password: String(profile?.account_password || ''),
+        totp: String(profile?.account_totp || '').trim(),
+        actions: resolvedActions
+    };
+}
+
+function spawnDesktopBrowserHud({ profile, pid, runtimeRoot, rpcPort = 0, rpcToken = '', onTelemetry = null, actions = null }) {
+    if (process.platform !== 'darwin' || !pid || !profile) return null;
+    purgeStaleHudPayloads(runtimeRoot);
+
+    const hudScript = path.join(__dirname, 'browser-hud.py');
+    if (!fs.existsSync(hudScript)) return null;
+
+    const pyBin = resolvePyObjcPythonSync();
+    if (!pyBin) {
+        if (!loggedMissingDesktopHudPyObjc) {
+            loggedMissingDesktopHudPyObjc = true;
+            console.warn('[Camoufox Studio] PyObjC HUD runtime not ready yet; starting automatic background download/install.');
+        }
+        void ensureHudPyObjcInstalledBackground({ onTelemetry }).catch(() => {});
+        return null;
+    }
+
+    const payloadPath = path.join(runtimeRoot, `.hud-${pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`);
+    const payload = buildHudPayload({ profile, pid, rpcPort, rpcToken, actions });
+    writePrivateFile(payloadPath, JSON.stringify(payload), { requireOwner: true });
+
+    const cleanupPayload = () => {
+        try {
+            if (fs.existsSync(payloadPath)) fs.unlinkSync(payloadPath);
+        } catch {
+            // ignore
+        }
+    };
+
+    let child;
+    try {
+        child = spawn(pyBin, [hudScript, payloadPath], {
+            detached: false,
+            stdio: 'ignore'
+        });
+    } catch {
+        cleanupPayload();
+        return null;
+    }
+    child.once('error', cleanupPayload);
+    child.once('exit', cleanupPayload);
+    const fallbackCleanupTimer = setTimeout(cleanupPayload, 15000);
+    fallbackCleanupTimer.unref?.();
+
+    return {
+        pid: child.pid,
+        close: () => {
+            clearTimeout(fallbackCleanupTimer);
+            try {
+                if (!child.killed && child.exitCode === null) child.kill('SIGTERM');
+            } catch {
+                // ignore
+            }
+            cleanupPayload();
+        }
+    };
+}
 
 async function handleRpc(method, params = {}, desktopPage = false, rpcContext = {}) {
-    if (IS_CLIENT_EDITION && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)) {
+    if (
+        IS_CLIENT_EDITION
+        && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)
+        && !bridgeRpcRegistry.isClientAllowed(method)
+    ) {
         throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
     }
     if (INTERNAL_VAULT_RPC_METHODS.has(method)) {
@@ -21637,7 +21917,12 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
     const state = isSelfHealInfraMethod ? safeLoadStateForInfra() : loadState();
     const adminGateRequired = isAdminGateEnabled();
     const adminGateSession = adminGateRequired ? getValidAdminGateSession(state) : null;
-    if (adminGateRequired && !adminGateSession && !ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has(method)) {
+    if (
+        adminGateRequired
+        && !adminGateSession
+        && !ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has(method)
+        && !bridgeRpcRegistry.isAdminGateLockedAllowed(method)
+    ) {
         throw new RpcError(401, '请先使用管理员账号登录解锁管理端。', 'admin_gate_locked');
     }
     if (method === 'browsing_labels') {
@@ -21655,6 +21940,19 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
         await refreshRunningProfilePidsAsync(false);
     }
     const activeSet = RPC_METHODS_NEEDING_ACTIVE_SET.has(method) ? getAllActiveProfileIds() : new Set();
+
+    if (bridgeRpcRegistry.has(method)) {
+        return await bridgeRpcRegistry.dispatch(method, params || {}, {
+            state,
+            stateDir,
+            profilesDir,
+            desktopPage,
+            rpcContext,
+            activeSet,
+            isClientEdition: IS_CLIENT_EDITION,
+            edition: EFFECTIVE_EDITION
+        });
+    }
 
     switch (method) {
         // ---- Shell & status ------------------------------------------------
@@ -22802,38 +23100,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             }
         }
 
-        // One-button entry (HUD 的「转短信」): acquire a challenge when the tab has none, then run the
-        // whole downgrade, and always answer with a verdict the operator can act on.
-        case 'profile.verifyAccount': {
-            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
-            if (!target?.pwContext) {
-                throw new RpcError(409, '请先打开该环境的浏览器窗口后再执行二维码转短信');
-            }
-            const pages = target.pwContext.pages?.() || [];
-            const hasChallenge = pages.some((p) => {
-                try {
-                    const u = String(p.url() || '');
-                    return u.includes('/challenge/iap');
-                } catch {
-                    return false;
-                }
-            });
-            if (!hasChallenge) {
-                try {
-                    await openCloudShellVerifyChallenge(target, { timeoutMs: 60000 });
-                } catch (err) {
-                    const reason = String(err?.message || err).split('\n')[0];
-                    const outcome = { ok: false, stage: 'no_challenge', error: reason };
-                    return {
-                        ...classifyQrOutcome(outcome),
-                        ok: false,
-                        code: 'environment_blocked',
-                        error: `拿不到验证挑战：${reason}`
-                    };
-                }
-            }
-            return downgradeGoogleQrForProfile(state, { profileId: params?.profileId });
-        }
+        // Pluginized RPC: case 'profile.verifyAccount': registered via extensions/google-antigravity/bridge-plugin.mjs
 
         // 「手机发短信」验证：用 iPhone UA 在隔离的临时标签页打开 g.co/verify 链接，走完 consent，
         // 读出目标号码与短信内容；结束后自动重置 headers 并关闭临时页，绝不污染用户的交互标签页。
@@ -23013,66 +23280,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             return { ok: true, total: list.total, items: list.items };
         }
 
-        // ---- Antigravity 账号验证链接（复用 cockpit-tools 侧的 CLI）-------------------------
-        // App 里「验证 / 复制验证链接」按钮的等价物：读账号 OAuth token → loadCodeAssist →
-        // 取 validation_url。CLI 自己处理 token 刷新与 curl 传输，这里只做进程编排与解析。
-        case 'antigravity.link':
-        case 'antigravity.links': {
-            const cliCandidates = [
-                process.env.ANTIGRAVITY_CLI,
-                path.join(getDefaultProfilesDirectory(), '../../cockpit-tools/scripts/antigravity-verify-cli.mjs')
-            ].filter(Boolean);
-            if (!__dirname.includes('.app/Contents/Resources')) {
-                const devFallbackCli = '/Volumes/hello/wj/cockpit-tools/scripts/antigravity-verify-cli.mjs';
-                try {
-                    if (fs.existsSync(devFallbackCli)) cliCandidates.push(devFallbackCli);
-                } catch {
-                    // ignore missing dev path
-                }
-            }
-            const cli = cliCandidates.find((candidate) => {
-                try {
-                    return fs.existsSync(candidate);
-                } catch {
-                    return false;
-                }
-            });
-            if (!cli) throw new RpcError(500, '找不到 antigravity-verify-cli.mjs（用 ANTIGRAVITY_CLI 指定）');
-            const argv = [cli, params?.account || params?.home ? 'link' : 'accounts'];
-            if (params?.home) argv.push('--home', String(params.home));
-            const out = await new Promise((resolve, reject) => {
-                execFile(process.execPath, argv, { timeout: 180000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-                    if (err) return reject(new RpcError(502, `CLI 失败：${String(stderr || err.message).split('\n')[0]}`));
-                    resolve(String(stdout || ''));
-                });
-            });
-            const rows = out
-                .split('\n')
-                .map((line) => line.trim())
-                .filter((line) => line.startsWith('{'))
-                .map((line) => {
-                    try {
-                        return JSON.parse(line);
-                    } catch {
-                        return null;
-                    }
-                })
-                .filter(Boolean);
-            const needle = String(params?.account || '').toLowerCase();
-            const filtered = needle
-                ? rows.filter(
-                      (row) =>
-                          String(row.email || '').toLowerCase() === needle ||
-                          String(row.hash || '').toLowerCase().startsWith(needle.slice(0, 12)) ||
-                          decodeURIComponent(String(row.validation_url || '')).toLowerCase().includes(needle)
-                  )
-                : rows;
-            return {
-                ok: filtered.some((row) => row.validation_url) || filtered.some((row) => row.needsVerification === false),
-                rows: filtered,
-                links: filtered.filter((row) => row.validation_url).map((row) => ({ hash: row.hash, email: row.email, url: row.validation_url }))
-            };
-        }
+        // Pluginized RPCs: antigravity.link / antigravity.links registered via extensions/google-antigravity/bridge-plugin.mjs
 
         // 按地区给环境换代理：验证/收码必须「IP 地区 == 收码号码地区」，否则 Google 下发的短码
         // 那边根本收不到。地区用代理的 last_country（探测过一次就有）。
@@ -23882,572 +24090,7 @@ if res.returncode != 0:
             };
         }
 
-        // ---- Account Manager (Admin Edition read-only aggregation + controlled open_browser) ----
-        case 'accounts_list': {
-            const store = getAccountManagerStore();
-            const runner = getAccountOpsRunner();
-            return await store.listAccounts({
-                query: params?.query || '',
-                filter: params?.filter || 'all',
-                forceRefresh: Boolean(params?.forceRefresh),
-                activeJobsByEmail: runner.getActiveJobsMap()
-            });
-        }
-
-        case 'accounts_profile_proxy': {
-            const email = String(params?.email || '').trim().toLowerCase();
-            if (!email) throw new RpcError(400, 'email required');
-            const store = getAccountManagerStore();
-            const listed = await store.listAccounts({ query: '', filter: 'all', forceRefresh: false });
-            const items = Array.isArray(listed?.items) ? listed.items : [];
-            const hit = items.find((it) => String(it.email || '').toLowerCase() === email);
-            const pid = hit?.device?.primaryNativeProfileId || '';
-            if (!pid) return { ok: false, error: '未找到该账号的本地档案（profile）' };
-            let prof = null;
-            try { prof = JSON.parse(fs.readFileSync(path.join(profilesDir, pid, 'profile.json'), 'utf8')); } catch { /* ignore */ }
-            const px = prof?.proxy;
-            if (!px || !px.server) return { ok: false, error: '该账号档案里没有代理配置' };
-            const m = /^([a-z0-9+.-]+):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^:/]+)(?::(\d+))?/i.exec(String(px.server));
-            if (!m) return { ok: false, error: '代理地址格式无法解析' };
-            return {
-                ok: true,
-                proxy: {
-                    kind: String(m[1] || 'socks5').toLowerCase(),
-                    host: String(m[2] || '').replace(/^\[|\]$/g, ''),
-                    port: Number(m[3] || 1080),
-                    username: String(px.username || ''),
-                    password: String(px.password || '')
-                }
-            };
-        }
-
-        case 'accounts_refresh': {
-            const store = getAccountManagerStore();
-            store.invalidateCache();
-            const refreshed = await store.listAccounts({
-                forceRefresh: true,
-                activeJobsByEmail: getAccountOpsRunner().getActiveJobsMap()
-            });
-            return {
-                ok: true,
-                mode: refreshed.mode || 'local',
-                offline: Boolean(refreshed.offline),
-                cachedAt: refreshed.cachedAt || null,
-                configured: refreshed.configured,
-                refreshedAt: refreshed.generatedAt,
-                summary: refreshed.summary
-            };
-        }
-
-        case 'accounts_secret_reveal': {
-            const store = getAccountManagerStore();
-            try {
-                return await store.revealSecret({
-                    email: params?.email,
-                    field: params?.field,
-                    confirm: params?.confirm === true
-                });
-            } catch (err) {
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 400,
-                    err?.message || '读取敏感字段失败',
-                    err?.code || 'ACCOUNT_SECRET_REVEAL_FAILED'
-                );
-            }
-        }
-
-        case 'accounts_set_used': {
-            const store = getAccountManagerStore();
-            const rawUsed = params?.used;
-            const normalizedUsed = typeof rawUsed === 'boolean'
-                ? rawUsed
-                : typeof rawUsed === 'number'
-                    ? (Number.isFinite(rawUsed) && rawUsed !== 0)
-                    : typeof rawUsed === 'string'
-                        ? /^(1|true|yes|on)$/i.test(rawUsed.trim())
-                        : false;
-            try {
-                return await store.setUsed({
-                    email: params?.email,
-                    used: normalizedUsed
-                });
-            } catch (err) {
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 400,
-                    err?.message || '设置账号已使用标记失败',
-                    err?.code || 'ACCOUNT_SET_USED_FAILED'
-                );
-            }
-        }
-
-        case 'accounts_action_run': {
-            const store = getAccountManagerStore();
-            const runner = getAccountOpsRunner();
-            const storeMode = typeof store.getMode === 'function' ? store.getMode() : 'local';
-            const paths = store.getResolvedPaths();
-            if (storeMode !== 'server' && !paths.configured) {
-                throw new RpcError(400, paths.guide || '尚未配置 farm 数据目录', 'FARM_STATE_DIR_NOT_FOUND');
-            }
-            const wantEmail = String(params?.email || '').trim().toLowerCase();
-            let resolvedNativeId = params?.nativeProfileId ? String(params.nativeProfileId).trim() : null;
-            let resolvedAccountId = params?.accountId ? String(params.accountId).trim() : null;
-            if ((!resolvedNativeId || !resolvedAccountId) && wantEmail) {
-                try {
-                    const snap = await store.listAccounts({ forceRefresh: false, activeJobsByEmail: runner.getActiveJobsMap() });
-                    const found = snap.items.find((x) => x.email === wantEmail);
-                    if (!resolvedNativeId && found?.device?.primaryNativeProfileId) {
-                        resolvedNativeId = found.device.primaryNativeProfileId;
-                    }
-                    if (!resolvedAccountId && found?.id) {
-                        resolvedAccountId = found.id;
-                    }
-                } catch {
-                    // Proceed with email fallback if list lookup fails
-                }
-            }
-            try {
-                const result = await runner.runAction({
-                    email: wantEmail,
-                    accountId: resolvedAccountId,
-                    action: params?.action || 'open_browser',
-                    nativeProfileId: resolvedNativeId,
-                    profilesDir,
-                    stateDir,
-                    repoRoot: paths.repoRoot,
-                    scriptPath: paths.openAccountScriptPath,
-                    offlineEmergencyConfirm: Boolean(params?.offlineEmergencyConfirm)
-                });
-                store.invalidateCache();
-                return result;
-            } catch (err) {
-                const errBody = {};
-                if (err?.holder !== undefined) errBody.holder = err.holder;
-                if (err?.requiresEmergencyConfirm !== undefined) {
-                    errBody.requiresEmergencyConfirm = Boolean(err.requiresEmergencyConfirm);
-                }
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    err?.message || '启动账号动作失败',
-                    err?.code || 'ACCOUNT_ACTION_FAILED',
-                    Object.keys(errBody).length > 0 ? errBody : null
-                );
-            }
-        }
-
-        case 'accounts_action_status': {
-            const runner = getAccountOpsRunner();
-            return await runner.getStatus({
-                jobId: params?.jobId || null,
-                email: params?.email || null,
-                profilesDir,
-                stateDir
-            });
-        }
-
-        case 'accounts_action_stop': {
-            const store = getAccountManagerStore();
-            const runner = getAccountOpsRunner();
-            try {
-                const res = await runner.stopAction({
-                    jobId: params?.jobId || null,
-                    email: params?.email || null,
-                    nativeProfileId: params?.nativeProfileId || null,
-                    profilesDir
-                });
-                store.invalidateCache();
-                return res;
-            } catch (err) {
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    err?.message || '停止账号动作失败',
-                    err?.code || 'ACCOUNT_ACTION_STOP_FAILED'
-                );
-            }
-        }
-
-        case 'accounts_vault_config': {
-            const store = getAccountManagerStore();
-            const hasMutation = Boolean(
-                params && (
-                    params.save === true ||
-                    params.mode !== undefined ||
-                    params.serverUrl !== undefined ||
-                    params.machineToken !== undefined ||
-                    params.knockToken !== undefined ||
-                    params.tlsFingerprintSha256 !== undefined ||
-                    params.allowInsecureTls !== undefined ||
-                    params.clearMachineToken === true ||
-                    params.clearKnockToken === true
-                )
-            );
-            if (hasMutation) {
-                const requestedMode = params?.mode === 'server' || params?.mode === 'local' ? params.mode : null;
-                const currentMode = getAccountStoreMode();
-                if (requestedMode && requestedMode !== currentMode) {
-                    const envModeOverride = String(process.env.CAMOUFOX_ACCOUNT_STORE_MODE || '').trim().toLowerCase();
-                    if (envModeOverride === 'server' || envModeOverride === 'local') {
-                        throw new RpcError(
-                            409,
-                            `账号存储模式已被环境变量 CAMOUFOX_ACCOUNT_STORE_MODE=${envModeOverride} 锁定，无法通过界面切换`,
-                            'VAULT_MODE_ENV_LOCKED'
-                        );
-                    }
-                    const runner = getAccountOpsRunner();
-                    const activeJobs = runner.getActiveJobsMap();
-                    const runningLocalCount = activeJobs ? activeJobs.size : 0;
-                    const snap = await store.listAccounts({ forceRefresh: false, activeJobsByEmail: activeJobs });
-                    const activeLocalLeases = (snap?.items || []).filter((item) =>
-                        item.device?.localLeaseStatus !== undefined
-                            ? item.device.localLeaseStatus === 'active'
-                            : item.device?.leaseStatus === 'active'
-                    );
-                    if (runningLocalCount > 0 || activeLocalLeases.length > 0) {
-                        throw new RpcError(
-                            409,
-                            `当前本机仍有 ${Math.max(runningLocalCount, activeLocalLeases.length)} 个账号浏览器正在运行，请先优雅停止后再切换 local/server 模式`,
-                            'ACCOUNT_BROWSER_ALREADY_RUNNING'
-                        );
-                    }
-                }
-                saveVaultClientConfig(stateDir, {
-                    mode: params?.mode,
-                    serverUrl: params?.serverUrl,
-                    machineToken: params?.machineToken,
-                    knockToken: params?.knockToken,
-                    tlsFingerprintSha256: params?.tlsFingerprintSha256,
-                    allowInsecureTls: params?.allowInsecureTls,
-                    clearMachineToken: params?.clearMachineToken === true,
-                    clearKnockToken: params?.clearKnockToken === true
-                });
-                if (requestedMode) {
-                    state.uiPrefs = {
-                        ...(state.uiPrefs && typeof state.uiPrefs === 'object' ? state.uiPrefs : {}),
-                        accountStoreMode: requestedMode
-                    };
-                    saveState(state);
-                }
-                store.invalidateCache();
-            }
-            const safeCfg = redactVaultConfig(loadVaultClientConfig(stateDir));
-            const client = getAccountVaultClient();
-            const pendingUploads = client.listPendingUploads();
-            const out = {
-                ...safeCfg,
-                mode: getAccountStoreMode(),
-                pendingUploadsCount: pendingUploads.length,
-                pendingUploads
-            };
-            if (params?.probe === true && client.isConfigured()) {
-                try {
-                    const who = await client.whoami();
-                    out.connected = true;
-                    out.actor = who?.actor || null;
-                    out.actorType = who?.actorType || null;
-                    out.scopes = Array.isArray(who?.scopes) ? who.scopes : [];
-                } catch (err) {
-                    out.connected = false;
-                    out.probeError = redactLogLine(err?.message || '连接 Account Vault 失败');
-                }
-            }
-            return out;
-        }
-
-        case 'accounts_lease_force_release': {
-            const store = getAccountManagerStore();
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端', 'vault_not_configured');
-            }
-            const targetAccount = String(params?.accountId || params?.accountIdOrEmail || params?.email || '').trim();
-            const reason = String(params?.reason || '').trim();
-            if (!targetAccount) {
-                throw new RpcError(400, '缺少目标账号 ID 或邮箱', 'vault_invalid_input');
-            }
-            if (!reason) {
-                throw new RpcError(400, '强制释放租约必须填写操作原因', 'vault_invalid_input');
-            }
-            try {
-                const res = await client.forceReleaseLease(targetAccount, { reason });
-                store.invalidateCache();
-                return {
-                    ok: true,
-                    accountId: res?.accountId || targetAccount,
-                    fencingToken: res?.fencingToken ?? null
-                };
-            } catch (err) {
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '强制释放租约失败'),
-                    err?.code || 'vault_force_release_failed'
-                );
-            }
-        }
-
-        case 'accounts_sync_flush': {
-            const store = getAccountManagerStore();
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端', 'vault_not_configured');
-            }
-            try {
-                if (params?.resolveDirty && typeof params.resolveDirty === 'object') {
-                    let dirtyDevId;
-                    try {
-                        dirtyDevId = sanitizeDeviceIdOrThrow(params.resolveDirty.deviceId);
-                    } catch {
-                        throw new RpcError(400, '无效的离线冲突设备 ID', 'vault_invalid_input');
-                    }
-                    const decision = String(params.resolveDirty.decision || '').trim();
-                    const acctOrEmail = String(params.resolveDirty.accountIdOrEmail || '').trim();
-                    if (!dirtyDevId || !['discard', 'overwrite_server'].includes(decision)) {
-                        throw new RpcError(400, '无效的离线冲突处理参数', 'vault_invalid_input');
-                    }
-                    const devDir = path.join(profilesDir, dirtyDevId);
-                    const markerPath = path.join(devDir, '.offline-dirty.json');
-                    if (decision === 'discard') {
-                        const bundle = await client.pullDeviceBundle(dirtyDevId, { accountIdOrEmail: acctOrEmail || undefined });
-                        if (!bundle.notModified) {
-                            materializeDeviceBundle({ profilesDir, deviceId: dirtyDevId, bundle, forceOverwriteLocal: true });
-                        }
-                        try { if (fs.existsSync(markerPath)) fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
-                    } else if (decision === 'overwrite_server') {
-                        if (!acctOrEmail) {
-                            throw new RpcError(400, '覆盖服务端时必须提供 accountIdOrEmail', 'vault_invalid_input');
-                        }
-                        const leaseToken = crypto.randomBytes(24).toString('hex');
-                        const acquired = await client.acquireLease({
-                            accountIdOrEmail: acctOrEmail,
-                            deviceId: dirtyDevId,
-                            machineId: client.machineId,
-                            hostname: os.hostname(),
-                            pid: process.pid,
-                            leaseToken
-                        });
-                        try {
-                            const packed = packLocalDeviceForUpload(devDir);
-                            await client.pushDeviceBundle(dirtyDevId, {
-                                accountIdOrEmail: acquired?.accountId || acctOrEmail,
-                                profileSpec: packed.profileSpec,
-                                storageState: packed.storageState,
-                                goodStorageState: packed.goodStorageState,
-                                storageMode: 'snapshot',
-                                leaseToken: acquired?.leaseToken || leaseToken,
-                                fencingToken: acquired?.fencingToken,
-                                forceOverwrite: true,
-                                machineId: client.machineId
-                            });
-                            try { if (fs.existsSync(markerPath)) fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
-                        } finally {
-                            await client.releaseLease(acquired?.accountId || acctOrEmail, {
-                                leaseToken: acquired?.leaseToken || leaseToken,
-                                fencingToken: acquired?.fencingToken,
-                                machineId: client.machineId
-                            }).catch(() => {});
-                        }
-                    }
-                }
-
-                if (params?.resolvePendingUpload && typeof params.resolvePendingUpload === 'object') {
-                    let pendingDevId;
-                    try {
-                        pendingDevId = sanitizeDeviceIdOrThrow(params.resolvePendingUpload.deviceId);
-                    } catch {
-                        throw new RpcError(400, '无效的上传冲突设备 ID', 'vault_invalid_input');
-                    }
-                    const pendingDecision = String(params.resolvePendingUpload.decision || '').trim();
-                    await client.resolvePendingUpload(pendingDevId, {
-                        decision: pendingDecision,
-                        profilesDir
-                    });
-                }
-
-                const flushRes = await client.flushPendingUploads({ profilesDir });
-                const dirtyDevices = [];
-                try {
-                    if (profilesDir && fs.existsSync(profilesDir)) {
-                        for (const name of fs.readdirSync(profilesDir)) {
-                            if (!name || name.startsWith('.')) continue;
-                            const marker = readOfflineDirtyMarker(path.join(profilesDir, name));
-                            if (marker) {
-                                dirtyDevices.push({ deviceId: name, ...marker });
-                            }
-                        }
-                    }
-                } catch { /* ignore */ }
-                store.invalidateCache();
-                return {
-                    ...flushRes,
-                    dirtyDevices
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                const errBody = err?.holder !== undefined ? { holder: err.holder } : null;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '刷新同步队列失败'),
-                    err?.code || 'vault_sync_flush_failed',
-                    errBody
-                );
-            }
-        }
-
-        case 'account_grants_members': {
-            assertAdminEdition('account_grants_members');
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
-            }
-            try {
-                const res = await client.listCloudMembers();
-                return {
-                    ok: true,
-                    users: Array.isArray(res?.users) ? res.users : []
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '获取云端成员列表失败'),
-                    err?.code || 'account_grants_members_failed'
-                );
-            }
-        }
-
-        case 'account_grants_list': {
-            assertAdminEdition('account_grants_list');
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
-            }
-            try {
-                const res = await client.listAccountGrants({
-                    userId: params?.userId ? String(params.userId).trim() : '',
-                    accountId: params?.accountId ? String(params.accountId).trim() : '',
-                    includeRevoked: Boolean(params?.includeRevoked)
-                });
-                return {
-                    ok: true,
-                    grants: Array.isArray(res?.grants) ? res.grants : []
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '获取账号授权列表失败'),
-                    err?.code || 'account_grants_list_failed'
-                );
-            }
-        }
-
-        case 'account_grants_assign': {
-            assertAdminEdition('account_grants_assign');
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
-            }
-            try {
-                const res = await client.grantAccounts({
-                    userId: params?.userId,
-                    accountIds: params?.accountIds,
-                    perms: Array.isArray(params?.perms) && params.perms.length > 0
-                        ? params.perms
-                        : ['view', 'launch_cloud', 'reveal_credentials'],
-                    maxSessionMinutes: params?.maxSessionMinutes,
-                    expiresAt: params?.expiresAt ?? null,
-                    note: params?.note ?? null,
-                    ...(params?.allowProxyGeoMismatch !== undefined
-                        ? { allowProxyGeoMismatch: Boolean(params.allowProxyGeoMismatch) }
-                        : {})
-                });
-                return {
-                    ok: true,
-                    grants: Array.isArray(res?.grants) ? res.grants : []
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '分配账号授权失败'),
-                    err?.code || 'account_grants_assign_failed'
-                );
-            }
-        }
-
-        case 'account_grants_revoke': {
-            assertAdminEdition('account_grants_revoke');
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
-            }
-            try {
-                const res = await client.revokeAccountGrant(params?.grantId);
-                return {
-                    ok: true,
-                    revoked: res?.revoked ?? []
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '回收账号授权失败'),
-                    err?.code || 'account_grants_revoke_failed'
-                );
-            }
-        }
-
-        case 'account_grants_clear_proxy': {
-            assertAdminEdition('account_grants_clear_proxy');
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
-            }
-            const grantId = String(params?.grantId || '').trim();
-            if (!grantId) {
-                throw new RpcError(400, '缺少授权记录 ID (grantId)', 'vault_invalid_input');
-            }
-            try {
-                const res = await client.clearAccountGrantProxy(grantId);
-                return {
-                    ok: true,
-                    cleared: res?.cleared !== false,
-                    grantId
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '清除账号授权代理覆写失败'),
-                    err?.code || 'account_grants_clear_proxy_failed'
-                );
-            }
-        }
-
-        case 'account_grants_rotate_proxy': {
-            assertAdminEdition('account_grants_rotate_proxy');
-            const client = getAccountVaultClient();
-            if (!client.isConfigured()) {
-                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
-            }
-            const grantId = String(params?.grantId || '').trim();
-            if (!grantId) {
-                throw new RpcError(400, '缺少授权记录 ID (grantId)', 'vault_invalid_input');
-            }
-            try {
-                const res = await client.rotateAccountGrantProxy(grantId);
-                return {
-                    ok: true,
-                    grantId,
-                    ...(res && typeof res === 'object' ? res : {})
-                };
-            } catch (err) {
-                if (err instanceof RpcError) throw err;
-                throw new RpcError(
-                    typeof err?.status === 'number' ? err.status : 500,
-                    redactLogLine(err?.message || '轮换账号授权代理 IP 失败'),
-                    err?.code || 'account_grants_rotate_proxy_failed'
-                );
-            }
-        }
+        // Pluginized RPCs: accounts_* & account_grants_* registered via extensions/account-vault/bridge-plugin.mjs
 
         case 'bookmarks_list':
             return { sets: state.bookmarks };
@@ -29484,6 +29127,13 @@ export const __serverTestHooks = {
     captureProfilePageDiagnostic,
     CLIENT_EDITION_ALLOWED_RPC_METHODS,
     ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS,
+    bridgeRuntimeContext,
+    bridgeRpcRegistry,
+    buildHudPayload,
+    resolveBridgeExtensionConfig,
+    resolveBridgePluginCandidates,
+    loadBridgePluginById,
+    bootstrapBridgePlugins,
     INTERNAL_VAULT_RPC_METHODS,
     ephemeralVaultSessions,
     VAULT_ANTI_DETECT_BASE_PREFS,

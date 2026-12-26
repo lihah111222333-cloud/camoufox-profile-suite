@@ -1,9 +1,45 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function loadCloudBrowserRuntimeModule() {
+    const candidates = [
+        path.resolve(__dirname, 'core', 'cloud-browser-runtime.mjs'),
+        path.resolve(process.cwd(), 'ops', 'cloud-server', 'core', 'cloud-browser-runtime.mjs'),
+        path.resolve(process.cwd(), 'cloud-server', 'core', 'cloud-browser-runtime.mjs')
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return import(pathToFileURL(candidate).href);
+        }
+    }
+    throw new Error(`Unable to locate core/cloud-browser-runtime.mjs from ${__dirname}`);
+}
+
+const _cloudBrowserRuntime = await loadCloudBrowserRuntimeModule();
+
+export const {
+    allocateDisplaySlot,
+    buildLockedOpenboxMenuXml,
+    buildLockedOpenboxRcXml,
+    buildXvncArgs,
+    connectRfbEndpoint,
+    createCloudBrowserRuntime,
+    createLocalStreamNodeAdapter,
+    createOpenboxConfig,
+    isProcessAlive,
+    isTcpPortFree,
+    startXvncAndOpenbox,
+    stopXvncAndOpenbox,
+    terminateChildProcess,
+    waitForEndpointOpen
+} = _cloudBrowserRuntime;
 
 const DEFAULT_DISPLAY_START = 40;
 const DEFAULT_DISPLAY_END = 199;
@@ -11,261 +47,10 @@ const DEFAULT_REAPER_INTERVAL_MS = 15_000;
 const DEFAULT_IDLE_TIMEOUT_MS = Number(process.env.CLOUD_IDLE_TIMEOUT_MS) || 10 * 60 * 1000;
 const DEFAULT_NEVER_CONNECTED_TIMEOUT_MS = Number(process.env.CLOUD_NEVER_CONNECTED_TIMEOUT_MS) || 2 * 60 * 1000;
 const DEFAULT_STARTUP_GRACE_MS = 20_000;
-const DEFAULT_CONNECT_ATTEMPT_TIMEOUT_MS = 1000;
 const DEFAULT_TERMINATE_TIMEOUT_MS = 1500;
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const LAUNCH_RPC_TIMEOUT_MS = 60_000;
 const DEAD_BROWSER_CHECK_THRESHOLD = 2;
-
-export function waitForEndpointOpen(target, timeoutMs = 8000, attemptTimeoutMs = DEFAULT_CONNECT_ATTEMPT_TIMEOUT_MS) {
-    const deadline = Date.now() + timeoutMs;
-    const isUnix = typeof target === 'string' || Boolean(target && target.path);
-    const connectOpts = typeof target === 'string'
-        ? { path: target }
-        : (target && target.path ? { path: target.path } : { host: target.host, port: target.port });
-    const label = isUnix ? connectOpts.path : `${connectOpts.host}:${connectOpts.port}`;
-
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        let retryTimer = null;
-
-        const finish = (err) => {
-            if (settled) return;
-            settled = true;
-            if (retryTimer) {
-                clearTimeout(retryTimer);
-                retryTimer = null;
-            }
-            if (err) reject(err);
-            else resolve(true);
-        };
-
-        const scheduleRetry = () => {
-            if (settled) return;
-            if (Date.now() >= deadline) {
-                finish(new Error(`Timed out waiting for ${label}`));
-                return;
-            }
-            const remaining = Math.max(10, Math.min(120, deadline - Date.now()));
-            retryTimer = setTimeout(tryConnect, remaining);
-        };
-
-        const tryConnect = () => {
-            if (settled) return;
-            if (isUnix && !fs.existsSync(connectOpts.path)) {
-                scheduleRetry();
-                return;
-            }
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) {
-                finish(new Error(`Timed out waiting for ${label}`));
-                return;
-            }
-            let doneAttempt = false;
-            const sock = net.createConnection(connectOpts);
-            const perAttemptTimeout = Math.max(50, Math.min(attemptTimeoutMs, remaining));
-            sock.setTimeout(perAttemptTimeout);
-
-            const failAttempt = () => {
-                if (doneAttempt) return;
-                doneAttempt = true;
-                sock.destroy();
-                scheduleRetry();
-            };
-
-            sock.once('connect', () => {
-                if (doneAttempt) return;
-                doneAttempt = true;
-                sock.setTimeout(0);
-                sock.destroy();
-                finish(null);
-            });
-            sock.once('timeout', failAttempt);
-            sock.once('error', failAttempt);
-        };
-
-        tryConnect();
-    });
-}
-
-export function isTcpPortFree(port) {
-    return new Promise((resolve) => {
-        const srv = net.createServer();
-        srv.once('error', () => resolve(false));
-        srv.once('listening', () => srv.close(() => resolve(true)));
-        srv.listen(port, '127.0.0.1');
-    });
-}
-
-export async function allocateDisplaySlot(
-    usedDisplays,
-    {
-        startNum = DEFAULT_DISPLAY_START,
-        endNum = DEFAULT_DISPLAY_END,
-        useUnixSocket = process.platform === 'linux',
-        checkPortFree = isTcpPortFree,
-        pathExists = fs.existsSync
-    } = {}
-) {
-    for (let n = startNum; n <= endNum; n++) {
-        if (usedDisplays.has(n)) continue;
-        // Reserve synchronously BEFORE any await to prevent TOCTOU across concurrent callers
-        usedDisplays.add(n);
-        try {
-            const xLock = `/tmp/.X${n}-lock`;
-            const xSock = `/tmp/.X11-unix/X${n}`;
-            if (pathExists(xLock) || pathExists(xSock)) {
-                usedDisplays.delete(n);
-                continue;
-            }
-            if (useUnixSocket) {
-                return { displayNum: n, display: `:${n}`, rfbPort: null };
-            }
-            const rfbPort = 5900 + n;
-            const free = await checkPortFree(rfbPort);
-            if (free) {
-                return { displayNum: n, display: `:${n}`, rfbPort };
-            }
-            usedDisplays.delete(n);
-        } catch (err) {
-            usedDisplays.delete(n);
-            throw err;
-        }
-    }
-    throw new Error(`没有空闲的云端显示槽位（DISPLAY ${startNum}-${endNum} 已满）`);
-}
-
-export function isProcessAlive(proc) {
-    return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
-}
-
-export async function terminateChildProcess(proc, timeoutMs = DEFAULT_TERMINATE_TIMEOUT_MS) {
-    if (!proc) return { exited: true, forced: false };
-    if (!isProcessAlive(proc)) return { exited: true, forced: false };
-
-    return new Promise((resolve) => {
-        let settled = false;
-        let forced = false;
-        let timer = null;
-        let killGraceTimer = null;
-
-        const done = (result) => {
-            if (settled) return;
-            settled = true;
-            if (timer) clearTimeout(timer);
-            if (killGraceTimer) clearTimeout(killGraceTimer);
-            proc.removeListener?.('exit', onExit);
-            proc.removeListener?.('close', onExit);
-            resolve(result);
-        };
-
-        const onExit = () => done({ exited: true, forced });
-        proc.once?.('exit', onExit);
-        proc.once?.('close', onExit);
-
-        try {
-            proc.kill('SIGTERM');
-        } catch {
-            done({ exited: true, forced: false });
-            return;
-        }
-
-        if (!isProcessAlive(proc)) {
-            done({ exited: true, forced: false });
-            return;
-        }
-
-        timer = setTimeout(() => {
-            if (!isProcessAlive(proc)) {
-                done({ exited: true, forced: false });
-                return;
-            }
-            forced = true;
-            try {
-                proc.kill('SIGKILL');
-            } catch {
-                done({ exited: true, forced: true });
-                return;
-            }
-            if (!isProcessAlive(proc)) {
-                done({ exited: true, forced: true });
-                return;
-            }
-            killGraceTimer = setTimeout(() => {
-                done({ exited: !isProcessAlive(proc), forced: true });
-            }, 300);
-        }, Math.max(10, timeoutMs));
-    });
-}
-
-export function buildLockedOpenboxMenuXml() {
-    return `<?xml version="1.0" encoding="UTF-8"?>
-<openbox_menu xmlns="http://openbox.org/3.4/menu">
-  <menu id="root-menu" label="Empty">
-  </menu>
-</openbox_menu>
-`;
-}
-
-export function buildLockedOpenboxRcXml(menuPath) {
-    const escapedMenuPath = String(menuPath)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-
-    return `<?xml version="1.0" encoding="UTF-8"?>
-<openbox_config xmlns="http://openbox.org/3.4/rc">
-  <desktops>
-    <number>1</number>
-    <firstdesk>1</firstdesk>
-  </desktops>
-  <keyboard></keyboard>
-  <mouse>
-    <context name="Frame">
-      <mousebind button="Left" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-    </context>
-    <context name="Client">
-      <mousebind button="Left" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-      <mousebind button="Middle" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-      <mousebind button="Right" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-    </context>
-    <context name="Root">
-    </context>
-  </mouse>
-  <menu>
-    <file>${escapedMenuPath}</file>
-  </menu>
-  <applications>
-    <application class="*">
-      <decor>no</decor>
-      <maximized>yes</maximized>
-      <focus>yes</focus>
-    </application>
-  </applications>
-</openbox_config>
-`;
-}
-
-export function createOpenboxConfig(dir) {
-    const menuPath = path.join(dir, 'openbox-menu.xml');
-    const rcPath = path.join(dir, 'openbox-rc.xml');
-    fs.writeFileSync(menuPath, buildLockedOpenboxMenuXml(), { mode: 0o600 });
-    fs.writeFileSync(rcPath, buildLockedOpenboxRcXml(menuPath), { mode: 0o600 });
-    return { rcPath, menuPath };
-}
 
 function createAbortError(message, status = 409, code = 'session_cancelled') {
     const err = new Error(message);
@@ -616,27 +401,15 @@ export function createCloudStreamManager({
 
                 // Xvnc listens strictly on a per-session 0600 Unix domain socket (default on Linux)
                 // or 127.0.0.1 TCP fallback when useUnixSocket === false.
-                const xvncArgs = [
-                    slot.display,
-                    '-geometry', `${safeW}x${safeH}`,
-                    '-depth', '24',
-                    ...(useUnixSocket
-                        ? [
-                            '-rfbunixpath', rfbUnixPath,
-                            '-rfbunixmode', '0600',
-                            '-nolisten', 'tcp',
-                            '-rfbport', '-1'
-                        ]
-                        : [
-                            '-rfbport', String(slot.rfbPort),
-                            '-localhost', 'yes'
-                        ]),
-                    '-SecurityTypes', 'None',
-                    '-AlwaysShared',
-                    '-AcceptCutText=1',
-                    '-SendCutText=1',
-                    '-dpi', '96'
-                ];
+                const xvncArgs = buildXvncArgs({
+                    display: slot.display,
+                    width: safeW,
+                    height: safeH,
+                    useUnixSocket,
+                    rfbUnixPath,
+                    rfbPort: slot.rfbPort,
+                    allowClipboard: true
+                });
 
                 xvncProc = spawnImpl('Xvnc', xvncArgs, {
                     stdio: ['ignore', 'ignore', 'pipe']

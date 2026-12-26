@@ -6,12 +6,12 @@
  *   sms.release(lease, { ok }) -> Promise<void>
  *
  * 支持两种仓库已有后端：
- *   1. edge：复用 desktop/edge-client.mjs（netd-edge / phone-edge SIM 号码池）
+ *   1. edge：复用 fingerprint/src/transport/edge-client.mjs（netd-edge / phone-edge SIM 号码池）
  *   2. sms-verification：复用 src/providers/sms-provider.js（SMS Verification API）
  */
 
 import { COUNTRY_MATRIX } from './env-matrix.js';
-import { createEdgeClient, extractVerificationCode } from '../../fingerprint/desktop/edge-client.mjs';
+import { createEdgeClient, extractVerificationCode } from '../../fingerprint/src/transport/edge-client.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

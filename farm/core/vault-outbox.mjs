@@ -201,7 +201,7 @@ async function resolveVaultClientIfServerMode({ stateDir = null, vaultClient = n
         return { client: null, serverMode: false };
     }
     if (!vaultClientModPromise) {
-        vaultClientModPromise = import('../../fingerprint/desktop/account-vault-client.mjs');
+        vaultClientModPromise = import('../../fingerprint/src/transport/account-vault-client.mjs');
     }
     const mod = await vaultClientModPromise;
     const factory = mod.createAccountVaultClient || mod.createVaultClient;

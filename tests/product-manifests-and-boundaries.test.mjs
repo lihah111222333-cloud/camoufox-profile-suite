@@ -297,7 +297,7 @@ test('P0.3a: validateProductManifest & validateAllProducts reject malformed or p
 // 3. P0.3b: Dependency Boundary Guard & Baseline
 // ============================================================================
 
-test('P0.3b: dep-boundary-guard passes on real repository with baseline and flags debt in --strict mode', () => {
+test('P0.3b: dep-boundary-guard passes on real repository with zero baseline debt and clean --strict mode', () => {
     const baselineReport = evaluateDepBoundaries({
         repoRoot: REPO_ROOT,
         baselinePath: path.join(REPO_ROOT, DEFAULT_BASELINE_REL_PATH),
@@ -311,33 +311,36 @@ test('P0.3b: dep-boundary-guard passes on real repository with baseline and flag
     assert.equal(baselineReport.newViolations.length, 0);
     assert.equal(baselineReport.baselineLoaded, true);
     assert.ok(baselineReport.scannedFiles > 20, 'should scan core, shared, and cloud-server files');
-    assert.ok(baselineReport.baselinedViolations.length >= 4, 'baseline should cover existing recorded debt');
+    assert.equal(
+        baselineReport.baselinedViolations.length,
+        0,
+        `Phase 1 cleared all legacy debt; unexpected baselined entries: ${JSON.stringify(baselineReport.baselinedViolations)}`
+    );
     assert.equal(
         baselineReport.staleBaselineKeys.length,
         0,
         `Baseline has stale entries: ${baselineReport.staleBaselineKeys.join(', ')}`
     );
 
-    // Strict mode must fail while recorded Phase 0 debt exists
+    // Strict mode must also pass cleanly with 0 architectural boundary violations
     const strictReport = evaluateDepBoundaries({ repoRoot: REPO_ROOT, strict: true });
-    assert.equal(strictReport.ok, false);
-    assert.equal(strictReport.newViolations.length, baselineReport.totalViolations);
-    assert.ok(
-        strictReport.violations.some((v) => v.rule === RULES.SHARED_NO_BIZ_FILE && v.file === 'fingerprint/shared/antigravity-eligibility.mjs')
+    assert.equal(
+        strictReport.ok,
+        true,
+        `Expected --strict mode to pass with 0 violations, got: ${JSON.stringify(strictReport.violations, null, 2)}`
     );
-    assert.ok(
-        strictReport.violations.some((v) => v.rule === RULES.CORE_NO_BIZ_REF && v.file === 'ops/cloud-server/vault-stream-runner.mjs')
-    );
+    assert.equal(strictReport.totalViolations, 0);
 
-    // CLI invocation with --json exits 0 under default baseline
+    // CLI invocation with --json and --strict exits 0
     const cliOut = execFileSync(
         process.execPath,
-        [path.join(REPO_ROOT, 'ops', 'scripts', 'dep-boundary-guard.mjs'), '--json'],
+        [path.join(REPO_ROOT, 'ops', 'scripts', 'dep-boundary-guard.mjs'), '--strict', '--json'],
         { cwd: REPO_ROOT, encoding: 'utf8' }
     );
     const parsed = JSON.parse(cliOut);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.newViolations.length, 0);
+    assert.equal(parsed.totalViolations, 0);
 });
 
 test('P0.3b: dep-boundary-guard blocks injected violations in isolated temp repo (shared->extensions, cloud->farm, extA->extB, shared biz file)', (t) => {

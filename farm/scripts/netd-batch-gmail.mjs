@@ -31,7 +31,7 @@ import {
     createEdgeClient,
     extractVerificationCode,
     normalizeTunnelEgress
-} from '../../fingerprint/desktop/edge-client.mjs';
+} from '../../fingerprint/src/transport/edge-client.mjs';
 import { TunnelPool } from '../../ops/scripts/tunnel-pool.mjs';
 import { createJournal } from '../../ops/scripts/tunnel-journal.mjs';
 import {

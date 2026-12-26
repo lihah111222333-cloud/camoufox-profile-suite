@@ -179,6 +179,8 @@ export const CAMERA_INJECT_SOURCE_DIR = 'camera/inject';
 export const CAMERA_INJECT_CANONICAL_DIR = 'shared/camera-inject';
 export const CAMERA_INJECT_MODULE_RE = /\.mjs$/i;
 export const CAMERA_INJECT_STORE_FILE = 'sources.json';
+export const CLOUD_BUNDLED_EXTENSIONS = Object.freeze(['google-antigravity', 'account-vault']);
+export const CLOUD_EXTENSIONS_CANONICAL_DIR = 'shared/extensions';
 
 /**
  * 收集发布清单：每条 { src, dst }，src 是仓库内真实可读路径，dst 是 tarball 内路径。
@@ -209,6 +211,11 @@ export function collectReleaseEntries(repoRoot = DEFAULT_REPO_ROOT) {
                 add(`desktop/${ent.name}`);
             }
         }
+        for (const rel of walkAllowlistedFiles(repoRoot, 'desktop/core', {
+            _realRepoRoot: realRepoRoot
+        })) {
+            add(rel);
+        }
         for (const rel of walkAllowlistedFiles(repoRoot, 'desktop/vendor/extensions', {
             _realRepoRoot: realRepoRoot
         })) {
@@ -222,12 +229,32 @@ export function collectReleaseEntries(repoRoot = DEFAULT_REPO_ROOT) {
         }
     }
 
-    // 3. src/ and shared/ (safely dereferences 1+3 intra-repo symlinks like src/camoufox -> ../fingerprint/src/camoufox)
+    // 3. src/ and shared/ (safely dereferences 1+3 intra-repo symlinks like src/camoufox -> ../fingerprint/src/camoufox
+    //    and src/transport -> ../fingerprint/src/transport, plus shared/contracts/)
     for (const rel of walkAllowlistedFiles(repoRoot, 'src', { _realRepoRoot: realRepoRoot })) {
         add(rel);
     }
+    for (const rel of walkAllowlistedFiles(repoRoot, 'fingerprint/src/transport', { _realRepoRoot: realRepoRoot })) {
+        const suffix = rel.slice('fingerprint/src/transport/'.length);
+        if (suffix) add(rel, `src/transport/${suffix}`);
+    }
     for (const rel of walkAllowlistedFiles(repoRoot, 'shared', { _realRepoRoot: realRepoRoot })) {
         add(rel);
+    }
+    for (const rel of walkAllowlistedFiles(repoRoot, 'fingerprint/shared/contracts', { _realRepoRoot: realRepoRoot })) {
+        const suffix = rel.slice('fingerprint/shared/contracts/'.length);
+        if (suffix) add(rel, `shared/contracts/${suffix}`);
+    }
+
+    // 3.4 Bundled extensions for Studio/Gateway parity: map extensions/{google-antigravity,account-vault}/**
+    //     into shared/extensions/** so existing updater.mjs ALLOWED_PREFIXES ('shared/') accepts them cleanly.
+    for (const extId of CLOUD_BUNDLED_EXTENSIONS) {
+        const extRelDir = `extensions/${extId}`;
+        for (const rel of walkAllowlistedFiles(repoRoot, extRelDir, { _realRepoRoot: realRepoRoot })) {
+            const suffix = rel.slice(extRelDir.length + 1);
+            if (!suffix) continue;
+            add(rel, `${CLOUD_EXTENSIONS_CANONICAL_DIR}/${extId}/${suffix}`);
+        }
     }
 
     // 3.5 摄像头注入模块：camera/inject/*.mjs → shared/camera-inject/*.mjs（只搬 .mjs，绝不带 sources.json）
@@ -367,6 +394,7 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
             'cloud-server/',
             'desktop/',
             'src/camoufox/',
+            'src/transport/',
             'src/utils/',
             'shared/',
             'scripts/'

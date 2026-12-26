@@ -19,7 +19,7 @@ import {
     probeAndEnsureAntigravityEligibility,
     proxiedCurlRequest,
     selectManagedOnboardTier
-} from '../fingerprint/shared/antigravity-eligibility.mjs';
+} from '../extensions/google-antigravity/antigravity-eligibility.mjs';
 import * as farmOauth from '../farm/core/antigravity-oauth.mjs';
 import { startLocalProxyRelay } from '../fingerprint/desktop/proxy-relay.mjs';
 import { generateKekRing } from '../ops/cloud-server/account-vault-crypto.mjs';

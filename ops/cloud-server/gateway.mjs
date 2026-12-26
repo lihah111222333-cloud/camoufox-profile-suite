@@ -86,25 +86,148 @@ const {
     readSyncStreamHeader
 } = await loadZstdStreamSyncModule();
 
-async function loadAntigravityEligibilityModule() {
-    const candidates = [
-        path.resolve(__dirname, '..', 'shared', 'antigravity-eligibility.mjs'),
-        path.resolve(__dirname, '..', '..', 'shared', 'antigravity-eligibility.mjs'),
-        path.resolve(__dirname, '..', '..', 'fingerprint', 'shared', 'antigravity-eligibility.mjs')
-    ];
-    for (const candidate of candidates) {
-        if (fs.existsSync(candidate)) {
-            return import(pathToFileURL(candidate).href);
-        }
-    }
-    throw new Error(`Unable to locate shared/antigravity-eligibility.mjs from ${__dirname}`);
+const DEFAULT_PLUGIN_DIR_NAME = 'extensions';
+
+function parseDisabledExtensionsSet(explicitDisabled = undefined) {
+    const raw = explicitDisabled !== undefined && explicitDisabled !== null
+        ? (Array.isArray(explicitDisabled) ? explicitDisabled.join(',') : String(explicitDisabled))
+        : String(process.env.CAMOUFOX_DISABLED_EXTENSIONS || '');
+    return new Set(
+        raw
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+    );
 }
 
-const {
-    normalizeProxyForCurl,
-    probeAndEnsureAntigravityEligibility,
-    redactAntigravitySecrets
-} = await loadAntigravityEligibilityModule();
+function fallbackRedactSecrets(input) {
+    return String(input || '')
+        .replace(/((?:socks5h?|socks4a?|https?):\/\/)([^/\s@"'<>]+)@/gi, '$1[REDACTED]@')
+        .replace(/1\/\/[A-Za-z0-9_\-]+/g, '1//<rt>')
+        .replace(/ya29\.[A-Za-z0-9_\-.]+/g, 'ya29.<at>')
+        .replace(/GOCSPX-[A-Za-z0-9_\-]+/g, 'GOCSPX-<secret>')
+        .replace(/[A-Z2-7]{32,}/g, '<b32>');
+}
+
+function fallbackNormalizeProxyForCurl(rawProxy, { requireProxy = false } = {}) {
+    if (rawProxy && typeof rawProxy === 'object' && !Array.isArray(rawProxy)) {
+        const rawType = String(rawProxy.type || rawProxy.kind || '').trim().toLowerCase();
+        if (rawType === 'wireguard') {
+            const err = new Error('当前节点不支持 WireGuard 代理配置，已阻断物理出口直连');
+            err.status = 422;
+            err.statusCode = 422;
+            err.code = 'vault_wireguard_unsupported';
+            throw err;
+        }
+        if (typeof rawProxy.server === 'string' && rawProxy.server.trim()) {
+            return fallbackNormalizeProxyForCurl(rawProxy.server.trim(), { requireProxy });
+        }
+        const host = typeof rawProxy.host === 'string' ? rawProxy.host.trim().replace(/^\[|\]$/g, '') : '';
+        const port = Number(rawProxy.port);
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+            const err = new Error('账号代理主机或端口格式无效，已阻断物理出口直连');
+            err.status = 400;
+            err.statusCode = 400;
+            err.code = 'vault_proxy_invalid';
+            throw err;
+        }
+        const scheme = (rawType === 'socks5' || rawType === 'socks5h' || !rawType)
+            ? 'socks5h'
+            : (rawType === 'socks4' || rawType === 'socks4a' ? 'socks4a' : rawType);
+        const bracketed = host.includes(':') ? `[${host}]` : host;
+        const hasUser = rawProxy.username !== undefined && rawProxy.username !== null && String(rawProxy.username) !== '';
+        const hasPass = rawProxy.password !== undefined && rawProxy.password !== null && String(rawProxy.password) !== '';
+        const authPart = (hasUser || hasPass)
+            ? `${encodeURIComponent(String(rawProxy.username ?? ''))}:${encodeURIComponent(String(rawProxy.password ?? ''))}@`
+            : '';
+        return `${scheme}://${authPart}${bracketed}:${port}`;
+    }
+    const trimmed = typeof rawProxy === 'string' ? rawProxy.trim() : '';
+    if (!trimmed) {
+        if (requireProxy) {
+            const err = new Error('禁止无代理直连物理出口：该账号未绑定可用代理或代理未就绪');
+            err.status = 409;
+            err.statusCode = 409;
+            err.code = 'vault_proxy_required';
+            throw err;
+        }
+        return '';
+    }
+    if (/^socks5:\/\//i.test(trimmed)) return trimmed.replace(/^socks5:\/\//i, 'socks5h://');
+    if (/^socks4:\/\//i.test(trimmed)) return trimmed.replace(/^socks4:\/\//i, 'socks4a://');
+    return trimmed;
+}
+
+function resolveDefaultCloudPluginRoots() {
+    const envDirsRaw = String(process.env.CAMOUFOX_CLOUD_PLUGIN_DIRS || '').trim();
+    if (envDirsRaw) {
+        return envDirsRaw
+            .split(path.delimiter)
+            .flatMap((part) => part.split(','))
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((p) => path.resolve(p));
+    }
+    const dirName = String(process.env.CAMOUFOX_PLUGIN_ROOT_DIR || DEFAULT_PLUGIN_DIR_NAME).trim() || DEFAULT_PLUGIN_DIR_NAME;
+    const sharedCandidates = [
+        path.resolve(__dirname, '..', 'shared'),
+        path.resolve(__dirname, '..', '..', 'shared'),
+        path.resolve(__dirname, '..', '..', 'fingerprint', 'shared')
+    ];
+    const parents = [
+        path.resolve(__dirname, '..'),
+        path.resolve(__dirname, '..', '..'),
+        ...sharedCandidates
+    ];
+    const roots = [];
+    const seen = new Set();
+    for (const base of parents) {
+        const candidate = path.join(base, dirName);
+        if (!seen.has(candidate)) {
+            seen.add(candidate);
+            roots.push(candidate);
+        }
+    }
+    return roots;
+}
+
+async function discoverCloudPluginsFromRoots(roots, { disabledSet = new Set() } = {}) {
+    const loaded = [];
+    const seenIds = new Set();
+    for (const root of roots) {
+        if (!root || !fs.existsSync(root)) continue;
+        let entries;
+        try {
+            entries = fs.readdirSync(root, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const ent of entries) {
+            if (!ent.isDirectory()) continue;
+            const dirId = ent.name.toLowerCase();
+            if (disabledSet.has(dirId)) continue;
+            const entryFile = path.join(root, ent.name, 'cloud-plugin.mjs');
+            if (!fs.existsSync(entryFile)) continue;
+            try {
+                const mod = await import(pathToFileURL(entryFile).href);
+                const plugin = mod?.cloudPlugin
+                    || mod?.default
+                    || (typeof mod?.createCloudPlugin === 'function' ? mod.createCloudPlugin() : null);
+                if (!plugin || typeof plugin !== 'object' || !plugin.id) continue;
+                const pid = String(plugin.id).trim().toLowerCase();
+                if (!pid || disabledSet.has(pid) || seenIds.has(pid)) continue;
+                seenIds.add(pid);
+                loaded.push(plugin);
+            } catch {
+                // Optional plugin load failure degrades silently without blocking gateway startup
+            }
+        }
+    }
+    return loaded;
+}
+
+const DEFAULT_DISCOVERED_CLOUD_PLUGINS = await discoverCloudPluginsFromRoots(resolveDefaultCloudPluginRoots());
 
 const LISTEN_HOST = process.env.CLOUD_HOST || '0.0.0.0';
 const LISTEN_PORT = Number(process.env.CLOUD_PORT || 8443);
@@ -1131,7 +1254,11 @@ export function createCloudGateway({
     executionPolicy = undefined,
     productId = undefined,
     tenantId = undefined,
-    allowRawSecretReveal = undefined
+    allowRawSecretReveal = undefined,
+    cloudPlugins = null,
+    pluginDirs = null,
+    disabledExtensions = undefined,
+    tunnelsRegistryPath = undefined
 } = {}) {
     const gatewayExecutionPolicy = resolveGatewayExecutionPolicy(executionPolicy);
     const gatewayProductId = resolveGatewayProductId(productId);
@@ -1140,6 +1267,108 @@ export function createCloudGateway({
         allowRawSecretReveal,
         gatewayExecutionPolicy
     );
+    const gatewayCloudMode = gatewayExecutionPolicy === 'cloud_only' ? 'public_baas' : 'internal_knock';
+    const disabledExtensionSet = parseDisabledExtensionsSet(disabledExtensions);
+    const loadedPluginsMap = new Map();
+    const pluginCapabilities = new Map();
+    const pluginRoutes = [];
+
+    const pluginRouter = {
+        add(method, pathOrRegex, handler, meta = {}) {
+            const cleanMethod = String(method || 'GET').trim().toUpperCase();
+            if (typeof handler !== 'function') return;
+            pluginRoutes.push({
+                method: cleanMethod,
+                pathOrRegex,
+                handler,
+                pluginId: meta.pluginId || null,
+                mountPrefix: meta.mountPrefix || null,
+                requireAuth: meta.requireAuth === true
+            });
+        }
+    };
+
+    const pluginCtx = {
+        productId: gatewayProductId,
+        tenantId: gatewayTenantId,
+        executionPolicy: gatewayExecutionPolicy,
+        cloudMode: gatewayCloudMode,
+        sendJson,
+        registerCapability(name, impl) {
+            const key = String(name || '').trim();
+            if (key && impl !== undefined && impl !== null) {
+                pluginCapabilities.set(key, impl);
+            }
+        },
+        getCapability(name) {
+            return pluginCapabilities.get(String(name || '').trim()) || null;
+        }
+    };
+
+    function registerCloudPlugin(plugin) {
+        if (!plugin || typeof plugin !== 'object' || !plugin.id) return false;
+        const pid = String(plugin.id).trim();
+        const pidLower = pid.toLowerCase();
+        if (!pid || disabledExtensionSet.has(pidLower) || loadedPluginsMap.has(pidLower)) {
+            return false;
+        }
+        if (Array.isArray(plugin.allowedModes) && plugin.allowedModes.length > 0) {
+            if (!plugin.allowedModes.includes(gatewayCloudMode)) {
+                return false;
+            }
+        }
+        loadedPluginsMap.set(pidLower, plugin);
+        if (plugin.capabilities && typeof plugin.capabilities === 'object') {
+            for (const [capName, capImpl] of Object.entries(plugin.capabilities)) {
+                pluginCtx.registerCapability(capName, capImpl);
+            }
+        }
+        if (typeof plugin.register === 'function') {
+            const scopedRouter = {
+                add(method, pathOrRegex, handler, meta = {}) {
+                    pluginRouter.add(method, pathOrRegex, handler, {
+                        ...meta,
+                        pluginId: pid,
+                        mountPrefix: plugin.mountPrefix || null
+                    });
+                }
+            };
+            plugin.register(pluginCtx, scopedRouter);
+        }
+        return true;
+    }
+
+    let customPluginsInitPromise = null;
+    if (Array.isArray(cloudPlugins)) {
+        for (const p of cloudPlugins) {
+            registerCloudPlugin(p);
+        }
+    } else if (Array.isArray(pluginDirs)) {
+        if (pluginDirs.length > 0) {
+            customPluginsInitPromise = discoverCloudPluginsFromRoots(
+                pluginDirs.map((d) => path.resolve(String(d))),
+                { disabledSet: disabledExtensionSet }
+            ).then((plugins) => {
+                for (const p of plugins) registerCloudPlugin(p);
+            }).catch(() => {});
+        }
+    } else {
+        for (const p of DEFAULT_DISCOVERED_CLOUD_PLUGINS) {
+            registerCloudPlugin(p);
+        }
+    }
+
+    async function ensureCloudPluginsReady() {
+        if (customPluginsInitPromise) {
+            await customPluginsInitPromise;
+            customPluginsInitPromise = null;
+        }
+    }
+
+    function getAntigravityCapability() {
+        return pluginCapabilities.get('antigravityEligibility') || null;
+    }
+
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
@@ -1423,7 +1652,7 @@ export function createCloudGateway({
         const status = Number.isInteger(err?.statusCode)
             ? err.statusCode
             : (Number.isInteger(err?.status) ? err.status : 500);
-        const isServerErr = status >= 500 && status !== 503;
+        const isServerErr = status >= 500 && status !== 501 && status !== 503;
         const payload = {
             error: isServerErr ? 'Account Vault 内部错误' : String(err?.message || '请求失败'),
             code: isServerErr ? 'vault_internal_error' : (err?.code || null)
@@ -2154,14 +2383,17 @@ export function createCloudGateway({
     let isClosingGateway = false;
 
     function readGatewayTunnelsGroupsReadOnly() {
+        const explicitPath = typeof tunnelsRegistryPath === 'string' ? tunnelsRegistryPath.trim() : '';
+        const envRegistryPath = typeof process.env.CAMOUFOX_TUNNEL_REGISTRY_PATH === 'string'
+            ? process.env.CAMOUFOX_TUNNEL_REGISTRY_PATH.trim()
+            : '';
         const envTunnelsJson = typeof process.env.CAMOUFOX_TUNNELS_JSON === 'string'
             ? process.env.CAMOUFOX_TUNNELS_JSON.trim()
             : '';
         const candidates = [
-            envTunnelsJson || null,
-            process.env.CAMOUFOX_FARM_STATE_DIR ? path.join(process.env.CAMOUFOX_FARM_STATE_DIR, 'tunnels.json') : null,
-            path.resolve(__dirname, '../../farm/state/tunnels.json'),
-            '/root/camoufox-profile-suite/farm/state/tunnels.json'
+            explicitPath || null,
+            envRegistryPath || null,
+            envTunnelsJson || null
         ].filter(Boolean);
         for (const fp of candidates) {
             try {
@@ -2278,6 +2510,30 @@ export function createCloudGateway({
         ip = null,
         trigger = 'manual'
     }) {
+        await ensureCloudPluginsReady();
+        const agCap = getAntigravityCapability();
+        const redactAgSecrets = typeof agCap?.redactAntigravitySecrets === 'function'
+            ? agCap.redactAntigravitySecrets
+            : fallbackRedactSecrets;
+        const normalizeAgProxy = typeof agCap?.normalizeProxyForCurl === 'function'
+            ? agCap.normalizeProxyForCurl
+            : fallbackNormalizeProxyForCurl;
+        const probeFn = typeof probeAntigravityImpl === 'function'
+            ? probeAntigravityImpl
+            : (typeof agCap?.probeAndEnsureAntigravityEligibility === 'function'
+                ? agCap.probeAndEnsureAntigravityEligibility
+                : null);
+
+        if (!probeFn) {
+            throw Object.assign(
+                new Error('Antigravity 扩展插件未启用或已裁剪，无法执行资格在线核验'),
+                {
+                    status: 501,
+                    statusCode: 501,
+                    code: 'antigravity_plugin_disabled'
+                }
+            );
+        }
         if (typeof vaultStore?.getAntigravityRefreshContext !== 'function') {
             throw Object.assign(new Error('Account Vault 反重力资格复核接口未就绪'), {
                 status: 503,
@@ -2324,7 +2580,7 @@ export function createCloudGateway({
                             ) {
                                 throw Object.assign(
                                     new Error(
-                                        redactAntigravitySecrets(
+                                        redactAgSecrets(
                                             probeErr?.message || '自定义代理连通性探测失败，已触发断流保护（阻断物理出口直连）'
                                         )
                                     ),
@@ -2339,7 +2595,7 @@ export function createCloudGateway({
                             if (rawProbe.ok === false) {
                                 throw Object.assign(
                                     new Error(
-                                        redactAntigravitySecrets(
+                                        redactAgSecrets(
                                             rawProbe.error || '自定义代理不可达，已触发断流保护（阻断物理出口直连）'
                                         )
                                     ),
@@ -2376,7 +2632,7 @@ export function createCloudGateway({
                             }
                         }
                     }
-                    safeProxyUrl = normalizeProxyForCurl(overrideProxy, { requireProxy: true });
+                    safeProxyUrl = normalizeAgProxy(overrideProxy, { requireProxy: true });
                 } else {
                     const defExit = await resolveDefaultExitProxyForAccount({
                         vaultStore,
@@ -2397,12 +2653,9 @@ export function createCloudGateway({
                     if (defExit.exitIp) {
                         resolvedExitIp = defExit.exitIp;
                     }
-                    safeProxyUrl = normalizeProxyForCurl(defExit.proxy, { requireProxy: true });
+                    safeProxyUrl = normalizeAgProxy(defExit.proxy, { requireProxy: true });
                 }
 
-                const probeFn = typeof probeAntigravityImpl === 'function'
-                    ? probeAntigravityImpl
-                    : probeAndEnsureAntigravityEligibility;
                 const probeOut = await probeFn({
                     refreshToken: ctx.oauth.refreshToken,
                     accessToken: ctx.oauth.accessToken,
@@ -2516,7 +2769,7 @@ export function createCloudGateway({
                     : (Number.isInteger(err?.status)
                         ? err.status
                         : (Number.isInteger(err?.httpStatus) ? err.httpStatus : 502));
-                const safeMsg = redactAntigravitySecrets(err?.message || '反重力资格在线核验失败');
+                const safeMsg = redactAgSecrets(err?.message || '反重力资格在线核验失败');
                 const code = err?.code || (err?.proxyDisconnected ? 'vault_proxy_unreachable' : 'antigravity_refresh_failed');
                 if (typeof vaultStore.writeAntigravityRefreshAudit === 'function') {
                     await vaultStore.writeAntigravityRefreshAudit({
@@ -2564,8 +2817,9 @@ export function createCloudGateway({
         trigger = 'auto'
     }) {
         if (isClosingGateway || autoRefreshAntigravityOnSync === false) return;
+        const hasPluginCap = Boolean(getAntigravityCapability()?.probeAndEnsureAntigravityEligibility);
         const canProbe = typeof probeAntigravityImpl === 'function'
-            || Boolean(process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET || process.env.COCKPIT_TOOLS_DIR);
+            || (hasPluginCap && Boolean(process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET || process.env.COCKPIT_TOOLS_DIR));
         if (!canProbe || !vaultStore || !accountId) return;
 
         void (async () => {
@@ -3593,6 +3847,7 @@ export function createCloudGateway({
         probeProxyImpl,
         rotateProxyImpl,
         allowPrivateProxyHosts,
+        tunnelsRegistryPath,
         onAudit: (ev) => cloudDb.appendAudit(ev),
         onSessionCountChange: () => {
             try { updater?.notifyStreamCountChanged?.(getTotalActiveStreamCount()); } catch {}
@@ -3736,6 +3991,7 @@ export function createCloudGateway({
         }
 
         if (pathname === '/api/health' && req.method === 'GET') {
+            await ensureCloudPluginsReady();
             const health = await fetchBackendHealth({ force: true });
             const upd = updater.getStatus();
             sendJson(res, 200, {
@@ -3744,6 +4000,7 @@ export function createCloudGateway({
                 product: gatewayProductId,
                 executionPolicy: gatewayExecutionPolicy,
                 allowRawSecretReveal: effectiveAllowRawSecretReveal,
+                plugins: [...loadedPluginsMap.values()].map((p) => p.id),
                 mode: 'cloud-stream-zero-local-data',
                 version: upd.version,
                 pendingRestart: upd.pendingRestart ? {
@@ -4205,6 +4462,21 @@ export function createCloudGateway({
                     executionPolicy: gatewayExecutionPolicy
                 });
                 return;
+            }
+        }
+
+        // ---- Optional CloudRoutePlugin Dynamic Routes (public plugin endpoints) ----
+        await ensureCloudPluginsReady();
+        if (pluginRoutes.length > 0 && pathname.startsWith('/api/ext/')) {
+            for (const route of pluginRoutes) {
+                if (route.requireAuth) continue;
+                if (route.method !== '*' && route.method !== req.method) continue;
+                const matched = typeof route.pathOrRegex === 'string'
+                    ? pathname === route.pathOrRegex
+                    : (route.pathOrRegex instanceof RegExp ? route.pathOrRegex.test(pathname) : false);
+                if (!matched) continue;
+                const handled = await route.handler({ req, res, reqUrl, pathname, ip, sendJson, readJsonBody });
+                if (handled !== false) return;
             }
         }
 
@@ -10157,6 +10429,9 @@ export function createCloudGateway({
         product: gatewayProductId,
         executionPolicy: gatewayExecutionPolicy,
         allowRawSecretReveal: effectiveAllowRawSecretReveal,
+        registerCloudPlugin,
+        getLoadedPlugins: () => [...loadedPluginsMap.values()].map((p) => p.id),
+        ensureCloudPluginsReady,
         close
     };
 }

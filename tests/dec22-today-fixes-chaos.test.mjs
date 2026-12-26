@@ -52,7 +52,7 @@ import {
     redactAntigravitySecrets,
     sanitizeAntigravityValidationUrl,
     selectManagedOnboardTier
-} from '../fingerprint/shared/antigravity-eligibility.mjs';
+} from '../extensions/google-antigravity/antigravity-eligibility.mjs';
 import * as farmOauth from '../farm/core/antigravity-oauth.mjs';
 import { runRtInPage, runValidationInPage } from '../farm/core/antigravity-followup.mjs';
 import { openAccountProfile } from '../farm/core/account-profile.mjs';

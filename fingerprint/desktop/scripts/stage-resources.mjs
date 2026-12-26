@@ -215,7 +215,7 @@ function verifyStagedMachOMinos(rootDir, maxMinos) {
 
 export function verifyStagedEsmImports(targetStageRoot) {
     const importExportRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
-    const enforcedPrefixes = ['desktop/', 'src/', 'shared/'];
+    const enforcedPrefixes = ['desktop/', 'src/', 'shared/', 'extensions/'];
     const skipDirNames = new Set(['node_modules', 'dist', 'vendor', 'runtime', 'target', 'src-tauri', 'scripts']);
     const missing = [];
 
@@ -254,7 +254,7 @@ export function verifyStagedEsmImports(targetStageRoot) {
         }
     };
 
-    for (const sub of ['desktop', 'src', 'shared']) {
+    for (const sub of ['desktop', 'src', 'shared', 'extensions']) {
         walk(path.join(targetStageRoot, sub));
     }
     if (missing.length > 0) {
@@ -301,6 +301,10 @@ for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
     if (!/\.(mjs|py)$/i.test(entry.name)) continue;
     copyFile(`desktop/${entry.name}`);
 }
+const desktopCoreDir = path.join(desktopDir, 'core');
+if (fs.existsSync(desktopCoreDir)) {
+    copyDir(desktopCoreDir, path.join(stageRoot, 'desktop', 'core'));
+}
 copyDir(path.join(desktopDir, 'dist'), path.join(stageRoot, 'desktop', 'dist'));
 
 // Ship the desktop package manifest. The standalone VPN1 upgrade tool and the
@@ -335,9 +339,21 @@ if (fs.existsSync(vendorExtensions)) {
     copyDir(vendorExtensions, path.join(stageRoot, 'desktop', 'vendor', 'extensions'));
 }
 
-// Pure Node.js Camoufox engine, device presets, hardware SKU models, utils & diagnostics
+// Pure Node.js Camoufox engine, L0 network transport layer, device presets, hardware SKU models, utils & diagnostics
 copyDir(path.join(repoRoot, 'src', 'camoufox'), path.join(stageRoot, 'src', 'camoufox'));
+const transportSrcDir = fs.existsSync(path.join(repoRoot, 'fingerprint', 'src', 'transport'))
+    ? path.join(repoRoot, 'fingerprint', 'src', 'transport')
+    : path.join(repoRoot, 'src', 'transport');
+if (fs.existsSync(transportSrcDir)) {
+    copyDir(fs.realpathSync(transportSrcDir), path.join(stageRoot, 'src', 'transport'));
+}
 copyDir(path.join(repoRoot, 'src', 'utils'), path.join(stageRoot, 'src', 'utils'));
+for (const extId of ['google-antigravity', 'account-vault']) {
+    const extSrcDir = path.join(repoRoot, 'extensions', extId);
+    if (fs.existsSync(extSrcDir)) {
+        copyDir(fs.realpathSync(extSrcDir), path.join(stageRoot, 'extensions', extId));
+    }
+}
 // 摄像头接入模块：唯一口径是 suite/shared/camera-inject/*.mjs。
 // 和客户端热更新补丁（publish-app-release → shared/camera-inject）、云端 tarball
 // （publish-cloud-release → shared/camera-inject）保持同一路径，模块只会有一份真实副本；

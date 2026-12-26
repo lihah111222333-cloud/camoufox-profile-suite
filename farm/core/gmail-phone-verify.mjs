@@ -266,7 +266,7 @@ export async function devicePhoneByUid(peer, uid) {
  * 返回 { ok, number, delivered, advanced, stage }
  */
 export async function verifyWithCloudPhone(page, { signal, log = () => {} } = {}) {
-    const { createEdgeClient } = await import('../../fingerprint/desktop/edge-client.mjs');
+    const { createEdgeClient } = await import('../../fingerprint/src/transport/edge-client.mjs');
     const cp = createCloudphone({
         ak: process.env.RF_AK, sk: process.env.RF_SK, dk: process.env.RF_DK, log,
     });
@@ -375,7 +375,7 @@ export async function passUplevelingGate(page, { signal, log = () => {}, mode = 
     const url = await decodeCrossflowUrl(page, { log });
     if (!url) throw new Error('upleveling: 解不出二维码');
 
-    const { createEdgeClient } = await import('../../fingerprint/desktop/edge-client.mjs');
+    const { createEdgeClient } = await import('../../fingerprint/src/transport/edge-client.mjs');
     const cp = createCloudphone({ ak: process.env.RF_AK, sk: process.env.RF_SK, dk: process.env.RF_DK, log });
     const peer = createEdgeClient({
         baseUrl: process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18390',

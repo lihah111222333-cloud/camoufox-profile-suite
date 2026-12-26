@@ -11,7 +11,7 @@
 //   - NEVER SIGKILL an active Camoufox browser (AGENTS.md §5): always flush
 //     storage-state.json via graceful stop and push snapshot with leaseToken + fencingToken
 //     before releasing PG resource/account leases and tearing down Xvnc/openbox/workdir.
-//   - NEVER writes to desktop-state.json (Line A) or farm/state/.
+//   - NEVER writes to desktop-state.json (Line A) or external state directories.
 
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -21,45 +21,67 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-    allocateDisplaySlot,
-    createOpenboxConfig,
-    isTcpPortFree,
-    terminateChildProcess,
-    waitForEndpointOpen
-} from './stream-manager.mjs';
-import {
     computeProfileIdentitySha256,
     VAULT_ERROR_CODES
 } from './account-vault-contract.mjs';
 
-let _cachedFarmProfileSpecMod = undefined;
-async function loadFarmProfileSpecModule() {
-    if (_cachedFarmProfileSpecMod !== undefined) return _cachedFarmProfileSpecMod;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function loadCloudBrowserRuntimeModule() {
     const candidates = [
-        process.env.CAMOUFOX_FARM_ROOT
-            ? path.resolve(process.env.CAMOUFOX_FARM_ROOT, 'core', 'profile-spec-v2.mjs')
+        path.resolve(__dirname, 'core', 'cloud-browser-runtime.mjs'),
+        path.resolve(process.cwd(), 'ops', 'cloud-server', 'core', 'cloud-browser-runtime.mjs'),
+        path.resolve(process.cwd(), 'cloud-server', 'core', 'cloud-browser-runtime.mjs')
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return import(pathToFileURL(candidate).href);
+        }
+    }
+    throw new Error(`Unable to locate core/cloud-browser-runtime.mjs from ${__dirname}`);
+}
+
+const {
+    allocateDisplaySlot,
+    buildXvncArgs,
+    createOpenboxConfig,
+    isTcpPortFree,
+    stopXvncAndOpenbox,
+    terminateChildProcess,
+    waitForEndpointOpen
+} = await loadCloudBrowserRuntimeModule();
+
+let _cachedL0ProfileSpecMod = undefined;
+async function loadL0ProfileSpecModule() {
+    if (_cachedL0ProfileSpecMod !== undefined) return _cachedL0ProfileSpecMod;
+    const candidates = [
+        process.env.CAMOUFOX_CORE_ROOT
+            ? path.resolve(process.env.CAMOUFOX_CORE_ROOT, 'src', 'camoufox', 'profile-spec-v2.mjs')
             : null,
-        path.resolve(__dirname, '../../farm/core/profile-spec-v2.mjs')
+        path.resolve(__dirname, '..', 'src', 'camoufox', 'profile-spec-v2.mjs'),
+        path.resolve(__dirname, '..', '..', 'src', 'camoufox', 'profile-spec-v2.mjs'),
+        path.resolve(__dirname, '..', '..', 'fingerprint', 'src', 'camoufox', 'profile-spec-v2.mjs')
     ].filter(Boolean);
     for (const candidate of candidates) {
         if (!fs.existsSync(candidate)) continue;
         try {
-            _cachedFarmProfileSpecMod = await import(pathToFileURL(candidate).href);
-            return _cachedFarmProfileSpecMod;
+            _cachedL0ProfileSpecMod = await import(pathToFileURL(candidate).href);
+            return _cachedL0ProfileSpecMod;
         } catch {
             // Try next candidate or self-contained fallback
         }
     }
-    _cachedFarmProfileSpecMod = null;
+    _cachedL0ProfileSpecMod = null;
     return null;
 }
 
 async function defaultValidateSpecBeforeLaunch(opts = {}) {
-    const farmMod = await loadFarmProfileSpecModule();
-    if (farmMod && typeof farmMod.validateSpecBeforeLaunch === 'function') {
-        return farmMod.validateSpecBeforeLaunch(opts);
+    const l0Mod = await loadL0ProfileSpecModule();
+    if (l0Mod && typeof l0Mod.validateSpecBeforeLaunch === 'function') {
+        return l0Mod.validateSpecBeforeLaunch(opts);
     }
-    // Self-contained flat cloud release fallback (zero dependency on ../../farm)
+    // Self-contained flat cloud release fallback (zero dependency on external dirs)
     const { profileSpec, expectedIdentitySha256 = null, throwOnError = true } = opts;
     if (!profileSpec || typeof profileSpec !== 'object') {
         const err = new Error('Missing or invalid ProfileSpecV2');
@@ -85,9 +107,6 @@ async function defaultValidateSpecBeforeLaunch(opts = {}) {
     }
     return { ok: true, actualIdentitySha256: actualSha, errors: [] };
 }
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const DEFAULT_DISPLAY_START = 40;
 const DEFAULT_DISPLAY_END = 199;
@@ -429,14 +448,20 @@ function parseExitSnFromProxy(proxy) {
     return m ? m[1] : null;
 }
 
-function readTunnelsJsonReadOnly() {
+function readTunnelsJsonReadOnly(explicitRegistryPath = null) {
+    const explicitPath = typeof explicitRegistryPath === 'string'
+        ? explicitRegistryPath.trim()
+        : '';
+    const envRegistryPath = typeof process.env.CAMOUFOX_TUNNEL_REGISTRY_PATH === 'string'
+        ? process.env.CAMOUFOX_TUNNEL_REGISTRY_PATH.trim()
+        : '';
     const envTunnelsJson = typeof process.env.CAMOUFOX_TUNNELS_JSON === 'string'
         ? process.env.CAMOUFOX_TUNNELS_JSON.trim()
         : '';
     const candidates = [
-        envTunnelsJson || null,
-        process.env.CAMOUFOX_FARM_STATE_DIR ? path.join(process.env.CAMOUFOX_FARM_STATE_DIR, 'tunnels.json') : null,
-        path.resolve(__dirname, '../../farm/state/tunnels.json')
+        explicitPath || null,
+        envRegistryPath || null,
+        envTunnelsJson || null
     ].filter(Boolean);
     for (const fp of candidates) {
         try {
@@ -512,13 +537,13 @@ function formatProxyForLaunch(proxyCfg) {
     return `${scheme}://${bracketed}:${port}`;
 }
 
-function defaultResolveExitProxy({ account, profileSpec } = {}) {
+function defaultResolveExitProxy({ account, profileSpec, tunnelsRegistryPath = null } = {}) {
     let proxy = profileSpec?.proxy || null;
     let exitSn = account?.exitSn || profileSpec?.exitSn || profileSpec?.exit || parseExitSnFromProxy(proxy) || null;
     let exitIp = account?.exitIp || profileSpec?.exitIp || null;
 
     if (!proxy && exitSn) {
-        const groups = readTunnelsJsonReadOnly();
+        const groups = readTunnelsJsonReadOnly(tunnelsRegistryPath);
         const entry = groups[exitSn];
         if (entry && entry.proxy) {
             proxy = String(entry.proxy);
@@ -589,31 +614,47 @@ function isStorageStateEmpty(state) {
     return cookies.length === 0;
 }
 
-async function defaultLaunchBrowser(ctx) {
+let _cachedL0SessionEngineMod = undefined;
+async function loadL0BrowserSessionEngineModule() {
+    if (_cachedL0SessionEngineMod !== undefined) return _cachedL0SessionEngineMod;
     const candidates = [
-        process.env.CAMOUFOX_FARM_ROOT
-            ? path.resolve(process.env.CAMOUFOX_FARM_ROOT, 'core', 'account-profile.mjs')
+        process.env.CAMOUFOX_CORE_ROOT
+            ? path.resolve(process.env.CAMOUFOX_CORE_ROOT, 'src', 'camoufox', 'browser-session-engine.mjs')
             : null,
-        path.resolve(__dirname, '../../farm/core/account-profile.mjs')
+        path.resolve(__dirname, '..', 'src', 'camoufox', 'browser-session-engine.mjs'),
+        path.resolve(__dirname, '..', '..', 'src', 'camoufox', 'browser-session-engine.mjs'),
+        path.resolve(__dirname, '..', '..', 'fingerprint', 'src', 'camoufox', 'browser-session-engine.mjs')
     ].filter(Boolean);
-    let ap = null;
     for (const candidate of candidates) {
         if (!fs.existsSync(candidate)) continue;
-        ap = await import(pathToFileURL(candidate).href);
-        break;
+        try {
+            _cachedL0SessionEngineMod = await import(pathToFileURL(candidate).href);
+            return _cachedL0SessionEngineMod;
+        } catch {
+            // Try next candidate
+        }
     }
-    if (!ap || typeof ap.openAccountProfile !== 'function') {
-        const err = new Error('Account Vault farm launcher (farm/core/account-profile.mjs) not found; set CAMOUFOX_FARM_ROOT on flat cloud hosts.');
+    _cachedL0SessionEngineMod = null;
+    return null;
+}
+
+async function defaultLaunchBrowser(ctx) {
+    const engineMod = await loadL0BrowserSessionEngineModule();
+    const openFn = typeof engineMod?.openAccountProfile === 'function'
+        ? engineMod.openAccountProfile
+        : (typeof engineMod?.openPersistentSession === 'function' ? engineMod.openPersistentSession : null);
+    if (!openFn) {
+        const err = new Error('L0 browser session engine (src/camoufox/browser-session-engine.mjs) not found; set CAMOUFOX_CORE_ROOT on flat cloud hosts.');
         err.status = 503;
         err.statusCode = 503;
         err.code = VAULT_ERROR_CODES.NOT_CONFIGURED;
         throw err;
     }
     // Launch Camoufox on isolated DISPLAY with full user permissions (no DevTools/download/page restrictions)
-    const opened = await ap.openAccountProfile({
+    const opened = await openFn({
         key: ctx.email || ctx.accountId,
+        profileId: ctx.deviceId,
         proxy: ctx.proxy || null,
-        skipProbe: true,
         options: {
             profileId: ctx.deviceId,
             profilesDir: ctx.profilesDir,
@@ -630,20 +671,38 @@ async function defaultLaunchBrowser(ctx) {
     });
 
     const browserSession = opened?.session || opened;
+    const saveFn = typeof engineMod?.saveLoginState === 'function'
+        ? engineMod.saveLoginState
+        : (typeof engineMod?.saveStorageState === 'function' ? engineMod.saveStorageState : null);
+    const gracefulStopFn = typeof engineMod?.gracefulStopSession === 'function'
+        ? engineMod.gracefulStopSession
+        : null;
+
     return {
         session: browserSession,
         profileId: opened?.profileId || ctx.deviceId,
         async saveLoginState() {
-            if (browserSession?.context && typeof ap.saveLoginState === 'function') {
-                return ap.saveLoginState(browserSession, { profilesDir: ctx.profilesDir });
+            if (typeof opened?.saveLoginState === 'function') {
+                return opened.saveLoginState({ profilesDir: ctx.profilesDir });
+            }
+            if (browserSession?.context && saveFn) {
+                return saveFn(browserSession, { profilesDir: ctx.profilesDir });
             }
             return null;
         },
         async stop() {
             // Flush cookies cleanly to storage-state.json before closing browser (AGENTS.md §5)
-            if (browserSession?.context && typeof ap.saveLoginState === 'function') {
+            if (typeof opened?.gracefulStop === 'function') {
+                await opened.gracefulStop('cloud_stream_stop', { profilesDir: ctx.profilesDir });
+                return;
+            }
+            if (gracefulStopFn && browserSession) {
+                await gracefulStopFn(browserSession, { profilesDir: ctx.profilesDir, reason: 'cloud_stream_stop' });
+                return;
+            }
+            if (browserSession?.context && saveFn) {
                 try {
-                    await ap.saveLoginState(browserSession, { profilesDir: ctx.profilesDir });
+                    await saveFn(browserSession, { profilesDir: ctx.profilesDir });
                 } catch {
                     // Best-effort pre-stop save; browserSession.stop() also persists storage state
                 }
@@ -655,6 +714,9 @@ async function defaultLaunchBrowser(ctx) {
             }
         },
         isAlive() {
+            if (typeof opened?.isAlive === 'function') {
+                return Boolean(opened.isAlive());
+            }
             if (!browserSession) return false;
             if (typeof browserSession.isRunning === 'function') {
                 return Boolean(browserSession.isRunning());
@@ -712,6 +774,7 @@ export function createVaultStreamRunner({
     openboxSettleMs = DEFAULT_OPENBOX_SETTLE_MS,
     waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
     resolveExitProxy = null,
+    tunnelsRegistryPath = null,
     probeProxyImpl = null,
     rotateProxyImpl = null,
     allowPrivateProxyHosts = false,
@@ -1619,7 +1682,7 @@ export function createVaultStreamRunner({
                 } else {
                     const exitInfo = typeof resolveExitProxy === 'function'
                         ? await resolveExitProxy({ account, profileSpec })
-                        : defaultResolveExitProxy({ account, profileSpec });
+                        : defaultResolveExitProxy({ account, profileSpec, tunnelsRegistryPath });
                     proxy = exitInfo?.proxy || null;
                     exitSn = exitInfo?.exitSn || account.exitSn || null;
                     exitIp = exitInfo?.exitIp || account.exitIp || null;
@@ -1693,27 +1756,15 @@ export function createVaultStreamRunner({
                 const rfbUnixPath = useUnixSocket ? path.join(workDir, 'vnc.sock') : null;
 
                 // Xvnc keeps -AcceptCutText=1 and -SendCutText=1 so subaccount clipboard works freely
-                const xvncArgs = [
-                    slot.display,
-                    '-geometry', `${width}x${height}`,
-                    '-depth', '24',
-                    ...(useUnixSocket
-                        ? [
-                            '-rfbunixpath', rfbUnixPath,
-                            '-rfbunixmode', '0600',
-                            '-nolisten', 'tcp',
-                            '-rfbport', '-1'
-                        ]
-                        : [
-                            '-rfbport', String(slot.rfbPort),
-                            '-localhost', 'yes'
-                        ]),
-                    '-SecurityTypes', 'None',
-                    '-AlwaysShared',
-                    '-AcceptCutText=1',
-                    '-SendCutText=1',
-                    '-dpi', '96'
-                ];
+                const xvncArgs = buildXvncArgs({
+                    display: slot.display,
+                    width,
+                    height,
+                    useUnixSocket,
+                    rfbUnixPath,
+                    rfbPort: slot.rfbPort,
+                    allowClipboard: true
+                });
 
                 xvncProc = spawnImpl('Xvnc', xvncArgs, {
                     stdio: ['ignore', 'ignore', 'pipe']
@@ -1986,19 +2037,15 @@ export function createVaultStreamRunner({
                     }
                 }
 
-                await Promise.allSettled([
-                    terminateChildProcess(openboxProc, terminateTimeoutMs),
-                    terminateChildProcess(xvncProc, terminateTimeoutMs)
-                ]);
-
-                if (workDir) {
-                    try {
-                        fs.rmSync(workDir, { recursive: true, force: true });
-                    } catch {}
-                }
-                if (reservedDisplay && slot) {
-                    displayPool.delete(slot.displayNum);
-                }
+                await stopXvncAndOpenbox({
+                    xvncProc,
+                    openboxProc,
+                    workDir,
+                    displayNum: reservedDisplay && slot ? slot.displayNum : null,
+                    usedDisplays: displayPool,
+                    terminateTimeoutMs,
+                    removeWorkDir: Boolean(workDir)
+                });
 
                 await releaseLeasesBestEffort(store, {
                     accountId: canonicalAccountId,
@@ -2185,16 +2232,15 @@ export function createVaultStreamRunner({
                 });
             } finally {
                 // 6) Terminate openbox & Xvnc, delete isolated workdir, release display slot
-                await Promise.allSettled([
-                    terminateChildProcess(session.openboxProc, terminateTimeoutMs),
-                    terminateChildProcess(session.xvncProc, terminateTimeoutMs)
-                ]);
-                if (session.workDir) {
-                    try {
-                        fs.rmSync(session.workDir, { recursive: true, force: true });
-                    } catch {}
-                }
-                displayPool.delete(session.displayNum);
+                await stopXvncAndOpenbox({
+                    xvncProc: session.xvncProc,
+                    openboxProc: session.openboxProc,
+                    workDir: session.workDir,
+                    displayNum: session.displayNum,
+                    usedDisplays: displayPool,
+                    terminateTimeoutMs,
+                    removeWorkDir: Boolean(session.workDir)
+                });
 
                 if (sessions.get(session.accountId) === session) {
                     sessions.delete(session.accountId);

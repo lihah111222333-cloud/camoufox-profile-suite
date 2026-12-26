@@ -14,8 +14,8 @@ import {
     materializeDeviceBundle,
     packLocalDeviceForUpload,
     readLocalDeviceVaultMeta
-} from '../../fingerprint/desktop/account-vault-client.mjs';
-import { VAULT_ERROR_CODES } from '../../fingerprint/desktop/account-vault-contract.mjs';
+} from '../../fingerprint/src/transport/account-vault-client.mjs';
+import { VAULT_ERROR_CODES } from '../../fingerprint/shared/contracts/account-vault-contract.mjs';
 import { resolveAccountProfilesDir, resolveVaultClientStateDir } from './state-dir.mjs';
 import { assertNoIdentityDrift, computeIdentitySha256 } from './profile-spec-v2.mjs';
 import { pushOrEnqueueDeviceSnapshot, redactVaultOutboxError } from './vault-outbox.mjs';

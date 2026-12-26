@@ -43,10 +43,30 @@ except Exception:
 # 22s used to abort legitimate slow exits and collapse every failure into "转换失败".
 DEFAULT_QR_RPC_TIMEOUT = 45.0
 QR_TIMEOUT_ENV = "CAMOUFOX_QR_RPC_TIMEOUT"
+DEFAULT_ACTION_RPC_TIMEOUT = 45.0
+LEGACY_QR_ACTION_ENV = "CAMOUFOX_HUD_LEGACY_QR_ACTION"
 DEFAULT_TRANSLATE_RPC_TIMEOUT = 120.0
 TRANSLATE_TIMEOUT_ENV = "CAMOUFOX_TRANSLATE_RPC_TIMEOUT"
 DEFAULT_DIAGNOSTIC_RPC_TIMEOUT = 15.0
 DIAGNOSTIC_TIMEOUT_ENV = "CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT"
+
+LEGACY_QR_ACTION_SPEC = {
+    "id": "qr_to_sms",
+    "label": "转短信",
+    "icon": "📲",
+    "buttonLabel": "📲 转短信",
+    "busyLabel": "⏳ 处理中",
+    "defaultSuccessLabel": "✓ 已转短信",
+    "defaultErrorLabel": "⚠ 转换失败",
+    "rpcMethod": "profile.verifyAccount",
+    "resultMapper": "qr_failure_label",
+    "timeoutEnv": QR_TIMEOUT_ENV,
+    "timeoutPayloadKey": "qr_rpc_timeout",
+    "defaultTimeoutSec": DEFAULT_QR_RPC_TIMEOUT,
+    "bgColor": [0.52, 0.28, 0.86, 0.94],
+    "width": 76,
+    "tooltip": "将 Google 二维码验证降级为短信验证",
+}
 
 
 def compute_totp(secret_or_uri: str, step_offset: int = 0):
@@ -362,6 +382,250 @@ def qr_failure_label(res_json: dict) -> str:
     return "⚠ 转换失败"
 
 
+def resolve_action_rpc_timeout(action_spec: dict, payload=None) -> float:
+    """Resolve RPC timeout for a declarative HUD action descriptor."""
+    spec = action_spec if isinstance(action_spec, dict) else {}
+    pay = payload if isinstance(payload, dict) else {}
+    fallback_raw = spec.get("defaultTimeoutSec") or spec.get("default_timeout_sec")
+    fallback = 45.0
+    try:
+        v = float(str(fallback_raw).strip())
+        if 0 < v <= 600:
+            fallback = v
+    except (TypeError, ValueError):
+        pass
+
+    candidates = []
+    if spec.get("timeoutSec") is not None:
+        candidates.append(spec.get("timeoutSec"))
+    if spec.get("timeout_sec") is not None:
+        candidates.append(spec.get("timeout_sec"))
+    payload_key = str(spec.get("timeoutPayloadKey") or spec.get("timeout_payload_key") or "").strip()
+    if payload_key and pay.get(payload_key) is not None:
+        candidates.append(pay.get(payload_key))
+    timeout_env = str(spec.get("timeoutEnv") or spec.get("timeout_env") or "").strip()
+    if timeout_env:
+        env_mod = globals().get("os")
+        if env_mod is not None:
+            env_val = env_mod.environ.get(timeout_env)
+            if env_val is not None and str(env_val).strip() != "":
+                candidates.append(env_val)
+
+    for raw in candidates:
+        try:
+            value = float(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if 0 < value <= 600:
+            return value
+    return fallback
+
+
+def normalize_hud_action(raw, payload=None):
+    """Normalize a declarative HUD business-action descriptor."""
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("enabled") is False:
+        return None
+
+    action_id = str(raw.get("id") or "").strip()
+    label = str(raw.get("label") or "").strip()
+    rpc_method = str(raw.get("rpcMethod") or raw.get("rpc_method") or "").strip()
+    if not action_id or not label or not rpc_method:
+        return None
+
+    icon = str(raw.get("icon") or "").strip()
+    raw_btn_lbl = str(raw.get("buttonLabel") or raw.get("button_label") or "").strip()
+    if raw_btn_lbl:
+        button_label = raw_btn_lbl
+    elif icon and not label.startswith(icon):
+        button_label = f"{icon} {label}"
+    else:
+        button_label = label
+
+    is_qr = action_id == "qr_to_sms" or rpc_method == "profile.verifyAccount"
+    result_mapper = str(
+        raw.get("resultMapper")
+        or raw.get("result_mapper")
+        or ("qr_failure_label" if is_qr else "generic")
+    ).strip()
+
+    busy_label = str(raw.get("busyLabel") or raw.get("busy_label") or "⏳ 处理中").strip() or "⏳ 处理中"
+    default_success = str(
+        raw.get("defaultSuccessLabel")
+        or raw.get("default_success_label")
+        or ("✓ 已转短信" if is_qr else "✓ 已完成")
+    ).strip()
+    default_error = str(
+        raw.get("defaultErrorLabel")
+        or raw.get("default_error_label")
+        or ("⚠ 转换失败" if is_qr else "⚠ 执行失败")
+    ).strip()
+
+    raw_bg = raw.get("bgColor") if raw.get("bgColor") is not None else raw.get("bg_color")
+    bg_color = (0.52, 0.28, 0.86, 0.94) if is_qr else (0.28, 0.42, 0.72, 0.94)
+    if isinstance(raw_bg, (list, tuple)) and len(raw_bg) == 4:
+        try:
+            parsed_bg = tuple(max(0.0, min(1.0, float(c))) for c in raw_bg)
+            bg_color = parsed_bg
+        except (TypeError, ValueError):
+            pass
+
+    raw_width = raw.get("width")
+    width = 76 if is_qr else max(76, min(160, 26 + len(button_label) * 9))
+    if raw_width is not None:
+        try:
+            w_int = int(raw_width)
+            if 56 <= w_int <= 180:
+                width = w_int
+        except (TypeError, ValueError):
+            pass
+
+    extra_params = raw.get("params")
+    params = dict(extra_params) if isinstance(extra_params, dict) else {}
+
+    return {
+        "id": action_id,
+        "label": label,
+        "icon": icon,
+        "button_label": button_label,
+        "busy_label": busy_label,
+        "default_success_label": default_success,
+        "default_error_label": default_error,
+        "rpc_method": rpc_method,
+        "result_mapper": result_mapper,
+        "timeout": resolve_action_rpc_timeout(raw, payload),
+        "bg_color": bg_color,
+        "width": width,
+        "tooltip": str(raw.get("tooltip") or "").strip(),
+        "params": params,
+    }
+
+
+def resolve_hud_actions(payload) -> list:
+    """Resolve declarative custom HUD actions from startup payload.
+
+    - If `actions` is present (including `actions: []`), strictly obey it (never inject hardcoded Google buttons).
+    - If `actions` is absent, only enable legacy QR→SMS compatibility when an explicit legacy flag is set.
+    """
+    if not isinstance(payload, dict):
+        return []
+
+    if "actions" in payload:
+        raw_actions = payload.get("actions")
+        if not isinstance(raw_actions, list):
+            return []
+        seen = set()
+        resolved = []
+        for entry in raw_actions:
+            norm = normalize_hud_action(entry, payload)
+            if not norm or norm["id"] in seen:
+                continue
+            seen.add(norm["id"])
+            resolved.append(norm)
+        return resolved
+
+    # Legacy payload compatibility (only when `actions` key is omitted AND explicitly opted in).
+    if payload.get("show_qr_btn") is False or payload.get("enable_qr_to_sms") is False:
+        return []
+    env_mod = globals().get("os")
+    legacy_env_key = globals().get("LEGACY_QR_ACTION_ENV", "CAMOUFOX_HUD_LEGACY_QR_ACTION")
+    legacy_env_on = bool(
+        env_mod is not None
+        and str(env_mod.environ.get(legacy_env_key) or "").strip().lower() in ("1", "true", "yes")
+    )
+    legacy_opted_in = (
+        payload.get("show_qr_btn") is True
+        or payload.get("enable_qr_to_sms") is True
+        or payload.get("legacy_qr_action") is True
+        or legacy_env_on
+    )
+    if legacy_opted_in:
+        legacy_spec = globals().get("LEGACY_QR_ACTION_SPEC") or {
+            "id": "qr_to_sms",
+            "label": "转短信",
+            "icon": "📲",
+            "rpcMethod": "profile.verifyAccount",
+            "timeoutEnv": "CAMOUFOX_QR_RPC_TIMEOUT",
+            "timeoutPayloadKey": "qr_rpc_timeout",
+            "defaultTimeoutSec": 45.0,
+        }
+        norm = normalize_hud_action(legacy_spec, payload)
+        return [norm] if norm else []
+    return []
+
+
+def format_custom_action_result(action_spec: dict, res_json: dict):
+    """Map an action RPC response to `(button_label, tooltip_detail)`."""
+    spec = action_spec if isinstance(action_spec, dict) else {}
+    mapper = str(spec.get("result_mapper") or "").strip()
+    rpc_method = str(spec.get("rpc_method") or "").strip()
+    if mapper == "qr_failure_label" or rpc_method == "profile.verifyAccount":
+        label = qr_failure_label(res_json)
+        result_obj = res_json.get("result") if isinstance(res_json, dict) else None
+        result_obj = result_obj if isinstance(result_obj, dict) else {}
+        detail = result_obj.get("error") or (res_json.get("message") if isinstance(res_json, dict) else "") or ""
+        hint = result_obj.get("hint") or ""
+        return label, str(hint or detail or "")
+
+    default_ok = str(spec.get("default_success_label") or "✓ 已完成")
+    default_err = str(spec.get("default_error_label") or "⚠ 执行失败")
+    if not isinstance(res_json, dict):
+        return default_err, default_err
+
+    result_obj = res_json.get("result")
+    result_dict = result_obj if isinstance(result_obj, dict) else {}
+    if res_json.get("ok") is False or result_dict.get("ok") is False:
+        raw_msg = str(
+            result_dict.get("label")
+            or result_dict.get("error")
+            or result_dict.get("message")
+            or res_json.get("message")
+            or res_json.get("error")
+            or ""
+        ).strip()
+        if raw_msg.startswith(("⚠", "⛔")):
+            label = raw_msg
+        elif raw_msg:
+            label = f"⚠ {shorten_label(raw_msg, 12)}"
+        else:
+            label = default_err
+        detail = str(
+            result_dict.get("hint")
+            or result_dict.get("detail")
+            or result_dict.get("error")
+            or res_json.get("message")
+            or raw_msg
+            or label
+        ).strip()
+        return label, detail
+
+    ok_label = str(result_dict.get("label") or result_dict.get("badge") or "").strip()
+    label = ok_label if ok_label else default_ok
+    detail = str(
+        result_dict.get("hint")
+        or result_dict.get("detail")
+        or result_dict.get("message")
+        or label
+    ).strip()
+    return label, detail
+
+
+def extract_custom_action_finish_payload(payload, default_label: str):
+    """Extract `(action_id, label, detail)` across PyObjC NSDictionary and native Python dict."""
+    label, detail = extract_finish_payload(payload, default_label)
+    action_id = ""
+    try:
+        if isinstance(payload, dict):
+            action_id = str(payload.get("action_id") or "").strip()
+        elif hasattr(payload, "objectForKey_"):
+            raw_id = payload.objectForKey_("action_id")
+            action_id = str(raw_id).strip() if raw_id else ""
+    except Exception:
+        action_id = ""
+    return action_id, label, detail
+
+
 def browser_screen_index(target_pid, windows, screens):
     """Match the frontmost normal browser window to the display with the most overlap."""
     if not screens:
@@ -425,6 +689,9 @@ class HudController(Foundation.NSObject):
         self.qr_flash_until = 0.0
         self.qr_flash_text = ""
         self.qr_rpc_timeout = resolve_qr_rpc_timeout(payload)
+        self.custom_actions = resolve_hud_actions(payload)
+        self.custom_action_states = {}
+        self._custom_action_ids = {}
         self.diag_busy = False
         self.diag_started_at = 0.0
         self.diag_flash_until = 0.0
@@ -506,9 +773,40 @@ class HudController(Foundation.NSObject):
             controls.append(self.translate_btn)
             x += 82
 
-            self.qr_btn = self._make_btn("📲 转短信", x, 6, 76, 26, "onQrToSms:", (0.52, 0.28, 0.86, 0.94))
-            controls.append(self.qr_btn)
-            x += 82
+            for idx, action_spec in enumerate(self.custom_actions):
+                btn = self._make_btn(
+                    action_spec["button_label"],
+                    x,
+                    6,
+                    action_spec["width"],
+                    26,
+                    "onCustomAction:",
+                    action_spec["bg_color"],
+                )
+                try:
+                    btn.setTag_(idx)
+                except Exception:
+                    pass
+                if action_spec.get("tooltip"):
+                    try:
+                        btn.setToolTip_(action_spec["tooltip"])
+                    except Exception:
+                        pass
+                action_id = action_spec["id"]
+                self._custom_action_ids[idx] = action_id
+                self.custom_action_states[action_id] = {
+                    "spec": action_spec,
+                    "btn": btn,
+                    "busy": False,
+                    "started_at": 0.0,
+                    "flash_until": 0.0,
+                    "flash_text": "",
+                    "timeout": action_spec["timeout"],
+                }
+                if action_id == "qr_to_sms":
+                    self.qr_btn = btn
+                controls.append(btn)
+                x += action_spec["width"] + 6
 
             if self.show_diagnostic_btn:
                 self.diag_btn = self._make_btn("🩺 抓现场", x, 6, 78, 26, "onCaptureDiagnostic:", (0.82, 0.44, 0.08, 0.94))
@@ -633,18 +931,32 @@ class HudController(Foundation.NSObject):
         self._set_btn_text(self.translate_btn, "🌐 译中文", (1.0, 1.0, 1.0, 0.96), 11.5, False)
 
     @objc.python_method
-    def _refresh_qr_btn(self):
-        if not self.qr_btn:
+    def _refresh_custom_action_btn(self, action_id: str):
+        states = getattr(self, "custom_action_states", None)
+        if not states or action_id not in states:
             return
-        if self.qr_busy:
-            self._set_btn_text(self.qr_btn, "⏳ 处理中", (0.96, 0.92, 0.55, 1.0), 11.2, False)
+        st = states[action_id]
+        btn = st.get("btn")
+        if not btn:
             return
-        if time.time() < self.qr_flash_until and self.qr_flash_text:
-            is_err = self.qr_flash_text.startswith(("⚠", "⛔"))
+        spec = st["spec"]
+        if st["busy"]:
+            self._set_btn_text(btn, spec["busy_label"], (0.96, 0.92, 0.55, 1.0), 11.2, False)
+            return
+        if time.time() < st["flash_until"] and st["flash_text"]:
+            is_err = st["flash_text"].startswith(("⚠", "⛔"))
             fg = (1.0, 0.78, 0.52, 1.0) if is_err else (0.68, 0.99, 0.85, 1.0)
-            self._set_btn_text(self.qr_btn, self.qr_flash_text, fg, 11.2, False)
+            self._set_btn_text(btn, st["flash_text"], fg, 11.2, False)
             return
-        self._set_btn_text(self.qr_btn, "📲 转短信", (1.0, 1.0, 1.0, 0.96), 11.5, False)
+        self._set_btn_text(btn, spec["button_label"], (1.0, 1.0, 1.0, 0.96), 11.5, False)
+
+    @objc.python_method
+    def _refresh_custom_action_btns(self):
+        states = getattr(self, "custom_action_states", None)
+        if not states:
+            return
+        for action_id in list(states.keys()):
+            self._refresh_custom_action_btn(action_id)
 
     @objc.python_method
     def _refresh_diag_btn(self):
@@ -663,7 +975,7 @@ class HudController(Foundation.NSObject):
     @objc.python_method
     def _refresh_totp(self):
         self._refresh_translate_btn()
-        self._refresh_qr_btn()
+        self._refresh_custom_action_btns()
         self._refresh_diag_btn()
         if not self.totp_btn:
             return
@@ -790,68 +1102,92 @@ class HudController(Foundation.NSObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def onFinishQrToSms_(self, payload):
-        label, detail = extract_finish_payload(payload, "✓ 已转短信")
-        self.qr_busy = False
-        self.qr_started_at = 0.0
-        self.qr_flash_text = label
-        self.qr_flash_until = time.time() + 2.2
-        # The bridge error text is longer than the 76px button: keep it discoverable as a tooltip.
-        if self.qr_btn is not None:
+    def onFinishCustomAction_(self, payload):
+        action_id, label, detail = extract_custom_action_finish_payload(payload, "✓ 已完成")
+        states = getattr(self, "custom_action_states", None) or {}
+        st = states.get(action_id)
+        if st is None:
+            return
+        st["busy"] = False
+        st["started_at"] = 0.0
+        st["flash_text"] = label
+        st["flash_until"] = time.time() + 2.2
+        if action_id == "qr_to_sms":
+            self.qr_busy = False
+            self.qr_started_at = 0.0
+            self.qr_flash_text = label
+            self.qr_flash_until = st["flash_until"]
+        btn = st.get("btn")
+        if btn is not None:
             try:
-                self.qr_btn.setToolTip_(detail or label)
+                btn.setToolTip_(detail or label)
             except Exception:
                 pass
-        self._refresh_qr_btn()
+        self._refresh_custom_action_btn(action_id)
 
-    def onQrToSms_(self, _sender):
-        if self.qr_busy or self.rpc_port <= 0 or not self.profile_id:
+    def onCustomAction_(self, sender):
+        action_id = ""
+        try:
+            tag = int(sender.tag())
+            action_id = getattr(self, "_custom_action_ids", {}).get(tag, "")
+        except Exception:
+            action_id = ""
+        if action_id:
+            self._trigger_custom_action(action_id)
+
+    @objc.python_method
+    def _trigger_custom_action(self, action_id: str):
+        states = getattr(self, "custom_action_states", None) or {}
+        st = states.get(action_id)
+        if st is None or st["busy"] or self.rpc_port <= 0 or not self.profile_id:
             return
-        self.qr_busy = True
-        self.qr_started_at = time.time()
-        self._refresh_qr_btn()
+        spec = st["spec"]
+        st["busy"] = True
+        st["started_at"] = time.time()
+        if action_id == "qr_to_sms":
+            self.qr_busy = True
+            self.qr_started_at = st["started_at"]
+        self._refresh_custom_action_btn(action_id)
         port = self.rpc_port
         prof_id = self.profile_id
-        q_timeout = self.qr_rpc_timeout
+        q_timeout = st["timeout"]
         opener = self._loopback_opener
+        rpc_method = spec["rpc_method"]
+        req_params = dict(spec.get("params") or {})
+        req_params.setdefault("profileId", prof_id)
 
         def worker():
-            label = "⚠ 转换失败"
-            qr_detail = ""
+            label = spec["default_error_label"]
+            action_detail = ""
             try:
-                req = self._build_rpc_request(
-                    port,
-                    "profile.verifyAccount",
-                    {"profileId": prof_id},
-                )
+                req = self._build_rpc_request(port, rpc_method, req_params)
                 with opener.open(req, timeout=q_timeout) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
-                label = qr_failure_label(res_json)
-                result_obj = res_json.get("result") or {}
-                detail = result_obj.get("error") or res_json.get("message") or ""
-                hint = result_obj.get("hint") or ""
-                qr_detail = str(hint or detail or "")
-                if detail:
-                    print(f"[browser-hud] QR downgrade detail: {detail}", file=sys.stderr, flush=True)
+                label, action_detail = format_custom_action_result(spec, res_json)
+                if action_detail and action_id == "qr_to_sms":
+                    print(f"[browser-hud] QR downgrade detail: {action_detail}", file=sys.stderr, flush=True)
             except urllib.error.HTTPError as err:
-                payload = {}
+                err_payload = {}
                 try:
-                    payload = json.loads(err.read().decode("utf-8", "replace"))
+                    err_payload = json.loads(err.read().decode("utf-8", "replace"))
                 except Exception:
-                    payload = {}
-                label = qr_failure_label(payload if isinstance(payload, dict) else {})
-                message = payload.get("message") if isinstance(payload, dict) else ""
-                qr_detail = str(message or err.reason or "")
+                    err_payload = {}
+                if not isinstance(err_payload, dict):
+                    err_payload = {}
+                err_payload.setdefault("ok", False)
+                label, action_detail = format_custom_action_result(spec, err_payload)
+                if not action_detail:
+                    action_detail = str(err_payload.get("message") or err.reason or f"HTTP {err.code}")
                 print(
-                    f"[browser-hud] QR downgrade HTTP {err.code}: {message or err.reason}",
+                    f"[browser-hud] Action {action_id} ({rpc_method}) HTTP {err.code}: {action_detail}",
                     file=sys.stderr,
                     flush=True,
                 )
             except (socket.timeout, TimeoutError):
                 label = "⚠ 请求超时"
-                qr_detail = f"RPC 超时（{q_timeout:.0f}s）"
+                action_detail = f"RPC 超时（{q_timeout:.0f}s）"
                 print(
-                    f"[browser-hud] QR downgrade timed out after {q_timeout:.0f}s",
+                    f"[browser-hud] Action {action_id} ({rpc_method}) timed out after {q_timeout:.0f}s",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -860,24 +1196,37 @@ class HudController(Foundation.NSObject):
                     label = "⚠ 请求超时"
                 else:
                     label = "⚠ 服务未响应"
-                qr_detail = str(getattr(err, "reason", None) or err)
-                print(f"[browser-hud] QR downgrade transport error: {err}", file=sys.stderr, flush=True)
+                action_detail = str(getattr(err, "reason", None) or err)
+                print(
+                    f"[browser-hud] Action {action_id} ({rpc_method}) transport error: {err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             except Exception as err:  # noqa: BLE001 - never let the HUD thread die silently
-                label = f"⚠ {shorten_label(err, 12)}" or "⚠ 转换失败"
-                qr_detail = str(err)
-                print(f"[browser-hud] QR downgrade failed: {err}", file=sys.stderr, flush=True)
+                label = f"⚠ {shorten_label(err, 12)}" if str(err) else spec["default_error_label"]
+                action_detail = str(err)
+                print(
+                    f"[browser-hud] Action {action_id} ({rpc_method}) failed: {err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             finally:
                 try:
                     self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                        "onFinishQrToSms:",
-                        {"label": label, "detail": qr_detail},
+                        "onFinishCustomAction:",
+                        {"action_id": action_id, "label": label, "detail": action_detail},
                         False,
                     )
                 except Exception:
-                    self.qr_busy = False
-                    self.qr_started_at = 0.0
-                    self.qr_flash_text = label
-                    self.qr_flash_until = time.time() + 2.2
+                    st["busy"] = False
+                    st["started_at"] = 0.0
+                    st["flash_text"] = label
+                    st["flash_until"] = time.time() + 2.2
+                    if action_id == "qr_to_sms":
+                        self.qr_busy = False
+                        self.qr_started_at = 0.0
+                        self.qr_flash_text = label
+                        self.qr_flash_until = st["flash_until"]
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1060,11 +1409,17 @@ class HudController(Foundation.NSObject):
             self.translate_started_at = 0.0
             self.translate_flash_text = "⚠ 翻译超时"
             self.translate_flash_until = now + 2.4
-        if self.qr_busy and self.qr_started_at > 0 and (now - self.qr_started_at) > (self.qr_rpc_timeout + 10.0):
-            self.qr_busy = False
-            self.qr_started_at = 0.0
-            self.qr_flash_text = "⚠ 请求超时"
-            self.qr_flash_until = now + 2.2
+        for action_id, st in (getattr(self, "custom_action_states", None) or {}).items():
+            if st["busy"] and st["started_at"] > 0 and (now - st["started_at"]) > (st["timeout"] + 10.0):
+                st["busy"] = False
+                st["started_at"] = 0.0
+                st["flash_text"] = "⚠ 请求超时"
+                st["flash_until"] = now + 2.2
+                if action_id == "qr_to_sms":
+                    self.qr_busy = False
+                    self.qr_started_at = 0.0
+                    self.qr_flash_text = "⚠ 请求超时"
+                    self.qr_flash_until = now + 2.2
         if self.diag_busy and self.diag_started_at > 0 and (now - self.diag_started_at) > (self.diag_rpc_timeout + 10.0):
             self.diag_busy = False
             self.diag_started_at = 0.0
