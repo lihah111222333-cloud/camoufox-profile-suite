@@ -778,13 +778,15 @@ test('CamInjChild strictly obeys getUserMedia & applyConstraints (exact/min/max/
         assert.equal(t24.getSettings().height, 720);
         assert.equal(t24.getSettings().frameRate, 24);
         assert.equal(t24.getSettings().aspectRatio, 1.3333);
-        assert.deepEqual(pageWin.__CAMERA_KERNEL__.requested, {
+        assert.equal(pageWin.__CAMERA_KERNEL__, undefined, '__CAMERA_KERNEL__ must not be exposed on pageWin');
+        assert.equal(pageWin.__CAMERA_GESTURE__, undefined, '__CAMERA_GESTURE__ must not be exposed on pageWin');
+        assert.deepEqual(child._kernelDiag.requested, {
             width: { ideal: 960 },
             height: { ideal: 720 },
             frameRate: { exact: 24 },
             aspectRatio: null
         });
-        assert.deepEqual(pageWin.__CAMERA_KERNEL__.applied, {
+        assert.deepEqual(child._kernelDiag.applied, {
             width: 960,
             height: 720,
             frameRate: 24,
@@ -843,7 +845,8 @@ test('CamInjChild strictly obeys getUserMedia & applyConstraints (exact/min/max/
         assert.equal(trLive.getSettings().width, 1280);
         assert.equal(trLive.getSettings().height, 720);
         assert.deepEqual(trLive.getConstraints(), { frameRate: 15 });
-        assert.equal(pageWin.__CAMERA_KERNEL__.applied.frameRate, 15);
+        assert.equal(pageWin.__CAMERA_KERNEL__, undefined);
+        assert.equal(child._kernelDiag.applied.frameRate, 15);
 
         await assert.rejects(
             () => trLive.applyConstraints({ frameRate: { exact: 120 } }),

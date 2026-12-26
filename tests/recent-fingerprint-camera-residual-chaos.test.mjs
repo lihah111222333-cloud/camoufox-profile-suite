@@ -1825,11 +1825,14 @@ test(`Chaos 3A (seed=${CHAOS_SEED}) [0ea616e + 154eb74]: camera-fingerprint + ca
     const makeMockContext = () => {
         const scripts = [];
         const exposed = [];
+        const routes = [];
         return {
             scripts,
             exposed,
+            routes,
             async addInitScript(src) { scripts.push(src); },
-            async exposeFunction(name, fn) { exposed.push({ name, fn }); }
+            async exposeFunction(name, fn) { exposed.push({ name, fn }); },
+            async route(url, fn) { routes.push({ url, fn }); }
         };
     };
 
@@ -1849,11 +1852,13 @@ test(`Chaos 3A (seed=${CHAOS_SEED}) [0ea616e + 154eb74]: camera-fingerprint + ca
     }
     assert.equal(ctx1.scripts.length, 0);
     assert.equal(ctx1.exposed.length, 0);
+    assert.equal(ctx1.routes.length, 0);
 
-    // Valid frames injection deduplicates exposeFunction on same context, then re-injects cleanly on new context after destroy
+    // Valid frames injection deduplicates network route bridge on same context without leaking exposeFunction globals
     assert.equal(await installCameraInjection(ctx1, { mode: '  FRAMES ', url: 'http://127.0.0.1:1/f.jpg', fps: 999 }), true);
     assert.equal(await installCameraInjection(ctx1, { mode: 'frames', url: 'http://127.0.0.1:1/f.jpg', fps: 999 }), true);
-    assert.equal(ctx1.exposed.length, 1, 'exposeFunction must only run once per live Playwright context');
+    assert.equal(ctx1.exposed.length, 0, 'exposeFunction must never leak __camoufoxPullCameraFrame__ onto page window');
+    assert.equal(ctx1.routes.length, 1, 'frame route bridge must only register once per live Playwright context');
     assert.equal(ctx1.scripts.length, 2);
 
     const ctx2 = makeMockContext(); // simulates new context after previous context destruction
@@ -2031,20 +2036,20 @@ test(`Chaos 3A (seed=${CHAOS_SEED}) [0ea616e + 154eb74]: camera-fingerprint + ca
     assert.ok(createdCanvases.length >= 1);
     assert.equal(createdCanvases[0].unwrapped.width, 1280);
     assert.equal(createdCanvases[0].unwrapped.height, CAMERA_DEFAULTS.height);
-    assert.equal(typeof pageMainWorld.__CAMERA_GESTURE__, 'function', '__CAMERA_GESTURE__ must be exposed to unwrapped page world');
+    assert.equal(pageMainWorld.__CAMERA_GESTURE__, undefined, '__CAMERA_GESTURE__ must NOT be exposed to page world');
+    assert.equal(pageMainWorld.__CAMERA_INJECTED__, undefined, '__CAMERA_INJECTED__ must NOT be exposed to page world');
+    assert.equal(pageMainWorld.__CAMERA_READY__, undefined, '__CAMERA_READY__ must NOT be exposed to page world');
+    assert.equal(pageMainWorld.__CAMERA_DIAG__, undefined, '__CAMERA_DIAG__ must NOT be exposed to page world');
 
     // Step 1: Run rAF + interval tick while IMG is 0x0 empty frame -> must safely no-op (0 drawImage calls, no NaN/div-by-zero)
     for (const fn of [...rafQueue.splice(0, rafQueue.length), ...intervalCallbacks]) fn();
     assert.equal(createdCanvases[0].unwrapped.drawCalls, 0, '0x0 empty frame must not invoke drawImage');
 
-    // Step 2: Populate valid frame dimensions & trigger yaw/pitch/mouth gesture -> must render on unwrapped uCtx cleanly
+    // Step 2: Populate valid frame dimensions -> must render onto unwrapped uCtx cleanly with zero globals leaked
     currentImgDims = { width: 640, height: 480 };
-    assert.equal(pageMainWorld.__CAMERA_GESTURE__('unknown_action', 500), false);
-    assert.equal(pageMainWorld.__CAMERA_GESTURE__('turn', 500), true);
-    assert.equal(pageMainWorld.__CAMERA_GESTURE__('mouth', 500), true);
     simNow += 250;
     for (const fn of [...rafQueue.splice(0, rafQueue.length), ...intervalCallbacks]) fn();
-    assert.ok(createdCanvases[0].unwrapped.drawCalls > 0, 'Valid frame + gesture must paint onto unwrapped canvas');
+    assert.ok(createdCanvases[0].unwrapped.drawCalls > 0, 'Valid frame must paint onto unwrapped canvas');
 });
 
 test(`Chaos 3B (seed=${CHAOS_SEED}) [0ea616e + 154eb74]: camera/kernel/child.sys.mjs rejects boolean/throwing constraints without TypeError, survives empty/truncated frame batches, and leaves zero leaked bitmaps/timers across mid-decode didDestroy & re-injection`, async () => {

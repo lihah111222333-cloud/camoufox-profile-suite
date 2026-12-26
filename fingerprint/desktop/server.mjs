@@ -2469,6 +2469,8 @@ const TIMEZONE_METRO_COORDINATES = Object.freeze({
     'Asia/Seoul': { latitude: 37.5665, longitude: 126.9780 },
     'Asia/Singapore': { latitude: 1.3521, longitude: 103.8198 },
     'Asia/Hong_Kong': { latitude: 22.3193, longitude: 114.1694 },
+    'Asia/Macau': { latitude: 22.1987, longitude: 113.5439 },
+    'Asia/Macao': { latitude: 22.1987, longitude: 113.5439 },
     'Asia/Taipei': { latitude: 25.0330, longitude: 121.5654 },
     'Asia/Shanghai': { latitude: 31.2304, longitude: 121.4737 },
     'Asia/Bangkok': { latitude: 13.7563, longitude: 100.5018 },
@@ -2536,6 +2538,7 @@ const TZ_COUNTRY_MAP = Object.freeze({
     'America/Sao_Paulo': 'BR', 'America/Mexico_City': 'MX', 'America/Argentina/Buenos_Aires': 'AR',
     'America/Bogota': 'CO', 'America/Santiago': 'CL', 'America/Lima': 'PE',
     'Asia/Tokyo': 'JP', 'Asia/Seoul': 'KR', 'Asia/Shanghai': 'CN', 'Asia/Taipei': 'TW', 'Asia/Hong_Kong': 'HK',
+    'Asia/Macau': 'MO', 'Asia/Macao': 'MO',
     'Asia/Singapore': 'SG', 'Asia/Kuala_Lumpur': 'MY', 'Asia/Kuching': 'MY', 'Asia/Bangkok': 'TH',
     'Asia/Ho_Chi_Minh': 'VN', 'Asia/Saigon': 'VN', 'Asia/Phnom_Penh': 'KH', 'Asia/Vientiane': 'LA',
     'Asia/Yangon': 'MM', 'Asia/Jakarta': 'ID', 'Asia/Manila': 'PH',
@@ -3035,7 +3038,14 @@ function resolveProfileGeoAndLocale(profile, preset, proxy, { allowUnverifiedPro
         || (profile?.timezone ? TZ_COUNTRY_MAP[profile.timezone] : null)
         || inferredHostCountry
         || null;
-    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, proxy?.last_timezone || profile?.timezone || hostTz || null) : null;
+    const proxyTzIsForeignAlias = Boolean(
+        proxy?.last_country
+        && proxy?.last_timezone
+        && TZ_COUNTRY_MAP[proxy.last_timezone]
+        && TZ_COUNTRY_MAP[proxy.last_timezone] !== String(proxy.last_country).trim().toUpperCase()
+    );
+    const effectiveProxyTzHint = !proxyTzIsForeignAlias ? proxy?.last_timezone : null;
+    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, effectiveProxyTzHint || profile?.timezone || hostTz || null) : null;
     const rawPrimary = Array.isArray(profile?.languages) && profile.languages.length > 0
         ? String(profile.languages[0]).trim()
         : String(overrides.ui_locale || countryGeo?.primaryLang || 'en-US').trim();
@@ -3049,14 +3059,8 @@ function resolveProfileGeoAndLocale(profile, preset, proxy, { allowUnverifiedPro
         ? expandedLangs
         : [primaryBcp47, ...expandedLangs.filter((x) => x.toLowerCase() !== primaryBcp47.toLowerCase())];
 
-    const proxyTzIsForeignAlias = Boolean(
-        proxy?.last_country
-        && proxy?.last_timezone
-        && TZ_COUNTRY_MAP[proxy.last_timezone]
-        && TZ_COUNTRY_MAP[proxy.last_timezone] !== String(proxy.last_country).trim().toUpperCase()
-    );
     const timezone = profile?.timezone
-        || (!proxyTzIsForeignAlias ? proxy?.last_timezone : null)
+        || effectiveProxyTzHint
         || (isDirect ? (countryGeo?.timeZone || hostTz) : countryGeo?.timeZone)
         || proxy?.last_timezone
         || (isDirect ? hostTz : 'America/New_York');
@@ -3656,6 +3660,16 @@ async function probeSocks5UdpStunExitIpv4(
 export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkConfig = {}, probeOptions = {}) {
     const normalized = normalizeNetworkConfig(rawNetworkConfig);
     const proxyKind = String(proxy?.kind || 'socks5').toLowerCase();
+    if (proxyKind === 'http' || proxyKind === 'https') {
+        if (normalized.udp_mode !== 'block-udp' || normalized.tcp2udp_enable !== false) {
+            return {
+                ...rawNetworkConfig,
+                udp_mode: 'block-udp',
+                tcp2udp_enable: false
+            };
+        }
+        return rawNetworkConfig;
+    }
     const probeTimeoutMs = Number.isInteger(probeOptions?.timeoutMs) && probeOptions.timeoutMs > 0
         ? probeOptions.timeoutMs
         : 1200;
@@ -3769,7 +3783,7 @@ const TELEMETRY_CORS_ALLOW_HEADERS = [
 
 const ISO2_TO_ISO3_COUNTRY = Object.freeze({
     US: 'USA', JP: 'JPN', GB: 'GBR', DE: 'DEU', FR: 'FRA', CA: 'CAN', AU: 'AUS',
-    SG: 'SGP', HK: 'HKG', TW: 'TWN', KR: 'KOR', NL: 'NLD', CH: 'CHE', SE: 'SWE',
+    SG: 'SGP', HK: 'HKG', MO: 'MAC', TW: 'TWN', KR: 'KOR', NL: 'NLD', CH: 'CHE', SE: 'SWE',
     BR: 'BRA', IN: 'IND', MX: 'MEX', ES: 'ESP', IT: 'ITA', TR: 'TUR', EG: 'EGY',
     CN: 'CHN', VN: 'VNM', TH: 'THA', ID: 'IDN', PH: 'PHL', MY: 'MYS', PL: 'POL',
     AT: 'AUT', BE: 'BEL', DK: 'DNK', FI: 'FIN', NO: 'NOR', IE: 'IRL', PT: 'PRT',
@@ -6770,10 +6784,13 @@ function resolveStudioCanvasNoise({
             : process.env.CAMOUFOX_CANVAS_NOISE === 'false'
                 ? false
                 : undefined);
+    const resolvedHostCpu = hostCpuModel !== undefined
+        ? hostCpuModel
+        : (hostPlatform === process.platform ? String(os.cpus()?.[0]?.model || '') : '');
     const builderDecision = resolveDefaultCanvasNoise({
         targetOs,
         hostPlatform,
-        hostCpuModel: hostCpuModel !== undefined ? hostCpuModel : (hostPlatform === process.platform ? String(os.cpus()?.[0]?.model || '') : ''),
+        hostCpuModel: resolvedHostCpu,
         webglDonor,
         cloudMode: Boolean(cloudMode),
         headless,
@@ -6786,6 +6803,18 @@ function resolveStudioCanvasNoise({
     // always default canvas_noise to true unless explicitly overridden to 'real'/false.
     if (!usesHostDisplay(headless, cloudMode) || hostPlatform === 'linux') {
         return true;
+    }
+    // Same-host Apple Silicon multi-profile isolation (aligned with resolveDefaultCanvasNoise):
+    // enable Gecko CanvasRandomization by default so multiple profiles on the same Apple Silicon Mac
+    // do not share identical raw Canvas 2D hashes (explicit 'real'/false/'off'/'0' still opts out).
+    const normalizedTargetOs = String(targetOs || '').trim().toLowerCase();
+    if (normalizedTargetOs === 'macos' || normalizedTargetOs === 'mac' || normalizedTargetOs === 'darwin') {
+        const hostIsAppleSilicon =
+            /\bapple\s+m\d/i.test(String(resolvedHostCpu || '')) ||
+            (String(resolvedHostCpu || '') === '' && hostPlatform === 'darwin' && process.arch === 'arm64');
+        if (hostIsAppleSilicon) {
+            return true;
+        }
     }
     return Boolean(builderDecision);
 }
@@ -8016,6 +8045,130 @@ async function isLoopbackHttpEndpointReachable(urlString, timeoutMs = 350) {
     });
 }
 
+const INERT_GEOLOCATION_PROVIDER_URL = 'data:application/json,{}';
+const VALID_WEBRTC_SRFLX_STATUSES = new Set(['verified', 'leaked', 'blocked_or_unavailable', 'skipped']);
+const SELF_AUDIT_FP_SUMMARY_KEYS = Object.freeze([
+    'ua',
+    'platform',
+    'cores',
+    'webglVendor',
+    'webglRenderer',
+    'canvasHash',
+    'audioSampleRate',
+    'screen',
+    'dpr',
+    'timezone',
+    'language',
+    'voicesCount',
+    'webrtcSrflxStatus',
+    'webrtcCandidatesCount',
+    'mediaDevicesTimedOut',
+    'permissionsTimedOut'
+]);
+
+function sanitizeSelfAuditFpSummary(rawSummary) {
+    if (!rawSummary || typeof rawSummary !== 'object' || Array.isArray(rawSummary)) {
+        return null;
+    }
+    const out = {};
+    let populated = 0;
+    for (const key of SELF_AUDIT_FP_SUMMARY_KEYS) {
+        if (!Object.hasOwn(rawSummary, key)) continue;
+        const val = rawSummary[key];
+        if (val === null) {
+            out[key] = null;
+            populated += 1;
+            continue;
+        }
+        if (key === 'webrtcSrflxStatus') {
+            const s = typeof val === 'string' ? val.trim() : '';
+            out[key] = VALID_WEBRTC_SRFLX_STATUSES.has(s) ? s : null;
+            populated += 1;
+            continue;
+        }
+        if (key === 'mediaDevicesTimedOut' || key === 'permissionsTimedOut') {
+            out[key] = Boolean(val);
+            populated += 1;
+            continue;
+        }
+        if (key === 'cores' || key === 'audioSampleRate' || key === 'dpr' || key === 'voicesCount' || key === 'webrtcCandidatesCount') {
+            const num = Number(val);
+            out[key] = Number.isFinite(num) ? num : null;
+            populated += 1;
+            continue;
+        }
+        if (typeof val === 'string') {
+            out[key] = sanitizeTelemetryText(val, 240);
+            populated += 1;
+        }
+    }
+    return populated > 0 ? out : null;
+}
+
+function resolveExpectedPublicExitIpForAudit(proxy, { ipReputation = null, relay = null, isPinnedRelay = false } = {}) {
+    const rawLiveIp = typeof ipReputation?.ip === 'string' ? ipReputation.ip.trim() : '';
+    const livePublicIpv4 = rawLiveIp && net.isIP(rawLiveIp) === 4 && !isLocalOrPrivateTarget(rawLiveIp).isLocalOrPrivate
+        ? rawLiveIp
+        : null;
+    const isRotating = Boolean(
+        isDynamicRotatingProxyConfig(proxy) ||
+        isPinnedRelay ||
+        relay?.isPinnedRelay
+    );
+    if (isRotating) {
+        return livePublicIpv4;
+    }
+    return livePublicIpv4 || (isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null);
+}
+
+function resolveSelfAuditStunServers({ proxyBound = false, udpMode = null, udpSupported = null, env = process.env } = {}) {
+    if (udpMode === 'block-udp') return [];
+    if (proxyBound && udpSupported !== true) return [];
+    const envRaw = String(env?.CAMOUFOX_SELF_AUDIT_STUN_SERVERS ?? '').trim();
+    if (envRaw.toLowerCase() === 'off' || envRaw === '0') return [];
+    const candidates = envRaw
+        ? envRaw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+        : ['stun:stun.l.google.com:19302'];
+    return candidates
+        .filter((u) => /^stuns?:[^\s]+$/i.test(u))
+        .slice(0, 3);
+}
+
+function evaluateExitIpLaunchGuard({ proxy = null, ipReputation = null, profile = null, options = {}, env = process.env } = {}) {
+    const proxyBound = Boolean(proxy && proxy.host && proxy.port && proxy.kind !== 'wireguard');
+    const rawVerdictStr = String(ipReputation?.recommendation || ipReputation?.verdict || '').trim().toLowerCase();
+    const ipVerdict = rawVerdictStr ? (sanitizeTelemetryText(rawVerdictStr, 48) || null) : null;
+    const ipBlacklisted = ipReputation?.flags?.isBlacklisted === true;
+    const rawIpScore = typeof ipReputation?.overallScore === 'number' && Number.isFinite(ipReputation.overallScore)
+        ? ipReputation.overallScore
+        : (typeof ipReputation?.score === 'number' && Number.isFinite(ipReputation.score) ? ipReputation.score : null);
+    const rawReason = ipReputation?.shortReasonEn || ipReputation?.shortReasonZh || '';
+    const reason = rawReason ? (sanitizeTelemetryText(rawReason, 96) || null) : null;
+    const ip = typeof ipReputation?.ip === 'string' && ipReputation.ip.trim()
+        ? (sanitizeTelemetryHost(ipReputation.ip.trim()) || null)
+        : (isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null);
+
+    const highRisk = Boolean(proxyBound && (ipVerdict === 'reject' || ipBlacklisted));
+    const envAllowRaw = String(env?.CAMOUFOX_ALLOW_REJECT_EXIT ?? '').trim().toLowerCase();
+    const envAllow = envAllowRaw === '1' || envAllowRaw === 'true';
+    const optAllow = options?.allowRejectExit === true || options?.allow_reject_exit === true;
+    const profileAllow = profile?.overrides?.allow_reject_exit === true || profile?.overrides?.allowRejectExit === true;
+    const proxyAllow = proxy?.allow_reject_exit === true || proxy?.allowRejectExit === true;
+    const overridden = Boolean(highRisk && (envAllow || optAllow || profileAllow || proxyAllow));
+
+    return {
+        blocked: Boolean(highRisk && !overridden),
+        overridden,
+        highRisk,
+        code: highRisk && !overridden ? 'HIGH_RISK_EXIT_IP_REJECTED' : null,
+        ip,
+        ipVerdict,
+        ipBlacklisted,
+        ipScore: rawIpScore,
+        reason
+    };
+}
+
 function summarizeFingerprintAndVpnAudit(auditPayload, meta = {}) {
     const checks = Array.isArray(auditPayload?.checks) ? auditPayload.checks : [];
     const failedChecks = Array.isArray(auditPayload?.failedChecks) ? auditPayload.failedChecks : [];
@@ -8039,30 +8192,62 @@ function summarizeFingerprintAndVpnAudit(auditPayload, meta = {}) {
         mediaDevices: findVectorOk(/摄像头|媒体设备|Media/i),
         webdriverHidden: findVectorOk(/WebDriver|WebIDL\s*构造器|自动化|Automation/i)
     };
-    const webrtcLeakDetected = vectors.webrtcNoLeak === false;
+    const fpSummary = sanitizeSelfAuditFpSummary(auditPayload?.fpSummary);
+    const rawSrflxStatus = typeof auditPayload?.webrtcSrflxStatus === 'string'
+        ? auditPayload.webrtcSrflxStatus.trim()
+        : (typeof fpSummary?.webrtcSrflxStatus === 'string' ? fpSummary.webrtcSrflxStatus : '');
+    const webrtcSrflxStatus = VALID_WEBRTC_SRFLX_STATUSES.has(rawSrflxStatus) ? rawSrflxStatus : null;
+    const mediaDevicesTimedOut = typeof auditPayload?.mediaDevicesTimedOut === 'boolean'
+        ? auditPayload.mediaDevicesTimedOut
+        : (typeof fpSummary?.mediaDevicesTimedOut === 'boolean' ? fpSummary.mediaDevicesTimedOut : false);
+    const permissionsTimedOut = typeof auditPayload?.permissionsTimedOut === 'boolean'
+        ? auditPayload.permissionsTimedOut
+        : (typeof fpSummary?.permissionsTimedOut === 'boolean' ? fpSummary.permissionsTimedOut : false);
+
+    const webrtcLeakDetected = vectors.webrtcNoLeak === false || webrtcSrflxStatus === 'leaked';
     const passedCount = Number(auditPayload?.passedCount ?? 0);
     const totalCount = Number(auditPayload?.totalCount ?? checks.length ?? 0);
-    const allPassed = Boolean(auditPayload?.allPassed) && failedChecks.length === 0;
+    const proxyBound = Boolean(meta.proxyBound);
+    const expectedExitIp = meta.expectedExitIp ? String(meta.expectedExitIp).trim() : null;
+    const observedExitIp = meta.observedExitIp ? String(meta.observedExitIp).trim() : null;
+    const exitIpMismatch = meta.exitIpMismatch === true
+        || Boolean(proxyBound && expectedExitIp && observedExitIp && expectedExitIp !== observedExitIp);
+    const exitIpUnverified = meta.exitIpVerified === false;
+    const vpnIneffective = meta.vpnEffective === false;
+    const vpnRoutingDegraded = exitIpMismatch || exitIpUnverified || vpnIneffective;
+    const checksAllPassed = Boolean(auditPayload?.allPassed) && failedChecks.length === 0 && !webrtcLeakDetected;
+    const allPassed = checksAllPassed && !vpnRoutingDegraded;
     const status = webrtcLeakDetected
         ? 'webrtc_leak'
-        : (allPassed ? 'pass' : 'partial_fail');
+        : (!checksAllPassed
+            ? 'partial_fail'
+            : (exitIpMismatch
+                ? 'exit_ip_mismatch'
+                : (vpnRoutingDegraded ? 'vpn_degraded' : 'pass')));
     const vpnRouting = {
-        proxyBound: Boolean(meta.proxyBound),
+        proxyBound,
         proxyKind: meta.proxyKind || null,
         activeEngine: meta.activeEngine || null,
         fallbackFromNetd: Boolean(meta.fallbackFromNetd),
         dnsMode: meta.dnsMode || null,
         udpMode: meta.udpMode || null,
         udpSupported: meta.udpSupported ?? null,
-        expectedExitIp: meta.expectedExitIp || null,
-        observedExitIp: meta.observedExitIp || null,
+        expectedExitIp,
+        observedExitIp,
         exitIpVerified: meta.exitIpVerified ?? null,
-        webrtcNoLeak: vectors.webrtcNoLeak
+        exitIpMismatch,
+        vpnEffective: meta.vpnEffective ?? null,
+        webrtcNoLeak: vectors.webrtcNoLeak,
+        webrtcSrflxStatus
     };
     return {
         status,
         fingerprintEffective: allPassed,
         webrtcLeakDetected,
+        webrtcSrflxStatus,
+        mediaDevicesTimedOut,
+        permissionsTimedOut,
+        fpSummary,
         passedCount,
         totalCount,
         allPassed,
@@ -10544,6 +10729,264 @@ function clampXulStoreWindowBounds(browserDataDir, outerW, outerH) {
     }
 }
 
+function emitLaunchVpnEffectiveTelemetry({
+    profile,
+    preset,
+    launchBundle,
+    vpnTelemetrySnapshot,
+    effectiveCloudMode = false
+} = {}) {
+    if (!vpnTelemetrySnapshot) return;
+    const isCloud = Boolean(effectiveCloudMode);
+    appendStudioRuntimeLog(vpnTelemetrySnapshot.level, 'vpn-effective', vpnTelemetrySnapshot.message, {
+        profileId: profile?.id || null,
+        presetId: preset?.presetId || null,
+        deviceModel: preset?.deviceModel || null,
+        os: preset?.os || null,
+        cloudMode: isCloud,
+        quotaFixedLimitKb: launchBundle?.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
+        webgpuBlacklistCode: launchBundle?.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+        canvasNoiseActive: Boolean(launchBundle?.canvasNoiseActive),
+        vpnEffective: vpnTelemetrySnapshot.context?.vpnEffective ?? null,
+        activeEngine: vpnTelemetrySnapshot.context?.activeEngine ?? null,
+        dnsMode: vpnTelemetrySnapshot.context?.dnsMode ?? null,
+        exitIpVerified: vpnTelemetrySnapshot.context?.exitIpVerified ?? null
+    });
+    try {
+        const tel = getAdminTelemetry();
+        tel?.capture?.({
+            level: vpnTelemetrySnapshot.level,
+            category: 'vpn-effective',
+            message: vpnTelemetrySnapshot.message,
+            context: {
+                ...(vpnTelemetrySnapshot.context || {}),
+                cloudMode: isCloud,
+                canvasNoiseActive: Boolean(launchBundle?.canvasNoiseActive),
+                webgpuBlacklistCode: launchBundle?.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null
+            }
+        });
+        if (vpnTelemetrySnapshot.level === 'error') {
+            void tel?.flush?.()?.catch?.(() => {});
+        }
+    } catch { /* ignore */ }
+}
+
+function emitSelfAuditTelemetry({
+    profile,
+    safeTelemetryProfileName = null,
+    preset,
+    geoLocale,
+    browser,
+    relay,
+    launchBundle,
+    vpnCtx,
+    summary = null,
+    summaryMsg = '',
+    durationMs = 0,
+    auditOutcome = 'completed',
+    auditEvalError = null,
+    effectiveCloudMode = false
+} = {}) {
+    const isCloud = Boolean(effectiveCloudMode);
+    try {
+        const tel = getAdminTelemetry();
+        if (!tel || typeof tel.capture !== 'function') return;
+        if (auditOutcome !== 'completed' || !summary) {
+            tel.capture({
+                level: 'warn',
+                category: 'self-audit',
+                message: summaryMsg || `Self-audit incomplete (${auditOutcome}) after ${durationMs}ms (${preset?.presetId || 'unknown'}, ${geoLocale?.country || 'direct'}/${geoLocale?.primaryLang || 'unknown'})`,
+                context: {
+                    profileId: profile?.id || null,
+                    profileName: safeTelemetryProfileName,
+                    presetId: preset?.presetId || null,
+                    os: preset?.os || null,
+                    cloudMode: isCloud,
+                    country: geoLocale?.country || null,
+                    timezone: geoLocale?.timezone || null,
+                    primaryLang: geoLocale?.primaryLang || null,
+                    browserKind: browser?.kind || null,
+                    browserVersion: browser?.version || null,
+                    netdEngine: relay?.engine || null,
+                    canvasNoiseActive: Boolean(launchBundle?.canvasNoiseActive),
+                    webgpuBlacklistCode: launchBundle?.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                    status: auditOutcome,
+                    durationMs,
+                    evalError: auditEvalError,
+                    fingerprintEffective: null,
+                    vpnEffective: vpnCtx?.vpnEffective ?? null,
+                    vpnRouting: {
+                        proxyBound: Boolean(vpnCtx?.proxyBound),
+                        proxyKind: vpnCtx?.proxyKind || null,
+                        activeEngine: vpnCtx?.activeEngine || null,
+                        fallbackFromNetd: Boolean(vpnCtx?.fallbackFromNetd),
+                        dnsMode: vpnCtx?.dnsMode || null,
+                        udpMode: vpnCtx?.udpMode || null,
+                        udpSupported: vpnCtx?.udpSupported ?? null,
+                        expectedExitIp: vpnCtx?.expectedExitIp || null,
+                        observedExitIp: vpnCtx?.observedExitIp || null,
+                        exitIpVerified: vpnCtx?.exitIpVerified ?? null,
+                        exitIpMismatch: Boolean(vpnCtx?.exitIpMismatch),
+                        vpnEffective: vpnCtx?.vpnEffective ?? null
+                    }
+                }
+            });
+            return;
+        }
+        const failedChecks = Array.isArray(summary.failedChecks) ? summary.failedChecks : [];
+        const level = (summary.webrtcLeakDetected || summary.status === 'exit_ip_mismatch')
+            ? 'error'
+            : ((!summary.allPassed || failedChecks.length > 0) ? 'warn' : 'info');
+        tel.capture({
+            level,
+            category: 'self-audit',
+            message: summaryMsg,
+            context: {
+                profileId: profile?.id || null,
+                profileName: safeTelemetryProfileName,
+                presetId: preset?.presetId || null,
+                os: preset?.os || null,
+                cloudMode: isCloud,
+                country: geoLocale?.country || null,
+                timezone: geoLocale?.timezone || null,
+                primaryLang: geoLocale?.primaryLang || null,
+                languages: geoLocale?.languages || [],
+                browserKind: browser?.kind || null,
+                browserVersion: browser?.version || null,
+                netdEngine: relay?.engine || null,
+                canvasNoiseActive: Boolean(launchBundle?.canvasNoiseActive),
+                webgpuBlacklistCode: launchBundle?.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                status: summary.status,
+                durationMs,
+                fingerprintEffective: summary.fingerprintEffective,
+                webrtcLeakDetected: summary.webrtcLeakDetected,
+                webrtcSrflxStatus: summary.webrtcSrflxStatus ?? null,
+                mediaDevicesTimedOut: Boolean(summary.mediaDevicesTimedOut),
+                permissionsTimedOut: Boolean(summary.permissionsTimedOut),
+                fpSummary: summary.fpSummary || null,
+                vpnEffective: Boolean(vpnCtx?.vpnEffective) && !summary.webrtcLeakDetected && !summary.vpnRouting?.exitIpMismatch,
+                vectors: summary.vectors,
+                vpnRouting: summary.vpnRouting,
+                passedCount: summary.passedCount,
+                totalCount: summary.totalCount,
+                allPassed: summary.allPassed,
+                failedChecks
+            }
+        });
+        if (failedChecks.length > 0 || !summary.allPassed || summary.webrtcLeakDetected) {
+            void tel.flush?.()?.catch?.(() => {});
+        }
+    } catch { /* ignore */ }
+}
+
+function isStartPageLocationHref(curHref, expectedStartPageUrl) {
+    const cur = String(curHref || '').trim();
+    const expected = String(expectedStartPageUrl || '').trim();
+    if (!cur || !expected || !cur.startsWith('file://') || !expected.startsWith('file://')) {
+        return false;
+    }
+    return cur === expected || cur.startsWith(`${expected}#`) || cur.startsWith(`${expected}?`);
+}
+
+async function restoreExtraTabsViaStartPage({
+    startTab,
+    startPageUrl,
+    extraUrls = [],
+    pwContext,
+    isSessionActive = () => true,
+    tabTracker = null
+} = {}) {
+    const isStillOnStartPage = () => {
+        try {
+            return isStartPageLocationHref(startTab?.url?.(), startPageUrl);
+        } catch {
+            return false;
+        }
+    };
+    const cleanupRestoreAnchorSafely = async () => {
+        if (!isStillOnStartPage()) return;
+        await startTab.evaluate((expectedUrl) => {
+            const cur = String(window?.location?.href || '').trim();
+            const proto = String(window?.location?.protocol || '').toLowerCase();
+            if (proto !== 'file:' || !(cur === expectedUrl || cur.startsWith(`${expectedUrl}#`) || cur.startsWith(`${expectedUrl}?`))) {
+                return false;
+            }
+            document.getElementById('cfx-restore-tab-anchor')?.remove();
+            return true;
+        }, startPageUrl).catch(() => {});
+    };
+
+    try {
+        for (const extraUrl of extraUrls) {
+            if (!isSessionActive()) break;
+            if (!isStillOnStartPage()) break;
+            let openedPage = null;
+            try {
+                const injectResult = await startTab.evaluate(({ href, expectedUrl }) => {
+                    const cur = String(window?.location?.href || '').trim();
+                    const proto = String(window?.location?.protocol || '').toLowerCase();
+                    if (proto !== 'file:' || !(cur === expectedUrl || cur.startsWith(`${expectedUrl}#`) || cur.startsWith(`${expectedUrl}?`))) {
+                        return { ok: false, reason: 'navigated_away' };
+                    }
+                    let el = document.getElementById('cfx-restore-tab-anchor');
+                    if (!el) {
+                        el = document.createElement('a');
+                        el.id = 'cfx-restore-tab-anchor';
+                        el.target = '_blank';
+                        el.rel = 'noopener noreferrer';
+                        el.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;z-index:2147483647;pointer-events:auto;';
+                        document.body?.appendChild(el);
+                    }
+                    el.href = href;
+                    return { ok: true };
+                }, { href: extraUrl, expectedUrl: startPageUrl });
+                if (!injectResult?.ok) break;
+                if (!isSessionActive() || !isStillOnStartPage()) {
+                    await cleanupRestoreAnchorSafely();
+                    break;
+                }
+                const popupPromise = pwContext.waitForEvent('page', { timeout: 3000 }).catch(() => null);
+                try {
+                    await startTab.click('#cfx-restore-tab-anchor', { force: true, noWaitAfter: true, timeout: 3000 });
+                    openedPage = await popupPromise;
+                } finally {
+                    await cleanupRestoreAnchorSafely();
+                }
+                if (!openedPage && isSessionActive() && isStillOnStartPage()) {
+                    const retryPopupPromise = pwContext.waitForEvent('page', { timeout: 3500 }).catch(() => null);
+                    const openResult = await startTab.evaluate(({ href, expectedUrl }) => {
+                        const cur = String(window?.location?.href || '').trim();
+                        const proto = String(window?.location?.protocol || '').toLowerCase();
+                        if (proto !== 'file:' || !(cur === expectedUrl || cur.startsWith(`${expectedUrl}#`) || cur.startsWith(`${expectedUrl}?`))) {
+                            return { ok: false, reason: 'navigated_away' };
+                        }
+                        window.open(href, '_blank', 'noopener,noreferrer');
+                        return { ok: true };
+                    }, { href: extraUrl, expectedUrl: startPageUrl }).catch(() => ({ ok: false }));
+                    if (!openResult?.ok) break;
+                    openedPage = await retryPopupPromise;
+                }
+                if (openedPage) {
+                    tabTracker?.markRestoreTabOpened?.(extraUrl, openedPage);
+                } else {
+                    console.warn(`[Camoufox Studio] Session tab restore did not open page for ${extraUrl}`);
+                }
+            } catch (restoreErr) {
+                await cleanupRestoreAnchorSafely();
+                console.warn(`[Camoufox Studio] Session tab restore failed for ${extraUrl}: ${restoreErr?.message || restoreErr}`);
+            }
+        }
+        await cleanupRestoreAnchorSafely();
+        if (isSessionActive() && isStillOnStartPage()) {
+            await startTab.bringToFront?.().catch(() => {});
+        }
+    } finally {
+        if (isSessionActive()) {
+            tabTracker?.scheduleSave?.({ reason: 'restore-done' });
+        }
+    }
+}
+
 async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir, networkConfig = {}, projectName = '', options = {}) {
     // Line A safety guardrail: never launch Account Vault managed (`acct-*` / `vaultManaged: true`)
     // profiles directly through Line A `browser-data` — route through Account Manager / unified launcher.
@@ -11135,32 +11578,29 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             ipReputation,
             ipv4OnlyProxy: ipv4OnlyLaunch
         });
-        if (!effectiveCloudMode) {
-            appendStudioRuntimeLog(vpnTelemetrySnapshot.level, 'vpn-effective', vpnTelemetrySnapshot.message, {
-                profileId: profile.id,
-                presetId: preset.presetId,
-                deviceModel: preset.deviceModel,
-                os: preset.os,
-                quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
-                webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
-                canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive),
-                vpnEffective: vpnTelemetrySnapshot.context?.vpnEffective ?? null,
-                activeEngine: vpnTelemetrySnapshot.context?.activeEngine ?? null,
-                dnsMode: vpnTelemetrySnapshot.context?.dnsMode ?? null,
-                exitIpVerified: vpnTelemetrySnapshot.context?.exitIpVerified ?? null
-            });
-            try {
-                const tel = getAdminTelemetry();
-                tel.capture({
-                    level: vpnTelemetrySnapshot.level,
-                    category: 'vpn-effective',
-                    message: vpnTelemetrySnapshot.message,
-                    context: vpnTelemetrySnapshot.context
-                });
-                if (vpnTelemetrySnapshot.level === 'error') {
-                    void tel.flush?.().catch(() => {});
-                }
-            } catch { /* ignore */ }
+        emitLaunchVpnEffectiveTelemetry({
+            profile,
+            preset,
+            launchBundle,
+            vpnTelemetrySnapshot,
+            effectiveCloudMode
+        });
+
+        // Fail-closed guard: refuse launching proxied profiles over rejected or blacklisted exit IPs
+        // unless explicitly opted out via CAMOUFOX_ALLOW_REJECT_EXIT=1, options.allowRejectExit,
+        // profile.overrides.allow_reject_exit, or proxy.allow_reject_exit.
+        const exitIpGuard = evaluateExitIpLaunchGuard({
+            proxy,
+            ipReputation,
+            profile,
+            options
+        });
+        if (exitIpGuard.blocked) {
+            throw new RpcError(
+                403,
+                `环境 #${profile.serial_number || profile.id} 代理出口 IP (${exitIpGuard.ip || 'unknown'}) 风险判定为 ${exitIpGuard.ipBlacklisted ? '黑名单' : exitIpGuard.ipVerdict}${exitIpGuard.reason ? ` (${exitIpGuard.reason})` : ''}，已阻止启动（如需强制放行请设置 CAMOUFOX_ALLOW_REJECT_EXIT=1 或 allowRejectExit）。`,
+                exitIpGuard.code
+            );
         }
 
         // Generate local startup dashboard (`start.html`) with live 18-vector runtime & hardware coherence self-audit as Tab 1
@@ -11186,7 +11626,18 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 os: preset.os,
                 cloudMode: Boolean(effectiveCloudMode),
                 country: geoLocale.country || null,
-                expectedPublicIp: isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null,
+                expectedPublicIp: resolveExpectedPublicExitIpForAudit(proxy, {
+                    ipReputation,
+                    relay,
+                    isPinnedRelay: usePinnedRelayForProfile
+                }),
+                udpMode: vpnTelemetrySnapshot.context?.udpMode ?? null,
+                udpSupported: vpnTelemetrySnapshot.context?.udpSupported ?? null,
+                webrtcStunServers: resolveSelfAuditStunServers({
+                    proxyBound: Boolean(vpnTelemetrySnapshot.context?.proxyBound),
+                    udpMode: vpnTelemetrySnapshot.context?.udpMode ?? null,
+                    udpSupported: vpnTelemetrySnapshot.context?.udpSupported ?? null
+                }),
                 ipv4OnlyProxy: launchBundle.firefoxUserPrefs?.['network.dns.disableIPv6'] === true,
                 forbidWebSerial: launchBundle.firefoxUserPrefs?.['dom.webserial.enabled'] === false,
                 cores: geoLocale.effectiveCores,
@@ -12639,45 +13090,22 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             cloudMode: Boolean(effectiveCloudMode),
                             ...session.lastSelfAudit
                         });
-                        if (!effectiveCloudMode) {
-                            try {
-                                const tel = getAdminTelemetry();
-                                tel.capture({
-                                    level: 'warn',
-                                    category: 'self-audit',
-                                    message: `Self-audit incomplete (${auditOutcome}) after ${Date.now() - auditStartedAt}ms (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`,
-                                    context: {
-                                        profileId: profile.id,
-                                        profileName: safeTelemetryProfileName,
-                                        presetId: preset.presetId,
-                                        os: preset.os,
-                                        country: geoLocale.country || null,
-                                        timezone: geoLocale.timezone || null,
-                                        primaryLang: geoLocale.primaryLang || null,
-                                        browserKind: browser.kind,
-                                        browserVersion: browser.version || null,
-                                        netdEngine: relay?.engine || null,
-                                        status: auditOutcome,
-                                        durationMs: Date.now() - auditStartedAt,
-                                        evalError: auditEvalError,
-                                        fingerprintEffective: null,
-                                        vpnEffective: vpnCtx.vpnEffective,
-                                        vpnRouting: {
-                                            proxyBound: vpnCtx.proxyBound,
-                                            proxyKind: vpnCtx.proxyKind,
-                                            activeEngine: vpnCtx.activeEngine,
-                                            fallbackFromNetd: vpnCtx.fallbackFromNetd,
-                                            dnsMode: vpnCtx.dnsMode,
-                                            udpMode: vpnCtx.udpMode,
-                                            udpSupported: vpnCtx.udpSupported,
-                                            expectedExitIp: vpnCtx.expectedExitIp,
-                                            observedExitIp: vpnCtx.observedExitIp,
-                                            exitIpVerified: vpnCtx.exitIpVerified
-                                        }
-                                    }
-                                });
-                            } catch {}
-                        }
+                        emitSelfAuditTelemetry({
+                            profile,
+                            safeTelemetryProfileName,
+                            preset,
+                            geoLocale,
+                            browser,
+                            relay,
+                            launchBundle,
+                            vpnCtx,
+                            summary: null,
+                            summaryMsg: incompleteMsg,
+                            durationMs: Date.now() - auditStartedAt,
+                            auditOutcome,
+                            auditEvalError,
+                            effectiveCloudMode
+                        });
                         return;
                     }
 
@@ -12691,31 +13119,44 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         udpSupported: vpnCtx.udpSupported,
                         expectedExitIp: vpnCtx.expectedExitIp,
                         observedExitIp: vpnCtx.observedExitIp,
-                        exitIpVerified: vpnCtx.exitIpVerified
+                        exitIpVerified: vpnCtx.exitIpVerified,
+                        exitIpMismatch: vpnCtx.exitIpMismatch,
+                        vpnEffective: vpnCtx.vpnEffective
                     });
                     const passed = summary.passedCount;
                     const total = summary.totalCount;
                     const failedChecks = summary.failedChecks;
+                    const effectiveAuditVpn = Boolean(vpnCtx.vpnEffective)
+                        && !summary.webrtcLeakDetected
+                        && !summary.vpnRouting?.exitIpMismatch;
                     session.lastSelfAudit = {
                         status: summary.status,
                         durationMs: Date.now() - auditStartedAt,
                         fingerprintEffective: summary.fingerprintEffective,
                         webrtcLeakDetected: summary.webrtcLeakDetected,
-                        vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                        webrtcSrflxStatus: summary.webrtcSrflxStatus,
+                        mediaDevicesTimedOut: summary.mediaDevicesTimedOut,
+                        permissionsTimedOut: summary.permissionsTimedOut,
+                        fpSummary: summary.fpSummary,
+                        vpnEffective: effectiveAuditVpn,
                         passedCount: passed,
                         totalCount: total,
                         allPassed: summary.allPassed,
                         failedChecks: Array.isArray(failedChecks) ? failedChecks.slice(0, 10) : []
                     };
-                    const summaryMsg = failedChecks.length === 0
+                    const summaryMsg = (failedChecks.length === 0 && summary.allPassed)
                         ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang}, vpn=${vpnCtx.activeEngine}:${vpnCtx.observedExitIp || vpnCtx.expectedExitIp || 'direct'})`
-                        : `Self-audit ${passed}/${total} ${summary.webrtcLeakDetected ? 'WEBRTC_LEAK' : 'FAIL'} (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
-                    if (failedChecks.length > 0) {
+                        : (failedChecks.length === 0
+                            ? `Self-audit ${passed}/${total} ${String(summary.status || 'degraded').toUpperCase()} (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang}, vpn=${vpnCtx.activeEngine}:${vpnCtx.observedExitIp || vpnCtx.expectedExitIp || 'direct'})`
+                            : `Self-audit ${passed}/${total} ${summary.webrtcLeakDetected ? 'WEBRTC_LEAK' : 'FAIL'} (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`);
+                    if (failedChecks.length > 0 || !summary.allPassed) {
                         console.warn(`[self-audit] [${profile.id}] ${summaryMsg}`);
                     } else {
                         console.log(`[self-audit] [${profile.id}] ${summaryMsg}`);
                     }
-                    const auditLevel = summary.webrtcLeakDetected ? 'error' : (failedChecks.length > 0 ? 'warn' : 'info');
+                    const auditLevel = (summary.webrtcLeakDetected || summary.status === 'exit_ip_mismatch')
+                        ? 'error'
+                        : ((!summary.allPassed || failedChecks.length > 0) ? 'warn' : 'info');
                     appendStudioRuntimeLog(auditLevel, 'self-audit', `[${profile.id}] ${summaryMsg}`, {
                         profileId: profile.id,
                         presetId: preset.presetId,
@@ -12728,9 +13169,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         allPassed: summary.allPassed,
                         fingerprintEffective: summary.fingerprintEffective,
                         webrtcLeakDetected: summary.webrtcLeakDetected,
-                        vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                        webrtcSrflxStatus: summary.webrtcSrflxStatus,
+                        mediaDevicesTimedOut: summary.mediaDevicesTimedOut,
+                        permissionsTimedOut: summary.permissionsTimedOut,
+                        fpSummary: summary.fpSummary,
+                        vpnEffective: effectiveAuditVpn,
                         quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
                         webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                        canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive),
                         failedChecks: session.lastSelfAudit.failedChecks
                     });
                     persistProfileSelfAuditSnapshot(profilesDir, profile.id, {
@@ -12741,45 +13187,24 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         cloudMode: Boolean(effectiveCloudMode),
                         quotaFixedLimitKb: launchBundle.firefoxUserPrefs?.[QUOTA_FIXED_LIMIT_PREF] ?? null,
                         webgpuBlacklistCode: launchBundle.firefoxUserPrefs?.['gfx.blacklist.webgpu'] ?? null,
+                        canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive),
                         ...session.lastSelfAudit
                     });
-                    if (!effectiveCloudMode) {
-                        try {
-                            const tel = getAdminTelemetry();
-                            tel.capture({
-                                level: summary.webrtcLeakDetected ? 'error' : (failedChecks.length > 0 ? 'warn' : 'info'),
-                                category: 'self-audit',
-                                message: summaryMsg,
-                                context: {
-                                    profileId: profile.id,
-                                    profileName: safeTelemetryProfileName,
-                                    presetId: preset.presetId,
-                                    os: preset.os,
-                                    country: geoLocale.country || null,
-                                    timezone: geoLocale.timezone || null,
-                                    primaryLang: geoLocale.primaryLang || null,
-                                    languages: geoLocale.languages || [],
-                                    browserKind: browser.kind,
-                                    browserVersion: browser.version || null,
-                                    netdEngine: relay?.engine || null,
-                                    status: summary.status,
-                                    durationMs: Date.now() - auditStartedAt,
-                                    fingerprintEffective: summary.fingerprintEffective,
-                                    webrtcLeakDetected: summary.webrtcLeakDetected,
-                                    vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
-                                    vectors: summary.vectors,
-                                    vpnRouting: summary.vpnRouting,
-                                    passedCount: passed,
-                                    totalCount: total,
-                                    allPassed: summary.allPassed,
-                                    failedChecks
-                                }
-                            });
-                            if (failedChecks.length > 0 || summary.webrtcLeakDetected) {
-                                void tel.flush?.().catch(() => {});
-                            }
-                        } catch {}
-                    }
+                    emitSelfAuditTelemetry({
+                        profile,
+                        safeTelemetryProfileName,
+                        preset,
+                        geoLocale,
+                        browser,
+                        relay,
+                        launchBundle,
+                        vpnCtx,
+                        summary,
+                        summaryMsg,
+                        durationMs: Date.now() - auditStartedAt,
+                        auditOutcome: 'completed',
+                        effectiveCloudMode
+                    });
                 })();
 
                 // Restore extra tabs asynchronously in the background INSIDE Window 0
@@ -12792,66 +13217,21 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 if (extraUrls.length > 0) {
                     tabTracker.setPendingRestoreUrls(extraUrls);
                     void (async () => {
-                        const isStillOnStartPage = () => {
-                            try {
-                                const cur = String(startTab.url() || '').trim();
-                                return cur === startPageUrl || cur.startsWith(`${startPageUrl}#`) || cur.startsWith(`${startPageUrl}?`);
-                            } catch {
-                                return false;
-                            }
-                        };
-                        try {
-                            for (const extraUrl of extraUrls) {
-                                if (session.closing || activeLocalProcesses.get(profile.id) !== session) break;
-                                if (!isStillOnStartPage()) break;
-                                let openedPage = null;
-                                try {
-                                    const popupPromise = pwContext.waitForEvent('page', { timeout: 3000 }).catch(() => null);
-                                    await startTab.evaluate((href) => {
-                                        let el = document.getElementById('cfx-restore-tab-anchor');
-                                        if (!el) {
-                                            el = document.createElement('a');
-                                            el.id = 'cfx-restore-tab-anchor';
-                                            el.target = '_blank';
-                                            el.rel = 'noopener noreferrer';
-                                            el.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;z-index:2147483647;pointer-events:auto;';
-                                            document.body?.appendChild(el);
-                                        }
-                                        el.href = href;
-                                    }, extraUrl);
-                                    if (!isStillOnStartPage()) break;
-                                    await startTab.click('#cfx-restore-tab-anchor', { force: true, noWaitAfter: true, timeout: 3000 });
-                                    openedPage = await popupPromise;
-                                    if (!openedPage && !session.closing && isStillOnStartPage()) {
-                                        const retryPopupPromise = pwContext.waitForEvent('page', { timeout: 3500 }).catch(() => null);
-                                        await startTab.evaluate((href) => {
-                                            window.open(href, '_blank', 'noopener,noreferrer');
-                                        }, extraUrl).catch(() => {});
-                                        openedPage = await retryPopupPromise;
-                                    }
-                                    if (openedPage) {
-                                        tabTracker.markRestoreTabOpened(extraUrl, openedPage);
-                                    } else {
-                                        console.warn(`[Camoufox Studio] Session tab restore did not open page for ${extraUrl}`);
-                                    }
-                                } catch (restoreErr) {
-                                    console.warn(`[Camoufox Studio] Session tab restore failed for ${extraUrl}: ${restoreErr?.message || restoreErr}`);
-                                }
-                            }
-                            if (isStillOnStartPage()) {
-                                await startTab.evaluate(() => {
+                        await restoreExtraTabsViaStartPage({
+                            startTab,
+                            startPageUrl,
+                            extraUrls,
+                            pwContext,
+                            isSessionActive: () => !session.closing && activeLocalProcesses.get(profile.id) === session,
+                            tabTracker
+                        });
+                        if (isStartPageLocationHref(startTab.url?.(), startPageUrl)) {
+                            await startTab.evaluate((expectedUrl) => {
+                                const cur = String(window?.location?.href || '').trim();
+                                if (window?.location?.protocol === 'file:' && (cur === expectedUrl || cur.startsWith(`${expectedUrl}#`) || cur.startsWith(`${expectedUrl}?`))) {
                                     document.getElementById('cfx-restore-tab-anchor')?.remove();
-                                }).catch(() => {});
-                            }
-                            if (!session.closing && activeLocalProcesses.get(profile.id) === session) {
-                                if (isStillOnStartPage()) {
-                                    await startTab.bringToFront().catch(() => {});
                                 }
-                            }
-                        } finally {
-                            if (!session.closing) {
-                                tabTracker.scheduleSave({ reason: 'restore-done' });
-                            }
+                            }, startPageUrl).catch(() => {});
                         }
                     })();
                 } else {
@@ -13384,12 +13764,11 @@ function getAdminTelemetry() {
                 process.argv[1].endsWith('desktop/server.mjs') ||
                 process.argv[1].endsWith('desktop/local-server.mjs'));
         const enabled =
-            !CLOUD_MODE &&
             process.env.CAMOUFOX_TELEMETRY_DISABLED !== '1' &&
             process.env.CAMOUFOX_DISABLE_TELEMETRY !== '1' &&
-            (directEntry ||
-                process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1' ||
-                process.env.CAMOUFOX_TELEMETRY_ENABLED === '1');
+            (process.env.CAMOUFOX_TELEMETRY_ENABLED === '1' ||
+                (!CLOUD_MODE &&
+                    (directEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1')));
         let resolvedStateDir = null;
         try {
             resolvedStateDir = enabled ? ensureStateDirectory() : getStateDirectory();
@@ -19654,8 +20033,16 @@ function buildVaultEphemeralProfileLaunchConfig({
         // Enforce proxy hardening prefs whenever proxy is configured
         ...(effectiveProxy ? VAULT_PROXY_HARDENING_PREFS : {})
     };
-    if (!effectiveVaultGeoCoords && (countryChanged || hasExplicitProxyOverride || exitIpChangedFromSpec)) {
-        delete mergedFirefoxUserPrefs['geo.provider.network.url'];
+    if (!effectiveVaultGeoCoords) {
+        if (
+            countryChanged
+            || hasExplicitProxyOverride
+            || exitIpChangedFromSpec
+            || typeof mergedFirefoxUserPrefs['geo.provider.network.url'] !== 'string'
+            || !mergedFirefoxUserPrefs['geo.provider.network.url'].startsWith('data:application/json,')
+        ) {
+            mergedFirefoxUserPrefs['geo.provider.network.url'] = INERT_GEOLOCATION_PROVIDER_URL;
+        }
     }
 
     const mergedExtraConfig = {
@@ -19720,14 +20107,28 @@ function buildVaultEphemeralProfileLaunchConfig({
     const launchEnv = {
         ...process.env,
         ...(display ? { DISPLAY: display } : {}),
-        ...(timezoneId ? { TZ: timezoneId } : {}),
-        ...(posixLocale ? { LANG: posixLocale, LC_ALL: posixLocale, LC_CTYPE: posixLocale } : {}),
         GDK_BACKEND: 'x11',
         MOZ_ENABLE_WAYLAND: '0',
         MOZ_CRASHREPORTER_DISABLE: '1',
         MOZ_DISABLE_AUTO_SAFE_MODE: '1'
     };
     delete launchEnv.WAYLAND_DISPLAY;
+    delete launchEnv.TZ;
+    delete launchEnv.LANG;
+    delete launchEnv.LC_ALL;
+    delete launchEnv.LC_CTYPE;
+    delete launchEnv.LANGUAGE;
+    delete launchEnv.LC_TIME;
+    delete launchEnv.LC_NUMERIC;
+    delete launchEnv.LC_MONETARY;
+    delete launchEnv.LC_COLLATE;
+    delete launchEnv.LC_MESSAGES;
+    if (timezoneId) launchEnv.TZ = timezoneId;
+    if (posixLocale) {
+        launchEnv.LANG = posixLocale;
+        launchEnv.LC_ALL = posixLocale;
+        launchEnv.LC_CTYPE = posixLocale;
+    }
     const fontConfigFile = String(process.env.CAMOUFOX_FONTCONFIG_FILE || process.env.FONTCONFIG_FILE || '').trim();
     const fontConfigPath = String(process.env.CAMOUFOX_FONTCONFIG_PATH || process.env.FONTCONFIG_PATH || '').trim();
     if (fontConfigFile) launchEnv.FONTCONFIG_FILE = fontConfigFile;
@@ -22566,7 +22967,11 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                 profilesDir,
                 state.networkDefaults,
                 projectObj?.name || '',
-                { recordTraffic: params.recordTraffic, display: params.display }
+                {
+                    recordTraffic: params.recordTraffic,
+                    display: params.display,
+                    allowRejectExit: Boolean(params?.allowRejectExit || params?.allow_reject_exit || params?.force)
+                }
             );
             p.last_opened_at = new Date().toISOString();
             appendAudit(state, 'profile.launch', p.id, {
@@ -29417,6 +29822,13 @@ export const __serverTestHooks = {
     isLoopbackHttpEndpointReachable,
     isStaticAssetPathname,
     summarizeFingerprintAndVpnAudit,
+    sanitizeSelfAuditFpSummary,
+    resolveExpectedPublicExitIpForAudit,
+    resolveSelfAuditStunServers,
+    evaluateExitIpLaunchGuard,
+    emitLaunchVpnEffectiveTelemetry,
+    emitSelfAuditTelemetry,
+    restoreExtraTabsViaStartPage,
     buildVpnEffectiveTelemetrySnapshot,
     rotateProfileTrafficIfNeeded,
     isAllowedInteractiveLoopbackRequest,

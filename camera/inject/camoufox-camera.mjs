@@ -67,7 +67,7 @@ const MOTION = `
   // 静态图也要"活"：呼吸缩放 + 两轴慢漂 + 曝光呼吸 + 逐帧噪声
   const t0 = performance.now();
 
-  // ---- 手势：左右/上下/摇头/转头/张嘴，由页面外（Studio 后端）通过 __CAMERA_GESTURE__ 触发 ----
+  // ---- 手势状态严格保留在闭包内部（绝不向页面 window 暴露全局变量） ----
   const G = { yaw: 0, pitch: 0, mouth: 0 };          // 当前值
   const G_TARGET = { yaw: 0, pitch: 0, mouth: 0 };   // 目标值
   const G_UNTIL = { yaw: 0, pitch: 0, mouth: 0 };    // 归零时刻
@@ -78,7 +78,7 @@ const MOTION = `
     G_UNTIL[key] = performance.now() + holdMs;
   }
 
-  window.__CAMERA_GESTURE__ = function (action, ms) {
+  function applyGesture(action, ms) {
     const hold = Number(ms) > 0 ? Number(ms) : 900;
     switch (String(action)) {
       case 'left':   gestureSet('yaw', 0.35, hold); break;
@@ -93,10 +93,8 @@ const MOTION = `
       default: return false;
     }
     return true;
-  };
-  window.__CAMERA_GESTURE_STATE__ = G;
-  try { pw.__CAMERA_GESTURE__ = window.__CAMERA_GESTURE__; } catch (e) {}
-  try { pw.__CAMERA_GESTURE_STATE__ = G; } catch (e) {}
+  }
+  void applyGesture;
 
   function stepGesture() {
     const now = performance.now();
@@ -240,36 +238,32 @@ export function buildInitSource(cfg) {
   if (MODE === 'off') return;
   const pw = window.wrappedJSObject || window;
   const isWrapped = Boolean(window.wrappedJSObject);
-  if (window.__CAMERA_INJECTED__ || pw.__CAMERA_INJECTED__) return;
-  window.__CAMERA_INJECTED__ = true;
-  try { pw.__CAMERA_INJECTED__ = true; } catch (e) {}
+  const existingMdGum = (pw.MediaDevices && pw.MediaDevices.prototype)
+    ? pw.MediaDevices.prototype.getUserMedia
+    : ((pw.navigator && pw.navigator.mediaDevices) ? pw.navigator.mediaDevices.getUserMedia : null);
+  if (typeof existingMdGum === 'function' && existingMdGum.name === 'bound then') return;
 
-  // 可自证诊断对象：建在页面主世界 realm（pw.__CAMERA_DIAG__ + window.__CAMERA_DIAG__），任何失败不静默
-  const diag = isWrapped ? new pw.Object() : {};
-  diag.mode = MODE;
-  diag.armed = false;
-  diag.hasMD = Boolean(pw.navigator && pw.navigator.mediaDevices);
-  diag.hasPrototype = Boolean(pw.MediaDevices && pw.MediaDevices.prototype);
-  diag.hasCapture = false;
-  diag.bridge = typeof window.__camoufoxPullCameraFrame__ === 'function';
-  diag.src = ${JSON.stringify(isFrames ? c.url : (isImage ? 'data:image' : null))};
-  diag.url = diag.src;
-  diag.canvasSize = CFG.width + 'x' + CFG.height;
-  diag.firstFetchOk = false;
-  diag.framesDrawn = 0;
-  diag.lastStatus = null;
-  diag.bytes = null;
-  diag.fetchError = null;
-  diag.error = null;
-  try { pw.__CAMERA_DIAG__ = diag; } catch (e) {}
-  try { window.__CAMERA_DIAG__ = diag; } catch (e) {}
+  // 诊断对象严格保留在闭包内部（绝不向页面 window/pw 写入任何自定义属性）
+  const diag = {
+    mode: MODE,
+    armed: false,
+    hasMD: Boolean(pw.navigator && pw.navigator.mediaDevices),
+    hasPrototype: Boolean(pw.MediaDevices && pw.MediaDevices.prototype),
+    hasCapture: false,
+    src: ${JSON.stringify(isFrames ? c.url : (isImage ? 'data:image' : null))},
+    url: ${JSON.stringify(isFrames ? c.url : (isImage ? 'data:image' : null))},
+    canvasSize: CFG.width + 'x' + CFG.height,
+    firstFetchOk: false,
+    framesDrawn: 0,
+    lastStatus: null,
+    bytes: null,
+    fetchError: null,
+    error: null
+  };
 
   const fail = (msg) => {
     diag.error = String(msg);
     diag.armed = false;
-    // 关键：失败也必须把结论过界（对象跨 compartment 赋值是快照，早写的看不到）
-    try { window.__CAMERA_DIAG_JSON__ = JSON.stringify({ fail: diag.error, hasCapture: diag.hasCapture, probe: diag.probe || null }); } catch (e) {}
-    try { console.error('[camera.inject] ' + diag.error); } catch (e) {}
   };
 
   const markDrawn = (w, h) => {
@@ -281,25 +275,11 @@ export function buildInitSource(cfg) {
     } catch (e) {}
   };
 
-  // 1. 准备离屏画布；在 document_start 时 documentElement/body 尚为 null，延迟挂载避免抛错中断注入
+  // 1. 准备纯离屏画布（绝不挂载到 document.documentElement / body，避免 DOM 节点指纹泄漏）
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(16, Number(CFG.width) || 1280);
   canvas.height = Math.max(16, Number(CFG.height) || 720);
   diag.canvasSize = canvas.width + 'x' + canvas.height;
-  canvas.setAttribute('aria-hidden', 'true');
-  canvas.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
-  const mountCanvas = () => {
-    try {
-      const host = document.documentElement || document.body;
-      if (host && !canvas.isConnected) host.appendChild(canvas);
-    } catch (e) { /* ignore */ }
-  };
-  mountCanvas();
-  if (!canvas.isConnected) {
-    document.addEventListener('readystatechange', mountCanvas);
-    document.addEventListener('DOMContentLoaded', mountCanvas, { once: true });
-    setTimeout(mountCanvas, 0);
-  }
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   if (!ctx) {
     fail('canvas 2d context unavailable');
@@ -376,22 +356,20 @@ export function buildInitSource(cfg) {
     };
 
     // 记录覆盖前原生引用，用于装完后强制读回校验（杜绝静默失败）
-    const origProtoGum = (pw.MediaDevices && pw.MediaDevices.prototype) ? pw.MediaDevices.prototype.getUserMedia : null;
+    const hasMdProto = Boolean(pw.MediaDevices && pw.MediaDevices.prototype);
+    const origProtoGum = hasMdProto ? pw.MediaDevices.prototype.getUserMedia : null;
     const origInstGum = (pw.navigator && pw.navigator.mediaDevices) ? pw.navigator.mediaDevices.getUserMedia : null;
 
-    // 2a. 覆盖页面主世界 MediaDevices.prototype.getUserMedia（原型级，兜住所有实例与后续访问）
-    if (pw.MediaDevices && pw.MediaDevices.prototype) {
+    // 2a. 原型级覆盖 MediaDevices.prototype.getUserMedia（绝不在 navigator.mediaDevices 实例上定义自有属性）
+    if (hasMdProto) {
       defPageProp(pw.MediaDevices.prototype, 'getUserMedia', pageBoundGum);
+    } else if (pw.navigator && pw.navigator.mediaDevices) {
+      // 兜底：仅当 MediaDevices.prototype 缺失（如极简单测 mock）时才写实例属性
+      try { defPageProp(pw.navigator.mediaDevices, 'getUserMedia', pageBoundGum); } catch (e) {}
     }
-    // 2b. 同时覆盖页面主世界 navigator.mediaDevices 实例（若存在）
-    try {
-      if (pw.navigator && pw.navigator.mediaDevices) {
-        defPageProp(pw.navigator.mediaDevices, 'getUserMedia', pageBoundGum);
-      }
-    } catch (e) {}
 
     // 2c. 装完强制读回校验
-    const protoNow = (pw.MediaDevices && pw.MediaDevices.prototype) ? pw.MediaDevices.prototype.getUserMedia : null;
+    const protoNow = hasMdProto ? pw.MediaDevices.prototype.getUserMedia : null;
     const instNow = (pw.navigator && pw.navigator.mediaDevices) ? pw.navigator.mediaDevices.getUserMedia : null;
     const protoOk = Boolean(protoNow && protoNow === pageBoundGum && protoNow !== origProtoGum);
     const instOk = (!pw.navigator || !pw.navigator.mediaDevices)
@@ -402,7 +380,8 @@ export function buildInitSource(cfg) {
     diag.instOk = instOk;
     diag.armed = armed;
 
-    // 2d. 覆盖旧版回调式 navigator.getUserMedia / mozGetUserMedia / webkitGetUserMedia，防止绕过 mediaDevices 触达 TCC
+    // 2d. 仅在 Navigator.prototype 上覆盖旧版回调式 getUserMedia / mozGetUserMedia / webkitGetUserMedia，
+    //     绝不向 navigator 实例写入自有属性
     let legacyPageGum = undefined;
     try {
       const makeLegacy = pw.Function('cap', 'return function(c,ok,err){try{Promise.resolve().then(cap).then(ok,err);}catch(e){if(typeof err==="function")err(e);}};');
@@ -411,26 +390,26 @@ export function buildInitSource(cfg) {
       // 严格 CSP 禁用 Function 时，直接置 undefined 彻底阻断旧接口落到原生采集
       legacyPageGum = undefined;
     }
+    const navProto = (pw.Navigator && pw.Navigator.prototype) ? pw.Navigator.prototype : null;
     for (const legacyName of ['getUserMedia', 'mozGetUserMedia', 'webkitGetUserMedia']) {
       try {
-        if (pw.Navigator && pw.Navigator.prototype && (legacyName in pw.Navigator.prototype)) {
-          defPageProp(pw.Navigator.prototype, legacyName, legacyPageGum);
-        }
-        if (pw.navigator && (legacyName in pw.navigator)) {
+        if (navProto && (legacyName in navProto)) {
+          defPageProp(navProto, legacyName, legacyPageGum);
+        } else if (!navProto && pw.navigator && Object.prototype.hasOwnProperty.call(pw.navigator, legacyName)) {
           defPageProp(pw.navigator, legacyName, legacyPageGum);
         }
       } catch (e) {}
     }
 
-    // 2e. 若处于 Juggler 隔离沙箱，同步覆盖沙箱侧 mediaDevices.getUserMedia（防止 page.evaluate 触达原生）
+    // 2e. 若处于 Juggler 隔离沙箱且沙箱拥有独立 MediaDevices.prototype，同步仅在原型级覆盖沙箱侧 getUserMedia
     if (isWrapped) {
       try {
         const localCapture = canvas.captureStream.bind(canvas, CFG.fps);
-        const localGum = () => Promise.resolve().then(localCapture);
-        if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype) {
+        const localGum = Promise.prototype.then.bind(Promise.resolve(), localCapture);
+        const pwMdProto = (pw.MediaDevices && pw.MediaDevices.prototype) ? pw.MediaDevices.prototype : null;
+        if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype && MediaDevices.prototype !== pwMdProto) {
           Object.defineProperty(MediaDevices.prototype, 'getUserMedia', { value: localGum, configurable: true, writable: true, enumerable: true });
-        }
-        if (navigator.mediaDevices) {
+        } else if (!pwMdProto && navigator && navigator.mediaDevices && navigator.mediaDevices !== (pw.navigator && pw.navigator.mediaDevices)) {
           Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: localGum, configurable: true, writable: true, enumerable: true });
         }
       } catch (e) {}
@@ -439,25 +418,9 @@ export function buildInitSource(cfg) {
   } catch (e) {
     diag.error = 'FATAL: ' + (e && e.message ? e.message : String(e));
   }
-  // 诊断快照必须在最终状态之后写回（跨 compartment 赋值会克隆，早写等于没写）
   diag.armed = armed;
-  diag.probe = {
-    isWrapped: Boolean(window.wrappedJSObject),
-    sameWin: pw === window,
-    protoCap: (() => { try { return typeof pw.HTMLCanvasElement.prototype.captureStream; } catch (e) { return 'throw:' + e.message; } })(),
-    instCap: (() => { try { return typeof uCanvas.captureStream; } catch (e) { return 'throw:' + e.message; } })(),
-    canvasInDom: (() => { try { return Boolean(canvas.isConnected); } catch (e) { return 'throw'; } })()
-  };
-  try { pw.__CAMERA_DIAG__ = diag; } catch (e) {}
-  try { window.__CAMERA_DIAG__ = diag; } catch (e) {}
-  // 跨 compartment 传对象不可靠，最终状态用字符串过界
-  try { window.__CAMERA_DIAG_JSON__ = JSON.stringify({ armed: armed, hasCapture: Boolean(pageCapture), probe: diag.probe, mode: MODE }); } catch (e) {}
-  try { pw.__CAMERA_DIAG_JSON__ = window.__CAMERA_DIAG_JSON__; } catch (e) {}
   if (!armed) {
-    fail('getUserMedia read-back verification failed (hasMD=' + diag.hasMD + ', hasPrototype=' + diag.hasPrototype + ', protoCap=' + diag.probe.protoCap + ', instCap=' + diag.probe.instCap + ')');
-  } else {
-    window.__CAMERA_READY__ = true;
-    try { pw.__CAMERA_READY__ = true; } catch (e) {}
+    fail('getUserMedia read-back verification failed (hasMD=' + diag.hasMD + ', hasPrototype=' + diag.hasPrototype + ')');
   }
 
   ${isImage ? `
@@ -487,14 +450,14 @@ export function buildInitSource(cfg) {
   let idleIdx = 0;
   uCtx.fillStyle = '#000';
   uCtx.fillRect(0, 0, CFG.width, CFG.height);
-  window.__CAMERA_GESTURE__ = function (action, ms) {
+  function triggerPackGesture(action) {
     const frames = decodePack(action);
     if (!frames.length) return false;
     curAction = action;
     actionStarted = performance.now();
     return true;
-  };
-  try { pw.__CAMERA_GESTURE__ = window.__CAMERA_GESTURE__; } catch (e) {}
+  }
+  void triggerPackGesture;
   setInterval(function () {
     let frame = null;
     if (curAction) {
@@ -517,20 +480,6 @@ export function buildInitSource(cfg) {
   const NOISE = 0;
   const SRC = ${JSON.stringify(c.url)};
   let pulling = false;
-  async function pullViaBridge() {
-    const fn = window.__camoufoxPullCameraFrame__;
-    if (typeof fn !== 'function') return null;
-    const pkt = await fn();
-    if (!pkt || !pkt.ok || !pkt.base64) {
-      if (pkt && pkt.status) diag.lastStatus = pkt.status;
-      throw new Error((pkt && pkt.error) ? pkt.error : 'bridge empty frame');
-    }
-    diag.lastStatus = pkt.status || 200;
-    const binStr = atob(pkt.base64);
-    const bytes = new Uint8Array(binStr.length);
-    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-    return new Blob([bytes], { type: pkt.mime || 'image/jpeg' });
-  }
   async function pullViaFetch() {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
@@ -547,8 +496,7 @@ export function buildInitSource(cfg) {
     if (pulling) return;
     pulling = true;
     try {
-      diag.bridge = typeof window.__camoufoxPullCameraFrame__ === 'function';
-      const blob = diag.bridge ? await pullViaBridge() : await pullViaFetch();
+      const blob = await pullViaFetch();
       if (blob && blob.size > 0) {
         const bmp = await createImageBitmap(blob);
         try {
@@ -632,6 +580,7 @@ export function resolveCameraOptions(env = typeof process !== 'undefined' ? proc
 }
 
 const bridgedContexts = new WeakSet();
+const injectedPages = new WeakSet();
 
 /**
  * 把注入脚本挂到 Playwright 的 BrowserContext 上（context 级，先于页面脚本执行）。
@@ -648,46 +597,64 @@ export async function installCameraInjection(context, options) {
     if (cfgMode === 'image' && (typeof cfg.image !== 'string' || !cfg.image.length)) return false;
     if (cfgMode === 'frames' && (typeof cfg.url !== 'string' || !cfg.url.length)) return false;
     if (cfgMode === 'pack' && (!cfg.pack || !Array.isArray(cfg.pack.idle) || !cfg.pack.idle.length)) return false;
-    if (cfgMode === 'frames' && typeof cfg.url === 'string' && cfg.url && typeof context.exposeFunction === 'function' && !bridgedContexts.has(context)) {
+    if (cfgMode === 'frames' && typeof cfg.url === 'string' && cfg.url && typeof context.route === 'function' && !bridgedContexts.has(context)) {
         bridgedContexts.add(context);
         const bridgeFps = safePositiveInt(cfg.fps, DEFAULTS.fps, 30);
         const minIntervalMs = Math.max(15, Math.floor(1000 / bridgeFps) - 5);
         let cached = null;
         let cachedAt = 0;
         let inflight = null;
+        const fetchFrame = async () => {
+            const now = Date.now();
+            if (cached && now - cachedAt < minIntervalMs) return cached;
+            if (inflight) return inflight;
+            inflight = (async () => {
+                try {
+                    const res = await fetch(cfg.url, {
+                        cache: 'no-store',
+                        signal: AbortSignal.timeout(3000)
+                    });
+                    if (!res.ok) return { ok: false, status: res.status };
+                    const body = Buffer.from(await res.arrayBuffer());
+                    if (!body.length) return { ok: false, status: res.status };
+                    const pkt = {
+                        ok: true,
+                        status: res.status,
+                        contentType: res.headers.get('content-type') || 'image/jpeg',
+                        body
+                    };
+                    cached = pkt;
+                    cachedAt = Date.now();
+                    return pkt;
+                } catch {
+                    return { ok: false, status: 502 };
+                } finally {
+                    inflight = null;
+                }
+            })();
+            return inflight;
+        };
         try {
-            await context.exposeFunction('__camoufoxPullCameraFrame__', async () => {
-                const now = Date.now();
-                if (cached && now - cachedAt < minIntervalMs) return cached;
-                if (inflight) return inflight;
-                inflight = (async () => {
-                    try {
-                        const res = await fetch(cfg.url, {
-                            cache: 'no-store',
-                            signal: AbortSignal.timeout(3000)
-                        });
-                        if (!res.ok) return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-                        const buf = Buffer.from(await res.arrayBuffer());
-                        if (!buf.length) return { ok: false, status: res.status, error: 'empty frame body' };
-                        const pkt = {
-                            ok: true,
-                            status: res.status,
-                            mime: res.headers.get('content-type') || 'image/jpeg',
-                            base64: buf.toString('base64')
-                        };
-                        cached = pkt;
-                        cachedAt = Date.now();
-                        return pkt;
-                    } catch (err) {
-                        return { ok: false, error: err?.message || String(err) };
-                    } finally {
-                        inflight = null;
-                    }
-                })();
-                return inflight;
+            // Proxy frame fetches via Playwright network routing (zero page globals exposed on window)
+            await context.route(cfg.url, async (route) => {
+                const pkt = await fetchFrame();
+                if (!pkt || !pkt.ok || !pkt.body) {
+                    await route.fulfill({
+                        status: pkt?.status || 502,
+                        headers: { 'access-control-allow-origin': '*', 'cache-control': 'no-store' },
+                        body: Buffer.alloc(0)
+                    });
+                    return;
+                }
+                await route.fulfill({
+                    status: pkt.status || 200,
+                    contentType: pkt.contentType,
+                    headers: { 'access-control-allow-origin': '*', 'cache-control': 'no-store' },
+                    body: pkt.body
+                });
             });
         } catch {
-            /* 某些受限上下文不允许 exposeFunction 时回落到页面内 fetch */
+            /* 某些受限上下文不允许 route 时回落到页面内 fetch */
         }
     }
     const initSrc = buildInitSource(cfg);
@@ -696,7 +663,8 @@ export async function installCameraInjection(context, options) {
     if (typeof context.pages === 'function') {
         await Promise.all(context.pages().map((p) => {
             try {
-                if (p && !p.isClosed?.() && typeof p.evaluate === 'function') {
+                if (p && !p.isClosed?.() && typeof p.evaluate === 'function' && !injectedPages.has(p)) {
+                    injectedPages.add(p);
                     return p.evaluate((code) => { (0, eval)(code); }, initSrc).catch(() => {});
                 }
             } catch { /* ignore */ }

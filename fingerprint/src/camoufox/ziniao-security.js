@@ -237,12 +237,15 @@ export function isLocalOrPrivateTarget(rawHost) {
         return { isLocalOrPrivate: true, scope: 'private-lan' };
     }
 
-    // IPv6 link-local (fe80::/10) and ULA (fc00::/7)
+    // IPv6 link-local (fe80::/10), ULA (fc00::/7), and multicast (ff00::/8)
     if (/^fe[89ab][0-9a-f]:/i.test(host)) {
         return { isLocalOrPrivate: true, scope: 'link-local' };
     }
     if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(host)) {
         return { isLocalOrPrivate: true, scope: 'private-lan' };
+    }
+    if (/^ff[0-9a-f]{2}:/i.test(host)) {
+        return { isLocalOrPrivate: true, scope: 'multicast' };
     }
 
     // Strict IPv4 octet check (0..255)
@@ -258,6 +261,12 @@ export function isLocalOrPrivateTarget(rawHost) {
             }
             if (a === 169 && b === 254) {
                 return { isLocalOrPrivate: true, scope: 'link-local' };
+            }
+            if (a >= 224 && a <= 239) {
+                return { isLocalOrPrivate: true, scope: 'multicast' };
+            }
+            if (a >= 240) {
+                return { isLocalOrPrivate: true, scope: 'reserved' };
             }
             if (
                 a === 10 ||
@@ -1169,6 +1178,7 @@ export const COUNTRY_METRO_COORDINATES_CATALOG = Object.freeze({
     CN: Object.freeze({ city: 'Shanghai', latitude: 31.2304, longitude: 121.4737 }),
     TW: Object.freeze({ city: 'Taipei', latitude: 25.033, longitude: 121.5654 }),
     HK: Object.freeze({ city: 'Hong Kong', latitude: 22.3193, longitude: 114.1694 }),
+    MO: Object.freeze({ city: 'Macau', latitude: 22.1987, longitude: 113.5439 }),
     SG: Object.freeze({ city: 'Singapore', latitude: 1.3521, longitude: 103.8198 }),
     MY: Object.freeze({ city: 'Kuala Lumpur', latitude: 3.139, longitude: 101.6869 }),
     TH: Object.freeze({ city: 'Bangkok', latitude: 13.7563, longitude: 100.5018 }),
@@ -1633,6 +1643,7 @@ export function buildZiniaoWebRtcSecurityInitScript(options = {}) {
         if (
             /^fe[89ab][0-9a-f]:/i.test(host) ||
             /^(?:fc|fd)[0-9a-f]{2}:/i.test(host) ||
+            /^ff[0-9a-f]{2}:/i.test(host) ||
             /^100:(?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?|(?:0+:){3}[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){3})$/i.test(host)
         ) {
             return true;
@@ -1676,7 +1687,8 @@ export function buildZiniaoWebRtcSecurityInitScript(options = {}) {
                 (a === 192 && b === 0 && c === 0) ||
                 (a === 172 && b >= 16 && b <= 31) ||
                 (a === 100 && b >= 64 && b <= 127) ||
-                (a === 198 && (b === 18 || b === 19))
+                (a === 198 && (b === 18 || b === 19)) ||
+                a >= 224
             ) {
                 return true;
             }

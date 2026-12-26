@@ -999,7 +999,8 @@ export function classifyNetAnomaly({
     reason = null,
     repCode = null,
     stage = null,
-    proxyKind = null
+    proxyKind = null,
+    ipv4Only = null
 } = {}) {
     const cleanHost = normalizeHostName(targetHost) || null;
     const parsedPort = safeToNumber(targetPort);
@@ -1014,13 +1015,17 @@ export function classifyNetAnomaly({
     const repName = repMeta ? repMeta.name : null;
     const repLabel = repMeta ? repMeta.label : null;
 
-    const proxyIsIpv6Capable = Boolean(
-        cleanProxyKind && (cleanProxyKind === 'ipv6' || cleanProxyKind.includes('dual') || cleanProxyKind === 'v6')
-    );
-    const isIpv6Target = Boolean(cleanHost && (isKnownIpv6ProbeHost(cleanHost) || isIpv6HostLiteral(cleanHost)));
+    const proxyIsIpv6Capable = ipv4Only === true
+        ? false
+        : Boolean(
+            cleanProxyKind && (cleanProxyKind === 'ipv6' || cleanProxyKind.includes('dual') || cleanProxyKind === 'v6')
+        );
+    const isIpv6Literal = Boolean(cleanHost && isIpv6HostLiteral(cleanHost));
+    const isIpv6Target = Boolean(cleanHost && (isKnownIpv6ProbeHost(cleanHost) || isIpv6Literal));
     const isUnreachableIpv6Rep = (
         repCodeNum === 3
         || repCodeNum === 4
+        || repCodeNum === 5
         || repCodeNum === 8
         || (cleanReason && (
             cleanReason.includes('enetunreach')
@@ -1028,6 +1033,7 @@ export function classifyNetAnomaly({
             || cleanReason.includes('network_unreachable')
             || cleanReason.includes('host_unreachable')
             || cleanReason.includes('ipv6_unreachable')
+            || (isIpv6Literal && (cleanReason.includes('connection_refused') || cleanReason.includes('econnrefused')))
         ))
     );
     const expectedIpv6Probe = Boolean(!proxyIsIpv6Capable && isIpv6Target && isUnreachableIpv6Rep);
@@ -1828,6 +1834,8 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
                     status: snapshot.selfAudit.status ?? null,
                     fingerprintEffective: snapshot.selfAudit.fingerprintEffective ?? null,
                     webrtcLeakDetected: snapshot.selfAudit.webrtcLeakDetected ?? null,
+                    ...(snapshot.selfAudit.webrtcSrflxStatus !== undefined ? { webrtcSrflxStatus: snapshot.selfAudit.webrtcSrflxStatus } : {}),
+                    ...(snapshot.selfAudit.mediaDevicesTimedOut !== undefined ? { mediaDevicesTimedOut: snapshot.selfAudit.mediaDevicesTimedOut } : {}),
                     truncated: true
                 };
             }
@@ -2026,13 +2034,17 @@ export function createProfileTelemetryObserver({
             const inferredProxyKind = raw?.proxyKind
                 || (currentProxySummary?.ipv4Only ? 'ipv4' : currentProxySummary?.kind)
                 || 'ipv4';
+            const inferredIpv4Only = typeof raw?.ipv4Only === 'boolean'
+                ? raw.ipv4Only
+                : (typeof currentProxySummary?.ipv4Only === 'boolean' ? currentProxySummary.ipv4Only : null);
             const classified = classifyNetAnomaly({
                 targetHost: raw?.targetHost ?? raw?.host ?? null,
                 targetPort: raw?.targetPort ?? raw?.port ?? null,
                 reason: raw?.reason ?? null,
                 repCode: raw?.repCode ?? raw?.rep ?? null,
                 stage: raw?.stage ?? null,
-                proxyKind: inferredProxyKind
+                proxyKind: inferredProxyKind,
+                ipv4Only: inferredIpv4Only
             });
 
             const parsedElapsedMs = raw?.elapsedMs === null || raw?.elapsedMs === undefined || raw?.elapsedMs === ''

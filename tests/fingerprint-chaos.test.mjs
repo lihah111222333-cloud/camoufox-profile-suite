@@ -754,8 +754,21 @@ test(`Chaos Suite 1B (seed=${CHAOS_SEED}): Strict fail-closed rejection of impos
             headless: false,
             cloudMode: false
         }),
+        true,
+        'Same-OS headed Apple Silicon Mac defaults canvas_noise=true (deterministic CanvasRandomization FPP prevents cross-profile Canvas 2D hash linkability)'
+    );
+    assert.equal(
+        resolveDefaultCanvasNoise({
+            targetOs: 'macos',
+            hostPlatform: 'darwin',
+            hostCpuModel: 'Apple M4 Max',
+            webglDonor: ['Apple', 'Apple M1, or similar'],
+            headless: false,
+            cloudMode: false,
+            explicitCanvasMode: 'real'
+        }),
         false,
-        'Same-OS headed Apple Silicon Mac with compatible GPU defaults canvas_noise=false'
+        'Explicit canvas real opt-out must still disable canvas_noise on Apple Silicon'
     );
 });
 

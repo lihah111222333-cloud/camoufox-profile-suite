@@ -96,11 +96,14 @@ export const REGIONAL_INTL_LOCALE_COHERENCE_PREFS = Object.freeze({
     'intl.regional_prefs.use_os_locales': true
 });
 
+export const INERT_GEOLOCATION_PROVIDER_URL = 'data:application/json,{}';
+
 /**
  * Disable native OS location providers (`CoreLocation`, Windows Location, `gpsd`, `GeoClue`)
- * and optionally pin Firefox's network geolocation provider to a spoofed `data:application/json`
- * payload so even interactive user-approved prompts while `permissions.default.geo === 0`
- * never query Google/MLS or host hardware location services.
+ * and always pin Firefox's network geolocation provider to a spoofed `data:application/json`
+ * payload (or inert `data:application/json,{}` when coords are null) so even interactive
+ * user-approved prompts while `permissions.default.geo === 0` never query Google/MLS or
+ * host hardware location services.
  *
  * @param {{ latitude?: number, longitude?: number, accuracy?: number } | null | undefined} [coords]
  * @returns {Record<string, boolean | string>}
@@ -116,17 +119,15 @@ export function buildSpoofedGeolocationProviderPrefs(coords = null) {
         'geo.provider.ms-windows-location': false,
         'geo.provider.use_gpsd': false,
         'geo.provider.use_geoclue': false,
-        ...(hasCoords
-            ? {
-                  'geo.provider.network.url': `data:application/json,${encodeURIComponent(
-                      JSON.stringify({
-                          status: 'OK',
-                          location: { lat, lng },
-                          accuracy: acc
-                      })
-                  )}`
-              }
-            : {})
+        'geo.provider.network.url': hasCoords
+            ? `data:application/json,${encodeURIComponent(
+                  JSON.stringify({
+                      status: 'OK',
+                      location: { lat, lng },
+                      accuracy: acc
+                  })
+              )}`
+            : INERT_GEOLOCATION_PROVIDER_URL
     };
 }
 
@@ -942,6 +943,15 @@ export function resolveEffectiveHardwareSpec(preset, overrides = {}, targetOs) {
     };
 }
 
+function parseAppleSiliconChipSpec(text) {
+    const m = String(text || '').match(/\bApple\s+M(\d+)(?:\s+(Pro|Max|Ultra))?\b/i);
+    if (!m) return { gen: null, tier: null };
+    return {
+        gen: Number.parseInt(m[1], 10),
+        tier: String(m[2] || 'base').toLowerCase()
+    };
+}
+
 function classifyGpuVendorFamily(text) {
     const s = String(text || '');
     if (/\bapple\b/i.test(s)) return 'apple';
@@ -1099,6 +1109,12 @@ export function resolveDefaultCanvasNoise({
             if (hostIsAppleSilicon !== donorIsAppleSilicon) {
                 return true;
             }
+        }
+        // Enable Gecko's deterministic per-session/per-site CanvasRandomization FPP on
+        // same-host Apple Silicon profiles so distinct profiles do not share identical
+        // raw Metal Canvas 2D hashes (explicit false/'real' opt-out is honored above).
+        if (hostIsAppleSilicon) {
+            return true;
         }
         return false;
     }
@@ -1566,11 +1582,39 @@ export function buildCoherentLaunchSpec(opts = {}) {
     });
 
     const hostShort = normalizeShortOs(hostPlatform);
+    const resolvedHostCpu =
+        hostCpuModel !== undefined && hostCpuModel !== null
+            ? String(hostCpuModel)
+            : hostPlatform === process.platform
+              ? String(os.cpus()?.[0]?.model || '')
+              : '';
+    const hostGpuText = Array.isArray(hostGpu)
+        ? `${hostGpu[0] || ''} ${hostGpu[1] || ''}`
+        : hostGpu && typeof hostGpu === 'object'
+          ? `${hostGpu.vendor || ''} ${hostGpu.renderer || ''}`
+          : String(hostGpu || '');
+    const targetAppleSpec = parseAppleSiliconChipSpec(
+        `${resolvedHardware.gpuModel || ''} ${resolvedHardware.cpuModel || ''} ${resolvedHardware.webglDonor?.renderer || ''}`
+    );
+    const hostAppleSpec = parseAppleSiliconChipSpec(`${resolvedHostCpu} ${hostGpuText}`);
+    const isAppleSiliconTarget =
+        resolvedHardware.shortOs === 'mac' &&
+        (resolvedHardware.cpuArch === 'arm' || Number.isInteger(targetAppleSpec.gen));
+    const appleSiliconChipMismatch =
+        isAppleSiliconTarget &&
+        !(
+            hostShort === 'mac' &&
+            Number.isInteger(hostAppleSpec.gen) &&
+            Number.isInteger(targetAppleSpec.gen) &&
+            hostAppleSpec.gen === targetAppleSpec.gen &&
+            hostAppleSpec.tier === targetAppleSpec.tier
+        );
     const shouldBlockWebgpu =
         !usesHostDisplay(headless, cloudMode) ||
         Boolean(canvasNoise) ||
         resolvedHardware.shortOs !== hostShort ||
-        (hostShort === 'lin' && !hostGpu);
+        (hostShort === 'lin' && !hostGpu) ||
+        appleSiliconChipMismatch;
     const rawColorScheme = String(overrides?.colorScheme || '').trim().toLowerCase();
     const useDarkTheme = rawColorScheme === 'dark';
 
