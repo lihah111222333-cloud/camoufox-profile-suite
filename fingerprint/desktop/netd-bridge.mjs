@@ -48,6 +48,9 @@ const mod = await import(pathToFileURL(resolveCanonicalTransportPath()).href);
 export const {
     computeMachOCodeDirectorySha256Hex,
     computeNetdLocalPluginPinHex,
+    detectNetdLocalPluginPinMode,
+    detectNetdTlsBaselineSupport,
+    classifyNetdContractMismatch,
     DNS_DISGUISE_PRESETS,
     DEFAULT_NETWORK_CONFIG,
     normalizeNetworkConfig,

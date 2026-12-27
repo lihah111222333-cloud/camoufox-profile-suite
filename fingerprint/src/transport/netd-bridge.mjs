@@ -114,6 +114,114 @@ function readLinkManifest() {
 }
 
 const _pluginPinCache = new Map();
+const _binaryCapabilityCache = new Map();
+
+const NETD_CDHASH_PIN_MARKERS = [
+    Buffer.from('local plugin cdhash pin mismatch', 'utf8'),
+    Buffer.from('local plugin requires 64-hex cdhash pin', 'utf8')
+];
+const NETD_TLS_BASELINE_MARKER = Buffer.from('baseline_path', 'utf8');
+
+function isMachOBinaryBuffer(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+    const be = buf.readUInt32BE(0);
+    const le = buf.readUInt32LE(0);
+    return (
+        le === 0xfeedfacf
+        || le === 0xfeedface
+        || be === 0xfeedfacf
+        || be === 0xfeedface
+        || be === 0xcafebabe
+        || be === 0xcafebabf
+    );
+}
+
+function isNativeBinaryBuffer(buf) {
+    if (isMachOBinaryBuffer(buf)) return true;
+    return Buffer.isBuffer(buf)
+        && buf.length >= 4
+        && buf[0] === 0x7f
+        && buf[1] === 0x45
+        && buf[2] === 0x4c
+        && buf[3] === 0x46;
+}
+
+export function detectNetdLocalPluginPinMode(netdBinPath, platform = process.platform) {
+    if (platform !== 'darwin') return 'sha256';
+    try {
+        const st = fs.statSync(netdBinPath);
+        if (!st.isFile() || st.size <= 0 || st.size > 32 * 1024 * 1024) return 'cdhash';
+        const cacheKey = `pin-mode|${netdBinPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+        const cached = _binaryCapabilityCache.get(cacheKey);
+        if (cached) return cached;
+        const buf = fs.readFileSync(netdBinPath);
+        let mode = 'cdhash';
+        if (isMachOBinaryBuffer(buf)) {
+            const supportsCdhash = NETD_CDHASH_PIN_MARKERS.some((marker) => buf.includes(marker));
+            mode = supportsCdhash ? 'cdhash' : 'sha256';
+        }
+        if (_binaryCapabilityCache.size > 64) _binaryCapabilityCache.clear();
+        _binaryCapabilityCache.set(cacheKey, mode);
+        return mode;
+    } catch {
+        return 'cdhash';
+    }
+}
+
+export function detectNetdTlsBaselineSupport(tlsPluginPath) {
+    try {
+        const st = fs.statSync(tlsPluginPath);
+        if (!st.isFile() || st.size <= 0 || st.size > 32 * 1024 * 1024) return true;
+        const cacheKey = `tls-baseline|${tlsPluginPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+        const cached = _binaryCapabilityCache.get(cacheKey);
+        if (typeof cached === 'boolean') return cached;
+        const buf = fs.readFileSync(tlsPluginPath);
+        const supported = isNativeBinaryBuffer(buf)
+            ? buf.includes(NETD_TLS_BASELINE_MARKER)
+            : true;
+        if (_binaryCapabilityCache.size > 64) _binaryCapabilityCache.clear();
+        _binaryCapabilityCache.set(cacheKey, supported);
+        return supported;
+    } catch {
+        return true;
+    }
+}
+
+export function classifyNetdContractMismatch(errOrText, { pinMode = 'cdhash', includeTlsBaseline = true } = {}) {
+    const text = typeof errOrText === 'string'
+        ? errOrText
+        : [errOrText?.netdStderr, errOrText?.message].filter(Boolean).join('\n');
+    if (!text) return null;
+    if (/\[netd:plugin\]\s*sha256:/i.test(text) && pinMode !== 'sha256') {
+        return {
+            nextPinMode: 'sha256',
+            nextIncludeTlsBaseline: includeTlsBaseline,
+            reason: 'legacy-file-sha256-pin'
+        };
+    }
+    if (/local plugin (?:cdhash pin mismatch|requires 64-hex cdhash pin)/i.test(text) && pinMode !== 'cdhash') {
+        return {
+            nextPinMode: 'cdhash',
+            nextIncludeTlsBaseline: includeTlsBaseline,
+            reason: 'modern-cdhash-pin'
+        };
+    }
+    if (/(?:invalid_config:[^\s]*baseline_|unknown[^\n]*baseline_)/i.test(text) && includeTlsBaseline) {
+        return {
+            nextPinMode: pinMode,
+            nextIncludeTlsBaseline: false,
+            reason: 'legacy-tls-no-baseline'
+        };
+    }
+    if (/(?:missing[^\n]*baseline|baseline_path[^\n]*required|baseline_required)/i.test(text) && !includeTlsBaseline) {
+        return {
+            nextPinMode: pinMode,
+            nextIncludeTlsBaseline: true,
+            reason: 'modern-tls-baseline-required'
+        };
+    }
+    return null;
+}
 
 export function computeMachOCodeDirectorySha256Hex(buf, arch = process.arch) {
     if (!Buffer.isBuffer(buf) || buf.length < 64) return null;
@@ -196,16 +304,19 @@ export function computeMachOCodeDirectorySha256Hex(buf, arch = process.arch) {
     return crypto.createHash('sha256').update(bestCd).digest('hex');
 }
 
-export function computeNetdLocalPluginPinHex(pluginPath) {
+export function computeNetdLocalPluginPinHex(pluginPath, { mode = 'cdhash' } = {}) {
     try {
         const st = fs.statSync(pluginPath);
         if (!st.isFile() || st.size <= 0) return '0'.repeat(64);
-        const cacheKey = `${pluginPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+        const normalizedMode = mode === 'sha256' ? 'sha256' : 'cdhash';
+        const cacheKey = `${normalizedMode}|${pluginPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
         const cached = _pluginPinCache.get(cacheKey);
         if (cached) return cached;
         const buf = fs.readFileSync(pluginPath);
-        const pin = computeMachOCodeDirectorySha256Hex(buf)
-            || crypto.createHash('sha256').update(buf).digest('hex');
+        const pin = normalizedMode === 'sha256'
+            ? crypto.createHash('sha256').update(buf).digest('hex')
+            : (computeMachOCodeDirectorySha256Hex(buf)
+                || crypto.createHash('sha256').update(buf).digest('hex'));
         if (_pluginPinCache.size > 128) _pluginPinCache.clear();
         _pluginPinCache.set(cacheKey, pin);
         return pin;
@@ -3917,6 +4028,9 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     const effectiveNetdExec = _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'netdBin')
         ? _internalOpts.netdBin
         : netdExec;
+    const effectivePluginsDir = (_internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'pluginsDir') && _internalOpts.pluginsDir)
+        ? _internalOpts.pluginsDir
+        : execPluginsDir;
     const effectiveDohExec = _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'dohBin')
         ? _internalOpts.dohBin
         : dohExec;
@@ -4133,39 +4247,69 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             const iniPath = path.join(profRunDir, `netd-${instanceTag}.ini`);
             const tlsStateDir = path.join(profRunDir, `tls-base-${instanceTag}`);
             const tlsKeyDir = path.join(profRunDir, `tls-key-${instanceTag}`);
-            ensurePrivateDirectory(tlsStateDir, { requireOwner: true });
-            ensurePrivateDirectory(tlsKeyDir, { requireOwner: true });
-            if (process.platform === 'darwin') {
-                stripDarwinQuarantineAndAcl(tlsStateDir);
-                stripDarwinQuarantineAndAcl(tlsKeyDir);
-            }
-            tlsCfgParts.push(
-                `baseline_path=${path.join(tlsStateDir, 'tls.baseline')}`,
-                'baseline_bootstrap=1',
-                `baseline_key_path=${path.join(tlsKeyDir, 'tls.key')}`,
-                'baseline_key_generate=1',
-                `baseline_seal_path=${path.join(tlsStateDir, 'tls.seal')}`
-            );
+            let tlsBaselineDirsReady = false;
+            const ensureTlsBaselineDirs = () => {
+                if (tlsBaselineDirsReady) return;
+                ensurePrivateDirectory(tlsStateDir, { requireOwner: true });
+                ensurePrivateDirectory(tlsKeyDir, { requireOwner: true });
+                if (process.platform === 'darwin') {
+                    stripDarwinQuarantineAndAcl(tlsStateDir);
+                    stripDarwinQuarantineAndAcl(tlsKeyDir);
+                }
+                tlsBaselineDirsReady = true;
+            };
+            let darwinPluginCacheDir = null;
+            const resolveDarwinPluginCacheDir = () => {
+                if (process.platform !== 'darwin') return null;
+                if (darwinPluginCacheDir) return darwinPluginCacheDir;
+                try {
+                    const candidate = path.join(resolveDarwinTrustedBaseDir(), 'plugin-cache');
+                    ensurePrivateDirectory(candidate, { requireOwner: true });
+                    stripDarwinQuarantineAndAcl(candidate);
+                    darwinPluginCacheDir = candidate;
+                    return candidate;
+                } catch {
+                    return null;
+                }
+            };
             const bootTimeoutMs = Number.isFinite(Number(_internalOpts?.netdBootTimeoutMs)) && Number(_internalOpts.netdBootTimeoutMs) > 0
                 ? Number(_internalOpts.netdBootTimeoutMs)
                 : 4500;
 
-            const spawnAndWaitNetd = async (execBinPath, pluginsDirPath, attemptProxyPort, attemptDnsPort) => {
+            const spawnAndWaitNetd = async (
+                execBinPath,
+                pluginsDirPath,
+                attemptProxyPort,
+                attemptDnsPort,
+                { pinMode = 'cdhash', includeTlsBaseline = true } = {}
+            ) => {
                 const tlsPluginPath = path.join(pluginsDirPath, 'libnetd_tls.dylib');
                 const dotPluginPath = path.join(pluginsDirPath, 'libnetd_dot.dylib');
                 const routerPluginPath = path.join(pluginsDirPath, 'libnetd_router.dylib');
                 const fwdPluginPath = path.join(pluginsDirPath, 'libnetd_fwd_local.dylib');
+                const attemptTlsCfgParts = [...tlsCfgParts];
+                if (includeTlsBaseline) {
+                    ensureTlsBaselineDirs();
+                    attemptTlsCfgParts.push(
+                        `baseline_path=${path.join(tlsStateDir, 'tls.baseline')}`,
+                        'baseline_bootstrap=1',
+                        `baseline_key_path=${path.join(tlsKeyDir, 'tls.key')}`,
+                        'baseline_key_generate=1',
+                        `baseline_seal_path=${path.join(tlsStateDir, 'tls.seal')}`
+                    );
+                }
+                const pinOpts = { mode: pinMode };
                 const pluginLines = [
-                    `plugin = tls|${tlsPluginPath}|${computeNetdLocalPluginPinHex(tlsPluginPath)}|${tlsCfgParts.join(';')}`
+                    `plugin = tls|${tlsPluginPath}|${computeNetdLocalPluginPinHex(tlsPluginPath, pinOpts)}|${attemptTlsCfgParts.join(';')}`
                 ];
                 if (privateDns && attemptDnsPort) {
                     pluginLines.push(
-                        `plugin = dot|${dotPluginPath}|${computeNetdLocalPluginPinHex(dotPluginPath)}|servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=15000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
+                        `plugin = dot|${dotPluginPath}|${computeNetdLocalPluginPinHex(dotPluginPath, pinOpts)}|servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=15000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
                     );
                 }
                 pluginLines.push(
-                    `plugin = router|${routerPluginPath}|${computeNetdLocalPluginPinHex(routerPluginPath)}|default=proxy;upstream=${upstreamUri}`,
-                    `plugin = fwd_local|${fwdPluginPath}|${computeNetdLocalPluginPinHex(fwdPluginPath)}|listen=127.0.0.1:${attemptProxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
+                    `plugin = router|${routerPluginPath}|${computeNetdLocalPluginPinHex(routerPluginPath, pinOpts)}|default=proxy;upstream=${upstreamUri}`,
+                    `plugin = fwd_local|${fwdPluginPath}|${computeNetdLocalPluginPinHex(fwdPluginPath, pinOpts)}|listen=127.0.0.1:${attemptProxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
                 );
 
                 // Strict xfrpc-ios INI parser rejects unknown [common] keys such as log_level.
@@ -4185,6 +4329,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     ...process.env,
                     NETD_EGRESS: effectiveNetdEgress
                 };
+                if (!netdEnv.NETD_PLUGIN_DIR) {
+                    const pluginCache = resolveDarwinPluginCacheDir();
+                    if (pluginCache) netdEnv.NETD_PLUGIN_DIR = pluginCache;
+                }
                 if (!_internalOpts?.preserveNetdTrustEnv) {
                     delete netdEnv.NETD_PLUGIN_SIGNING_TEAM_ID;
                     delete netdEnv.NETD_PLUGIN_REQUIRE_APPLE_ANCHOR;
@@ -4303,31 +4451,59 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             };
 
             let activeNetdExec = effectiveNetdExec;
-            let activePluginsDir = execPluginsDir;
-            try {
-                netdChild = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort);
-            } catch (firstErr) {
-                // On macOS without an explicit test netdBin override, self-heal once by force-refreshing
-                // mirrored binaries with quarantine strip + ad-hoc re-sign and fresh loopback ports.
-                if (process.platform === 'darwin' && !hasExplicitNetdBinOverride) {
-                    const refreshed = resolveExecutableNetdPaths({ forceRefresh: true, resignAdhoc: true });
-                    activeNetdExec = refreshed.bin;
-                    activePluginsDir = refreshed.pluginsDir;
-                    proxyPort = await reserveLoopbackPort();
-                    dnsPort = privateDns ? await reserveLoopbackPort() : null;
-                    try {
-                        netdChild = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort);
-                    } catch (secondErr) {
-                        if (secondErr && typeof secondErr === 'object' && firstErr?.message) {
-                            secondErr.firstAttemptError = firstErr.message;
-                            if (firstErr.netdStderr && !secondErr.netdStderr) {
-                                secondErr.netdStderr = firstErr.netdStderr;
-                            }
+            let activePluginsDir = effectivePluginsDir;
+            let activePinMode = detectNetdLocalPluginPinMode(activeNetdExec, effectivePlatform);
+            let activeIncludeTlsBaseline = detectNetdTlsBaselineSupport(path.join(activePluginsDir, 'libnetd_tls.dylib'));
+            const triedContracts = new Set();
+            let didDarwinAdhocRefresh = false;
+            let firstAttemptErr = null;
+
+            for (;;) {
+                const contractKey = `${activePinMode}|${activeIncludeTlsBaseline ? '1' : '0'}|${didDarwinAdhocRefresh ? 'r' : '0'}`;
+                triedContracts.add(contractKey);
+                try {
+                    netdChild = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort, {
+                        pinMode: activePinMode,
+                        includeTlsBaseline: activeIncludeTlsBaseline
+                    });
+                    break;
+                } catch (attemptErr) {
+                    if (!firstAttemptErr) firstAttemptErr = attemptErr;
+                    const adapted = classifyNetdContractMismatch(attemptErr, {
+                        pinMode: activePinMode,
+                        includeTlsBaseline: activeIncludeTlsBaseline
+                    });
+                    if (adapted) {
+                        const nextKey = `${adapted.nextPinMode}|${adapted.nextIncludeTlsBaseline ? '1' : '0'}|${didDarwinAdhocRefresh ? 'r' : '0'}`;
+                        if (!triedContracts.has(nextKey)) {
+                            console.warn(
+                                `[netd-bridge] Adapting netd plugin contract (${adapted.reason}): pin=${activePinMode}->${adapted.nextPinMode}, tlsBaseline=${activeIncludeTlsBaseline}->${adapted.nextIncludeTlsBaseline}`
+                            );
+                            activePinMode = adapted.nextPinMode;
+                            activeIncludeTlsBaseline = adapted.nextIncludeTlsBaseline;
+                            proxyPort = await reserveLoopbackPort();
+                            dnsPort = privateDns ? await reserveLoopbackPort() : null;
+                            continue;
                         }
-                        throw secondErr;
                     }
-                } else {
-                    throw firstErr;
+                    // On macOS without an explicit test netdBin override, self-heal once by force-refreshing
+                    // mirrored binaries with quarantine strip + ad-hoc re-sign and fresh loopback ports.
+                    if (process.platform === 'darwin' && !hasExplicitNetdBinOverride && !didDarwinAdhocRefresh) {
+                        didDarwinAdhocRefresh = true;
+                        const refreshed = resolveExecutableNetdPaths({ forceRefresh: true, resignAdhoc: true });
+                        activeNetdExec = refreshed.bin;
+                        activePluginsDir = refreshed.pluginsDir;
+                        proxyPort = await reserveLoopbackPort();
+                        dnsPort = privateDns ? await reserveLoopbackPort() : null;
+                        continue;
+                    }
+                    if (attemptErr && typeof attemptErr === 'object' && firstAttemptErr && firstAttemptErr !== attemptErr && firstAttemptErr.message) {
+                        attemptErr.firstAttemptError = firstAttemptErr.message;
+                        if (firstAttemptErr.netdStderr && !attemptErr.netdStderr) {
+                            attemptErr.netdStderr = firstAttemptErr.netdStderr;
+                        }
+                    }
+                    throw attemptErr;
                 }
             }
 
@@ -4454,7 +4630,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                             if (closingIntentionally) return;
                             await closeCircuitBreaker();
                             if (closingIntentionally) return;
-                            const respawned = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort);
+                            const respawned = await spawnAndWaitNetd(activeNetdExec, activePluginsDir, proxyPort, dnsPort, {
+                                pinMode: activePinMode,
+                                includeTlsBaseline: activeIncludeTlsBaseline
+                            });
                             if (closingIntentionally) {
                                 try { await terminateChildProcess(respawned, { graceMs: 200 }); } catch {}
                                 return;
