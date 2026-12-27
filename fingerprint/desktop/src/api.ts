@@ -2661,6 +2661,11 @@ export interface AccountManagerItem {
   id?: string | null;
   email: string;
   acctId: string;
+  tenantId?: string;
+  productId?: string;
+  platformType?: string;
+  sourceOperator?: string | null;
+  sourcePayload?: Record<string, unknown>;
   stage: string | null;
   lastEvent: string | null;
   gmailOk: boolean | null;
@@ -2702,6 +2707,8 @@ export interface AccountManagerSummary {
   withRisk: number;
   tunnelLost: number;
   activeLeases: number;
+  byProduct?: Record<string, number>;
+  byTenant?: Record<string, number>;
 }
 
 export interface AccountManagerListResult {

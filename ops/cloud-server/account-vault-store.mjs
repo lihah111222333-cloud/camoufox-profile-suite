@@ -85,6 +85,9 @@ export const VAULT_MIGRATION_FILES = Object.freeze([
 const VALID_EXECUTION_POLICY_SET = new Set(VAULT_EXECUTION_POLICIES);
 const DEFAULT_TENANT_ID = 'default';
 const DEFAULT_PRODUCT_ID = 'platform-studio';
+const DEFAULT_PLATFORM_TYPE = 'google';
+const MAX_ACCOUNT_PAYLOAD_BYTES = 8 * 1024;
+const UNSAFE_ACCOUNT_PAYLOAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DEFAULT_GRANT_PERMS_LEAST_PRIV = Object.freeze(['view', 'launch_cloud']);
 const VALID_WORKSPACE_REVEAL_FIELD_SET = new Set(VAULT_WORKSPACE_REVEAL_FIELDS);
 const VALID_CLOUD_STREAM_STATUS_SET = new Set(['starting', 'running', 'stopping', 'stopped', 'failed']);
@@ -782,6 +785,78 @@ function ipMatchesCidr(rawIp, cidrOrIp) {
 
 function makeError(message, statusCode, code, extra = {}) {
     return Object.assign(new Error(redactText(message)), { statusCode, code, ...extra });
+}
+
+function parseAccountPayloadRow(raw) {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return stripSecretKeys(raw);
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return stripSecretKeys(parsed);
+            }
+        } catch {
+            return {};
+        }
+    }
+    return {};
+}
+
+function sanitizePlainAccountPayloadObject(node, depth = 0) {
+    if (depth > 8) {
+        throw makeError('payload nesting depth exceeds limit', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    if (node === null || node === undefined) return null;
+    if (typeof node === 'string') {
+        assertNoNullByte(node, 'payload');
+        return node;
+    }
+    if (typeof node === 'number') {
+        return Number.isFinite(node) ? node : null;
+    }
+    if (typeof node === 'boolean') return node;
+    if (Array.isArray(node)) {
+        return node.map((item) => sanitizePlainAccountPayloadObject(item, depth + 1));
+    }
+    if (typeof node === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(node)) {
+            if (UNSAFE_ACCOUNT_PAYLOAD_KEYS.has(k)) continue;
+            assertNoNullByte(k, 'payload key');
+            if (v === undefined) continue;
+            out[k] = sanitizePlainAccountPayloadObject(v, depth + 1);
+        }
+        return out;
+    }
+    return null;
+}
+
+function validateAndNormalizeAccountPayload(rawPayload, { maxBytes = MAX_ACCOUNT_PAYLOAD_BYTES } = {}) {
+    if (rawPayload === undefined || rawPayload === null) return null;
+    if (typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+        throw makeError('payload must be a plain JSON object', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    assertNoSecretKeys(rawPayload);
+    let rawSerialized;
+    try {
+        rawSerialized = JSON.stringify(rawPayload);
+    } catch {
+        throw makeError('payload must be JSON-serializable', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    if (typeof rawSerialized !== 'string') {
+        throw makeError('payload must be a plain JSON object', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    if (Buffer.byteLength(rawSerialized, 'utf8') > maxBytes) {
+        throw makeError(`payload exceeds maximum size of ${maxBytes} bytes`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    const clean = sanitizePlainAccountPayloadObject(rawPayload, 0);
+    const cleanSerialized = JSON.stringify(clean);
+    if (Buffer.byteLength(cleanSerialized, 'utf8') > maxBytes) {
+        throw makeError(`payload exceeds maximum size of ${maxBytes} bytes`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    return clean;
 }
 
 function assertNoNullByte(val, label = 'input') {
@@ -1540,11 +1615,22 @@ export function createAccountVaultStore({
         const goodCookieCount = Number(row.good_login_cookie_count || 0);
         const hasGoodState = Boolean(row.good_snapshot_id);
         const hasStorageState = Boolean(row.latest_snapshot_id || hasGoodState);
+        const sourcePayload = parseAccountPayloadRow(row.payload_jsonb);
+        const sourceOperator = pickNonEmptyString(
+            sourcePayload.operatorId ?? sourcePayload.promoUsername,
+            null
+        );
 
         return {
             id: row.id,
             email: normalizeEmail(row.email),
             acctId: row.acct_id,
+            tenantId: pickNonEmptyString(row.tenant_id, DEFAULT_TENANT_ID),
+            productId: pickNonEmptyString(row.product_id, DEFAULT_PRODUCT_ID),
+            platformType: pickNonEmptyString(row.platform_type, DEFAULT_PLATFORM_TYPE),
+            sourceOperator,
+            sourcePayload,
+            createdAt: toIso(row.created_at),
             stage: row.stage || null,
             lastEvent: row.last_event || null,
             gmailOk: row.gmail_ok === null || row.gmail_ok === undefined ? null : Boolean(row.gmail_ok),
@@ -1605,6 +1691,11 @@ export function createAccountVaultStore({
             a.id,
             a.email,
             a.acct_id,
+            a.tenant_id,
+            a.product_id,
+            a.platform_type,
+            a.payload_jsonb,
+            a.created_at,
             a.stage,
             a.last_event,
             a.gmail_ok,
@@ -1668,7 +1759,15 @@ export function createAccountVaultStore({
         LEFT JOIN vault.account_leases l ON l.account_id = a.id
     `;
 
-    async function listAccounts({ stage = null, search = null, query = null, filter = null } = {}) {
+    async function listAccounts({
+        stage = null,
+        search = null,
+        query = null,
+        filter = null,
+        productId = null,
+        tenantId = null,
+        operator = null
+    } = {}) {
         const now = await resolveTxNow(db);
         const nowMs = now.getTime();
         const { rows } = await db.query(ACCOUNT_LIST_SQL);
@@ -1689,6 +1788,15 @@ export function createAccountVaultStore({
             return a.email.localeCompare(b.email);
         });
 
+        const byProduct = {};
+        const byTenant = {};
+        for (const item of allItems) {
+            const pKey = item.productId || DEFAULT_PRODUCT_ID;
+            const tKey = item.tenantId || DEFAULT_TENANT_ID;
+            byProduct[pKey] = (byProduct[pKey] || 0) + 1;
+            byTenant[tKey] = (byTenant[tKey] || 0) + 1;
+        }
+
         const summary = {
             total: allItems.length,
             withPassword: allItems.filter((x) => x.hasPassword).length,
@@ -1698,13 +1806,30 @@ export function createAccountVaultStore({
             withDevice: allItems.filter((x) => Boolean(x.device.primaryNativeProfileId)).length,
             withRisk: allItems.filter((x) => Boolean(x.risk || x.inCooldown)).length,
             tunnelLost: allItems.filter((x) => x.exit.tunnelLost).length,
-            activeLeases: allItems.filter((x) => x.device.leaseStatus === 'active').length
+            activeLeases: allItems.filter((x) => x.device.leaseStatus === 'active').length,
+            byProduct,
+            byTenant
         };
 
         let items = allItems;
         const cleanStage = stage ? String(stage).trim().toLowerCase() : '';
         if (cleanStage && cleanStage !== 'all') {
             items = items.filter((x) => String(x.stage || '').toLowerCase() === cleanStage);
+        }
+
+        const cleanProductId = productId ? String(productId).trim().toLowerCase() : '';
+        if (cleanProductId && cleanProductId !== 'all') {
+            items = items.filter((x) => String(x.productId || DEFAULT_PRODUCT_ID).toLowerCase() === cleanProductId);
+        }
+
+        const cleanTenantId = tenantId ? String(tenantId).trim().toLowerCase() : '';
+        if (cleanTenantId && cleanTenantId !== 'all') {
+            items = items.filter((x) => String(x.tenantId || DEFAULT_TENANT_ID).toLowerCase() === cleanTenantId);
+        }
+
+        const cleanOperator = operator ? String(operator).trim().toLowerCase() : '';
+        if (cleanOperator && cleanOperator !== 'all') {
+            items = items.filter((x) => String(x.sourceOperator || '').toLowerCase() === cleanOperator);
         }
 
         const f = filter ? String(filter).trim().toLowerCase() : '';
@@ -1729,7 +1854,12 @@ export function createAccountVaultStore({
                 String(x.exit.org || '').toLowerCase().includes(q) ||
                 String(x.exit.city || '').toLowerCase().includes(q) ||
                 String(x.recoveryPhone || '').toLowerCase().includes(q) ||
-                String(x.stage || '').toLowerCase().includes(q)
+                String(x.stage || '').toLowerCase().includes(q) ||
+                String(x.productId || '').toLowerCase().includes(q) ||
+                String(x.tenantId || '').toLowerCase().includes(q) ||
+                String(x.sourceOperator || '').toLowerCase().includes(q) ||
+                String(x.platformType || '').toLowerCase().includes(q) ||
+                String(x.sourcePayload?.note || '').toLowerCase().includes(q)
             );
         }
 
@@ -1764,6 +1894,13 @@ export function createAccountVaultStore({
     async function ingestAccount({
         email,
         acctId = null,
+        tenantId = undefined,
+        productId = undefined,
+        platformType = undefined,
+        payload = undefined,
+        expectedSourceOperator = undefined,
+        expectedPromoUserId = undefined,
+        allowOriginReassign = false,
         credentials = null,
         oauthToken = null,
         event = null,
@@ -1778,10 +1915,16 @@ export function createAccountVaultStore({
         assertNoNullByte(email, 'email');
         assertNoNullByte(acctId, 'acctId');
         assertNoNullByte(machineId, 'machineId');
+        assertNoNullByte(expectedSourceOperator, 'expectedSourceOperator');
+        assertNoNullByte(expectedPromoUserId, 'expectedPromoUserId');
         const normEmail = normalizeEmail(email);
         if (!normEmail || !normEmail.includes('@')) {
             throw makeError('Valid email is required for ingestAccount', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
+
+        const cleanExpectedSourceOperator = pickNonEmptyString(expectedSourceOperator, null);
+        const cleanExpectedPromoUserId = pickNonEmptyString(expectedPromoUserId, null);
+        const canReassignOrigin = allowOriginReassign === true;
 
         if (event !== null && event !== undefined) {
             assertNoSecretKeys(event);
@@ -1793,13 +1936,38 @@ export function createAccountVaultStore({
             assertNoSecretKeys(phoneUsage);
         }
 
+        const patchObj = (accountPatch && typeof accountPatch === 'object' && !Array.isArray(accountPatch))
+            ? accountPatch
+            : {};
+        const rawTenantId = tenantId !== undefined ? tenantId : (patchObj.tenantId ?? patchObj.tenant_id);
+        const rawProductId = productId !== undefined ? productId : (patchObj.productId ?? patchObj.product_id);
+        const rawPlatformType = platformType !== undefined ? platformType : (patchObj.platformType ?? patchObj.platform_type);
+        const rawPayload = payload !== undefined
+            ? payload
+            : (patchObj.payload !== undefined ? patchObj.payload : patchObj.payload_jsonb);
+
+        const hasExplicitTenantId = rawTenantId !== undefined && rawTenantId !== null && String(rawTenantId).trim() !== '';
+        const explicitTenantId = hasExplicitTenantId
+            ? normalizeScopeIdentifier(rawTenantId, storeDefaultTenantId, 'tenantId')
+            : null;
+        const hasExplicitProductId = rawProductId !== undefined && rawProductId !== null && String(rawProductId).trim() !== '';
+        const explicitProductId = hasExplicitProductId
+            ? normalizeScopeIdentifier(rawProductId, storeDefaultProductId, 'productId')
+            : null;
+        const hasExplicitPlatformType = rawPlatformType !== undefined && rawPlatformType !== null && String(rawPlatformType).trim() !== '';
+        const explicitPlatformType = hasExplicitPlatformType
+            ? normalizeScopeIdentifier(rawPlatformType, DEFAULT_PLATFORM_TYPE, 'platformType')
+            : null;
+        const cleanIncomingPayload = validateAndNormalizeAccountPayload(rawPayload);
+
         const resolvedAcctId = String(acctId || '').trim() || profileIdForAccount(normEmail);
 
         return withTx(async (client) => {
             let account = await resolveAccountRow(client, normEmail, { forUpdate: true });
+            const accountExistedBefore = Boolean(account);
             const now = await resolveTxNow(client);
             const nowIso = now.toISOString();
-            const patch = (accountPatch && typeof accountPatch === 'object') ? accountPatch : {};
+            const patch = patchObj;
             const evObj = (event && typeof event === 'object') ? event : null;
 
             const patchStage = pickNonEmptyString(patch.stage ?? evObj?.stage, null);
@@ -1808,12 +1976,18 @@ export function createAccountVaultStore({
                 null
             );
 
+            const insertTenantId = explicitTenantId || storeDefaultTenantId;
+            const insertProductId = explicitProductId || storeDefaultProductId;
+            const insertPlatformType = explicitPlatformType || DEFAULT_PLATFORM_TYPE;
+            const insertPayload = cleanIncomingPayload || {};
+
             if (!account) {
                 const newId = crypto.randomUUID();
                 const { rows } = await client.query(
                     `INSERT INTO vault.accounts (
-                        id, email, acct_id, stage, last_event, created_at, updated_at
-                    ) VALUES ($1::uuid, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz)
+                        id, email, acct_id, stage, last_event, created_at, updated_at,
+                        tenant_id, product_id, platform_type, payload_jsonb
+                    ) VALUES ($1::uuid, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz, $7, $8, $9, $10::jsonb)
                     RETURNING *`,
                     [
                         newId,
@@ -1821,7 +1995,11 @@ export function createAccountVaultStore({
                         resolvedAcctId,
                         patchStage || 'created',
                         patchLastEvent,
-                        nowIso
+                        nowIso,
+                        insertTenantId,
+                        insertProductId,
+                        insertPlatformType,
+                        JSON.stringify(insertPayload)
                     ]
                 );
                 account = rows[0];
@@ -1956,6 +2134,68 @@ export function createAccountVaultStore({
                 }
             }
 
+            const existingTenantId = pickNonEmptyString(account.tenant_id, null) || storeDefaultTenantId;
+            const existingProductId = pickNonEmptyString(account.product_id, null) || storeDefaultProductId;
+            const existingPlatformType = pickNonEmptyString(account.platform_type, null) || DEFAULT_PLATFORM_TYPE;
+            const existingPayload = parseAccountPayloadRow(account.payload_jsonb);
+
+            if (accountExistedBefore && !canReassignOrigin) {
+                if (hasExplicitProductId && existingProductId !== explicitProductId) {
+                    throw makeError(
+                        'Account already exists under a different product origin',
+                        409,
+                        'account_origin_conflict'
+                    );
+                }
+                if (hasExplicitTenantId && existingTenantId !== explicitTenantId) {
+                    throw makeError(
+                        'Account already exists under a different tenant origin',
+                        409,
+                        'account_origin_conflict'
+                    );
+                }
+                const existingPromoUserId = pickNonEmptyString(existingPayload.promoUserId, null);
+                if (cleanExpectedPromoUserId && existingPromoUserId && existingPromoUserId !== cleanExpectedPromoUserId) {
+                    throw makeError(
+                        'Account already belongs to another promo operator',
+                        409,
+                        'account_origin_conflict'
+                    );
+                }
+                const existingSourceOperator = pickNonEmptyString(
+                    existingPayload.operatorId ?? existingPayload.promoUsername,
+                    null
+                );
+                if (cleanExpectedSourceOperator && existingSourceOperator && existingSourceOperator !== cleanExpectedSourceOperator) {
+                    throw makeError(
+                        'Account already belongs to another source operator',
+                        409,
+                        'account_origin_conflict'
+                    );
+                }
+            }
+
+            const nextTenantId = (!historicalEventOnly && hasExplicitTenantId)
+                ? explicitTenantId
+                : existingTenantId;
+            const nextProductId = (!historicalEventOnly && hasExplicitProductId)
+                ? explicitProductId
+                : existingProductId;
+            const nextPlatformType = (!historicalEventOnly && hasExplicitPlatformType)
+                ? explicitPlatformType
+                : existingPlatformType;
+            const nextPayload = (!historicalEventOnly && cleanIncomingPayload)
+                ? { ...existingPayload, ...cleanIncomingPayload }
+                : existingPayload;
+            const nextPayloadJson = JSON.stringify(nextPayload);
+            if (Buffer.byteLength(nextPayloadJson, 'utf8') > MAX_ACCOUNT_PAYLOAD_BYTES) {
+                throw makeError(
+                    `merged payload exceeds maximum size of ${MAX_ACCOUNT_PAYLOAD_BYTES} bytes`,
+                    400,
+                    VAULT_ERROR_CODES.INVALID_INPUT
+                );
+            }
+
             await client.query(
                 `UPDATE vault.accounts SET
                     stage = $2,
@@ -1985,7 +2225,11 @@ export function createAccountVaultStore({
                     cooldown_until = $26::timestamptz,
                     last_checked_at = $27::timestamptz,
                     row_version = row_version + 1,
-                    updated_at = $28::timestamptz
+                    updated_at = $28::timestamptz,
+                    tenant_id = $29,
+                    product_id = $30,
+                    platform_type = $31,
+                    payload_jsonb = $32::jsonb
                  WHERE id = $1::uuid`,
                 [
                     account.id,
@@ -2015,7 +2259,11 @@ export function createAccountVaultStore({
                     JSON.stringify(nextRiskFlags),
                     nextCooldownUntil,
                     nextLastCheckedAt,
-                    nowIso
+                    nowIso,
+                    nextTenantId,
+                    nextProductId,
+                    nextPlatformType,
+                    nextPayloadJson
                 ]
             );
 
@@ -2442,6 +2690,9 @@ export function createAccountVaultStore({
             return {
                 accountId: account.id,
                 email: normEmail,
+                tenantId: nextTenantId,
+                productId: nextProductId,
+                platformType: nextPlatformType,
                 idempotentReplay,
                 credentialsWritten,
                 eventRecorded

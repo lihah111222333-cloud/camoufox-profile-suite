@@ -1518,6 +1518,32 @@ export function createCloudBaasSessionManager({
         }
     }
 
+    async function stopSessionsByOperator(tenantId, operatorId, reason = 'operator_disabled') {
+        const cleanTenant = tenantId !== undefined && tenantId !== null ? String(tenantId).trim() : '';
+        const cleanOperator = operatorId !== undefined && operatorId !== null ? String(operatorId).trim() : '';
+        if (!cleanOperator) {
+            return { stoppedCount: 0, sessionIds: [] };
+        }
+        const cleanReason = String(reason || 'operator_disabled').trim().slice(0, 80) || 'operator_disabled';
+        const matchingIds = [];
+        for (const s of sessions.values()) {
+            if (s.status !== 'running' && s.status !== 'stopping') continue;
+            if (cleanTenant && cleanTenant !== '*' && s.tenantId !== cleanTenant) continue;
+            if (s.operatorId !== cleanOperator) continue;
+            matchingIds.push(s.sessionId);
+        }
+        if (matchingIds.length === 0) {
+            return { stoppedCount: 0, sessionIds: [] };
+        }
+        await Promise.allSettled(
+            matchingIds.map((id) => stopSession(id, { reason: cleanReason, closeCode: 4003 }))
+        );
+        return {
+            stoppedCount: matchingIds.length,
+            sessionIds: matchingIds
+        };
+    }
+
     function forceKickSession(sessionId, reason = 'force_kicked') {
         const session = sessions.get(String(sessionId || '').trim());
         if (!session || session.status !== 'running') return false;
@@ -2429,6 +2455,7 @@ export function createCloudBaasSessionManager({
             const listRes = activeStore.listEnvironments({
                 tenantId: tenantFilter,
                 subjectId: String(sp.get('subjectId') || '').trim() || null,
+                operatorId: String(sp.get('operatorId') || '').trim() || null,
                 includeDeleted: parseOptionalBoolQuery(sp.get('includeDeleted')) === true,
                 search: String(sp.get('search') || '').trim(),
                 limit: sp.get('limit'),
@@ -2753,6 +2780,86 @@ export function createCloudBaasSessionManager({
         return s ? serializeSessionSummary(s, { includeSensitiveCallback }) : null;
     }
 
+    function isOriginAllowed(req, extraAllowedOrigins = []) {
+        const merged = [...normalizedGlobalAncestors];
+        for (const entry of s2sEntries) {
+            if (entry.allowedFrameAncestors.length > 0) {
+                merged.push(...entry.allowedFrameAncestors);
+            }
+        }
+        if (Array.isArray(extraAllowedOrigins) && extraAllowedOrigins.length > 0) {
+            merged.push(...extraAllowedOrigins);
+        }
+        return isBaasRequestOriginAllowed(req, merged);
+    }
+
+    function getActiveSessionForEnvironment(tenantId, subjectId, opts = {}) {
+        const active = findActiveSessionForEnvironment(tenantId, subjectId, opts);
+        if (!active) return null;
+        if (active.pending) {
+            return {
+                sessionId: active.sessionId,
+                tenantId: active.tenantId,
+                subjectId: active.subjectId,
+                status: 'starting',
+                pending: true
+            };
+        }
+        return serializeSessionSummary(active, { includeSensitiveCallback: false });
+    }
+
+    async function createSessionInternal(body = {}, virtualPrincipal = {}) {
+        const vp = (virtualPrincipal && typeof virtualPrincipal === 'object') ? virtualPrincipal : {};
+        const rawVpTenant = typeof vp.tenantId === 'string' && vp.tenantId.trim()
+            ? vp.tenantId.trim()
+            : (typeof body?.tenantId === 'string' && body.tenantId.trim() && body.tenantId.trim() !== '*'
+                ? body.tenantId.trim()
+                : cleanDefaultTenantId);
+        const normalizedPrincipal = {
+            id: String(vp.id || 'internal-plugin').trim() || 'internal-plugin',
+            tenantId: rawVpTenant === '*' ? '*' : assertSafeId(rawVpTenant, 'tenantId'),
+            productId: vp.productId ? String(vp.productId).trim() : cleanProductId,
+            scopes: vp.scopes instanceof Set
+                ? vp.scopes
+                : new Set(Array.isArray(vp.scopes) && vp.scopes.length > 0
+                    ? vp.scopes.map((s) => String(s).trim()).filter(Boolean)
+                    : [
+                        'sessions:write',
+                        'sessions:read',
+                        'sessions:delete',
+                        'tickets:write',
+                        'environments:read',
+                        'environments:delete',
+                        'stats:read'
+                    ]),
+            allowedFrameAncestors: parseFrameAncestorsAllowlist(vp.allowedFrameAncestors || []),
+            maxDurationSec: Number.isFinite(Number(vp.maxDurationSec)) && Number(vp.maxDurationSec) > 0
+                ? Math.min(MAX_ALLOWED_DURATION_SEC, Math.floor(Number(vp.maxDurationSec)))
+                : null,
+            webhookSecret: typeof vp.webhookSecret === 'string' && vp.webhookSecret.trim()
+                ? vp.webhookSecret.trim()
+                : null
+        };
+        const out = await createOrReuseSession(body, normalizedPrincipal);
+        return {
+            reused: Boolean(out.reused),
+            session: serializeSessionSummary(out.session, { includeSensitiveCallback: true }),
+            sessionId: out.session.sessionId,
+            tenantId: out.session.tenantId,
+            productId: out.session.productId,
+            sessionMode: out.session.sessionMode || 'persistent',
+            subjectId: out.session.subjectId,
+            subjectLabel: out.session.subjectLabel,
+            profileId: out.session.profileId || null,
+            operatorId: out.session.operatorId,
+            status: out.session.status,
+            expiresAt: out.session.expiresAt,
+            launchTicket: out.launchTicket,
+            ticketExpiresAt: out.ticketExpiresAt,
+            viewerUrl: out.viewerUrl
+        };
+    }
+
     async function waitForPendingWebhooks() {
         if (pendingWebhooks.size > 0) {
             await Promise.allSettled([...pendingWebhooks]);
@@ -2783,10 +2890,16 @@ export function createCloudBaasSessionManager({
         usedDisplays: usedDisplays instanceof Set ? usedDisplays : null,
         addPolicyHook,
         addS2sToken,
+        authenticateS2s,
+        isOriginAllowed,
+        createSessionInternal,
+        findActiveSessionForEnvironment: getActiveSessionForEnvironment,
+        getActiveSessionForEnvironment,
         handleHttpRequest,
         handleCloudVncUpgrade,
         recordSessionCallback,
         stopSession,
+        stopSessionsByOperator,
         forceKickSession,
         peekFrameAncestorsForRequest,
         getActiveSessionCount,
@@ -3065,11 +3178,15 @@ export function createPublicBaasServer({
     nowImpl = () => Date.now(),
     onAudit = null
 } = {}) {
-    const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.join(CLOUD_SERVER_DIR, 'data');
-    try {
-        fs.mkdirSync(effectiveDataDir, { recursive: true, mode: 0o700 });
-    } catch {
-        // ignore if read-only dir and unused
+    const effectiveDataDir = dataDir === ':memory:'
+        ? null
+        : (dataDir ? path.resolve(dataDir) : path.join(CLOUD_SERVER_DIR, 'data'));
+    if (effectiveDataDir) {
+        try {
+            fs.mkdirSync(effectiveDataDir, { recursive: true, mode: 0o700 });
+        } catch {
+            // ignore if read-only dir and unused
+        }
     }
 
     const resolvedWebDistDir = (() => {
@@ -3132,7 +3249,14 @@ export function createPublicBaasServer({
         productId,
         executionPolicy: 'cloud_only',
         cloudMode: 'public_baas',
+        dataDir: effectiveDataDir,
+        sessionManager,
+        fetchImpl,
+        nowImpl,
         sendJson: sendBaasJson,
+        readJsonBody: readBaasJsonBody,
+        authenticateS2s: (req) => sessionManager.authenticateS2s(req),
+        isOriginAllowed: (req, extraAllowedOrigins) => sessionManager.isOriginAllowed(req, extraAllowedOrigins),
         registerCapability(name, impl) {
             const key = String(name || '').trim();
             if (key && impl !== undefined && impl !== null) {
@@ -3228,6 +3352,7 @@ export function createPublicBaasServer({
             }
 
             if (pathname.startsWith('/api/ext/') && pluginRoutes.length > 0) {
+                const clientIp = extractRequestClientIp(req, { trustProxy });
                 for (const route of pluginRoutes) {
                     if (route.method !== '*' && route.method !== req.method) continue;
                     const matched = typeof route.pathOrRegex === 'string'
@@ -3239,6 +3364,8 @@ export function createPublicBaasServer({
                         res,
                         reqUrl,
                         pathname,
+                        clientIp,
+                        ctx: pluginCtx,
                         sendJson: sendBaasJson,
                         readJsonBody: readBaasJsonBody
                     });
@@ -3313,7 +3440,9 @@ export function createPublicBaasServer({
                 try { res.destroy(); } catch {}
                 return;
             }
-            const status = typeof err?.status === 'number' ? err.status : 500;
+            const status = typeof err?.status === 'number'
+                ? err.status
+                : (typeof err?.statusCode === 'number' ? err.statusCode : 500);
             sendBaasJson(res, status, {
                 error: err?.message || 'Internal Server Error',
                 code: err?.code || null
@@ -3356,7 +3485,17 @@ export function createPublicBaasServer({
     });
 
     async function close() {
+        await ensurePluginsReady();
         await sessionManager.close();
+        for (const plugin of loadedPlugins.values()) {
+            if (typeof plugin?.close === 'function') {
+                try {
+                    await plugin.close(pluginCtx);
+                } catch {
+                    // best-effort plugin shutdown
+                }
+            }
+        }
         try { server.closeIdleConnections?.(); } catch {}
         try { server.closeAllConnections?.(); } catch {}
         await new Promise((resolve) => {

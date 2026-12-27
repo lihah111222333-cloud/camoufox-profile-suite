@@ -518,7 +518,12 @@ test('promo-gateway loads minimal promo-channel plugin skeleton, exposes /api/ex
         const pluginHealthRes = await fetch(`${base}/api/ext/promo/health`);
         assert.equal(pluginHealthRes.status, 200);
         const pluginHealth = await pluginHealthRes.json();
-        assert.deepEqual(pluginHealth, { ok: true, plugin: PROMO_PLUGIN_ID });
+        assert.deepEqual(pluginHealth, {
+            ok: true,
+            plugin: PROMO_PLUGIN_ID,
+            portalEnabled: true,
+            vaultBridgeConfigured: false
+        });
 
         const removedPolicyRes = await fetch(`${base}/api/ext/promo/policy`);
         assert.equal(removedPolicyRes.status, 404);

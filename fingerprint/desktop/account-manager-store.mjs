@@ -480,6 +480,23 @@ function pickNonEmptyString(next, prev = null) {
     return s ? s : prev;
 }
 
+function normalizeSourcePayload(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    return { ...raw };
+}
+
+function computeSourceSummaryCounts(items) {
+    const byProduct = {};
+    const byTenant = {};
+    for (const item of Array.isArray(items) ? items : []) {
+        const productId = pickNonEmptyString(item?.productId) || 'platform-studio';
+        const tenantId = pickNonEmptyString(item?.tenantId) || 'default';
+        byProduct[productId] = (byProduct[productId] || 0) + 1;
+        byTenant[tenantId] = (byTenant[tenantId] || 0) + 1;
+    }
+    return { byProduct, byTenant };
+}
+
 function pickTimestamp(row) {
     return (
         pickNonEmptyString(row.ts) ||
@@ -729,7 +746,9 @@ export function createAccountManagerStore({
             withDevice: 0,
             withRisk: 0,
             tunnelLost: 0,
-            activeLeases: 0
+            activeLeases: 0,
+            byProduct: {},
+            byTenant: {}
         };
 
         if (!paths.configured) {
@@ -823,12 +842,28 @@ export function createAccountManagerStore({
                     risk: null,
                     cooldownUntil: null,
                     firstSeenAt: null,
-                    lastCheckedAt: null
+                    lastCheckedAt: null,
+                    tenantId: null,
+                    productId: null,
+                    platformType: null,
+                    sourceOperator: null,
+                    sourcePayload: {}
                 };
                 ledgerByEmail.set(email, rec);
             }
             rec.stage = pickNonEmptyString(row.stage, rec.stage);
             rec.lastEvent = pickNonEmptyString(row.event || row.stage, rec.lastEvent);
+            rec.tenantId = pickNonEmptyString(row.tenantId || row.tenant_id, rec.tenantId);
+            rec.productId = pickNonEmptyString(row.productId || row.product_id, rec.productId);
+            rec.platformType = pickNonEmptyString(row.platformType || row.platform_type, rec.platformType);
+            const rowSourcePayload = row.sourcePayload || row.payload || row.payload_jsonb;
+            if (rowSourcePayload && typeof rowSourcePayload === 'object' && !Array.isArray(rowSourcePayload)) {
+                rec.sourcePayload = { ...rec.sourcePayload, ...stripLedgerSecrets(rowSourcePayload) };
+            }
+            rec.sourceOperator = pickNonEmptyString(
+                row.sourceOperator || row.source_operator || row.operatorId || rec.sourcePayload?.operatorId || rec.sourcePayload?.promoUsername,
+                rec.sourceOperator
+            );
             if (typeof row.gmailOk === 'boolean') rec.gmailOk = row.gmailOk;
             rec.nativeProfile = pickNonEmptyString(row.nativeProfile || row.native_profile, rec.nativeProfile);
             rec.exit = pickNonEmptyString(row.exit, rec.exit);
@@ -973,9 +1008,22 @@ export function createAccountManagerStore({
                 cred?.at || cred?.createdAt || null
             );
 
+            const localSourcePayload = normalizeSourcePayload(ledger?.sourcePayload);
+            const localTenantId = pickNonEmptyString(ledger?.tenantId) || 'default';
+            const localProductId = pickNonEmptyString(ledger?.productId) || 'platform-studio';
+            const localPlatformType = pickNonEmptyString(ledger?.platformType) || 'google';
+            const localSourceOperator = pickNonEmptyString(
+                ledger?.sourceOperator || localSourcePayload.operatorId || localSourcePayload.promoUsername
+            ) || null;
+
             items.push({
                 email,
                 acctId,
+                tenantId: localTenantId,
+                productId: localProductId,
+                platformType: localPlatformType,
+                sourceOperator: localSourceOperator,
+                sourcePayload: localSourcePayload,
                 stage: ledger?.stage || null,
                 lastEvent: ledger?.lastEvent || null,
                 gmailOk: ledger ? ledger.gmailOk : null,
@@ -1028,6 +1076,7 @@ export function createAccountManagerStore({
             return a.email.localeCompare(b.email);
         });
 
+        const localSourceCounts = computeSourceSummaryCounts(items);
         const summary = {
             total: items.length,
             withPassword: items.filter((x) => x.hasPassword).length,
@@ -1037,7 +1086,9 @@ export function createAccountManagerStore({
             withDevice: items.filter((x) => Boolean(x.device.primaryNativeProfileId)).length,
             withRisk: items.filter((x) => Boolean(x.risk || x.inCooldown)).length,
             tunnelLost: items.filter((x) => x.exit.tunnelLost).length,
-            activeLeases: items.filter((x) => x.device.leaseStatus === 'active').length
+            activeLeases: items.filter((x) => x.device.leaseStatus === 'active').length,
+            byProduct: localSourceCounts.byProduct,
+            byTenant: localSourceCounts.byTenant
         };
 
         const snapshot = {
@@ -1061,7 +1112,10 @@ export function createAccountManagerStore({
         return snapshot;
     }
 
-    function applyQueryAndFilter(rawItems, { query = '', filter = 'all', activeJobsByEmail = null } = {}) {
+    function applyQueryAndFilter(
+        rawItems,
+        { query = '', filter = 'all', productId = '', tenantId = '', operator = '', activeJobsByEmail = null } = {}
+    ) {
         let items = rawItems.map((item) => {
             const activeJobId = activeJobsByEmail instanceof Map
                 ? (activeJobsByEmail.get(item.email) || null)
@@ -1076,11 +1130,29 @@ export function createAccountManagerStore({
             };
         });
 
+        const wantProduct = String(productId || '').trim();
+        if (wantProduct && wantProduct !== 'all') {
+            items = items.filter((x) => (pickNonEmptyString(x.productId) || 'platform-studio') === wantProduct);
+        }
+        const wantTenant = String(tenantId || '').trim();
+        if (wantTenant && wantTenant !== 'all') {
+            items = items.filter((x) => (pickNonEmptyString(x.tenantId) || 'default') === wantTenant);
+        }
+        const wantOperator = String(operator || '').trim().toLowerCase();
+        if (wantOperator && wantOperator !== 'all') {
+            items = items.filter((x) => String(x.sourceOperator || '').trim().toLowerCase() === wantOperator);
+        }
+
         const q = String(query || '').trim().toLowerCase();
         if (q) {
             items = items.filter((x) =>
                 x.email.includes(q) ||
                 x.acctId.includes(q) ||
+                String(x.productId || 'platform-studio').toLowerCase().includes(q) ||
+                String(x.tenantId || 'default').toLowerCase().includes(q) ||
+                String(x.sourceOperator || '').toLowerCase().includes(q) ||
+                String(x.platformType || '').toLowerCase().includes(q) ||
+                String(x.sourcePayload?.note || '').toLowerCase().includes(q) ||
                 String(x.device?.primaryNativeProfileId || '').toLowerCase().includes(q) ||
                 String(x.exit?.sn || '').toLowerCase().includes(q) ||
                 String(x.exit?.ip || '').toLowerCase().includes(q) ||
@@ -1157,10 +1229,23 @@ export function createAccountManagerStore({
             const used = Boolean(raw?.used || usedMark);
             const usedAt = usedMark?.usedAt || pickNonEmptyString(raw?.usedAt) || null;
 
+            const sourcePayload = normalizeSourcePayload(raw?.sourcePayload ?? raw?.payload ?? raw?.payload_jsonb);
+            const tenantId = pickNonEmptyString(raw?.tenantId || raw?.tenant_id) || 'default';
+            const productId = pickNonEmptyString(raw?.productId || raw?.product_id) || 'platform-studio';
+            const platformType = pickNonEmptyString(raw?.platformType || raw?.platform_type) || 'google';
+            const sourceOperator = pickNonEmptyString(
+                raw?.sourceOperator || raw?.source_operator || sourcePayload?.operatorId || sourcePayload?.promoUsername
+            ) || null;
+
             return {
                 id: raw?.id || null,
                 email,
                 acctId,
+                tenantId,
+                productId,
+                platformType,
+                sourceOperator,
+                sourcePayload,
                 stage: raw?.stage || null,
                 lastEvent: raw?.lastEvent || null,
                 gmailOk: raw?.gmailOk ?? null,
@@ -1218,7 +1303,14 @@ export function createAccountManagerStore({
         });
     }
 
-    async function listAccountsServerMode({ query = '', filter = 'all', activeJobsByEmail = null } = {}) {
+    async function listAccountsServerMode({
+        query = '',
+        filter = 'all',
+        productId = '',
+        tenantId = '',
+        operator = '',
+        activeJobsByEmail = null
+    } = {}) {
         const paths = getResolvedPaths();
         const profilesDir = typeof getProfilesDir === 'function' ? getProfilesDir() : String(getProfilesDir || '');
         const vaultClient = typeof getVaultClient === 'function' ? getVaultClient() : null;
@@ -1235,7 +1327,9 @@ export function createAccountManagerStore({
             withDevice: 0,
             withRisk: 0,
             tunnelLost: 0,
-            activeLeases: 0
+            activeLeases: 0,
+            byProduct: {},
+            byTenant: {}
         };
 
         if (!vaultClient || !vaultClient.isConfigured()) {
@@ -1261,7 +1355,18 @@ export function createAccountManagerStore({
         try {
             const remote = await vaultClient.listAccounts();
             const enriched = enrichServerItemsWithLocalState(remote.items, { profilesDir, pendingUploads });
-            const items = applyQueryAndFilter(enriched, { query, filter, activeJobsByEmail });
+            const items = applyQueryAndFilter(enriched, { query, filter, productId, tenantId, operator, activeJobsByEmail });
+            const sourceCounts = computeSourceSummaryCounts(enriched);
+            const mergedSummary = {
+                ...emptySummary,
+                ...(remote.summary || {}),
+                byProduct: remote.summary?.byProduct && typeof remote.summary.byProduct === 'object'
+                    ? remote.summary.byProduct
+                    : sourceCounts.byProduct,
+                byTenant: remote.summary?.byTenant && typeof remote.summary.byTenant === 'object'
+                    ? remote.summary.byTenant
+                    : sourceCounts.byTenant
+            };
             return {
                 configured: remote.configured !== false,
                 mode: 'server',
@@ -1276,7 +1381,7 @@ export function createAccountManagerStore({
                 generatedAt: remote.generatedAt || new Date().toISOString(),
                 pendingUploadsCount: pendingUploads.length,
                 pendingUploads,
-                summary: remote.summary || emptySummary,
+                summary: mergedSummary,
                 items
             };
         } catch (err) {
@@ -1312,7 +1417,18 @@ export function createAccountManagerStore({
                 };
             }
             const enriched = enrichServerItemsWithLocalState(cached.items, { profilesDir, pendingUploads });
-            const items = applyQueryAndFilter(enriched, { query, filter, activeJobsByEmail });
+            const items = applyQueryAndFilter(enriched, { query, filter, productId, tenantId, operator, activeJobsByEmail });
+            const sourceCounts = computeSourceSummaryCounts(enriched);
+            const cachedSummary = {
+                ...emptySummary,
+                ...(cached.summary || {}),
+                byProduct: cached.summary?.byProduct && typeof cached.summary.byProduct === 'object'
+                    ? cached.summary.byProduct
+                    : sourceCounts.byProduct,
+                byTenant: cached.summary?.byTenant && typeof cached.summary.byTenant === 'object'
+                    ? cached.summary.byTenant
+                    : sourceCounts.byTenant
+            };
             return {
                 configured: cached.configured !== false,
                 mode: 'server',
@@ -1328,15 +1444,23 @@ export function createAccountManagerStore({
                 generatedAt: cached.generatedAt || cached.cachedAt || new Date().toISOString(),
                 pendingUploadsCount: pendingUploads.length,
                 pendingUploads,
-                summary: cached.summary || emptySummary,
+                summary: cachedSummary,
                 items
             };
         }
     }
 
-    async function listAccounts({ query = '', filter = 'all', forceRefresh = false, activeJobsByEmail = null } = {}) {
+    async function listAccounts({
+        query = '',
+        filter = 'all',
+        productId = '',
+        tenantId = '',
+        operator = '',
+        forceRefresh = false,
+        activeJobsByEmail = null
+    } = {}) {
         if (resolveMode() === 'server') {
-            return listAccountsServerMode({ query, filter, activeJobsByEmail });
+            return listAccountsServerMode({ query, filter, productId, tenantId, operator, activeJobsByEmail });
         }
 
         const snapshot = await buildSnapshot({ forceRefresh });
@@ -1349,7 +1473,14 @@ export function createAccountManagerStore({
             };
         }
 
-        const items = applyQueryAndFilter(snapshot.items, { query, filter, activeJobsByEmail });
+        const items = applyQueryAndFilter(snapshot.items, {
+            query,
+            filter,
+            productId,
+            tenantId,
+            operator,
+            activeJobsByEmail
+        });
 
         return {
             ...snapshot,

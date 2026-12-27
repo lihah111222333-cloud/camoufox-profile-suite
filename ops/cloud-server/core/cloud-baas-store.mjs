@@ -243,6 +243,36 @@ function rewritePromotedProfileMetadata(stagingDir, { targetProfileId, targetDir
     chmodFileBestEffort(metaPath, 0o600);
 }
 
+const LOCAL_PROFILE_PATH_KEYS = new Set([
+    'profileDir',
+    'storageStatePath',
+    'userDataDir',
+    'nativeDir',
+    'trafficDir'
+]);
+
+function stripHostPathsRecursive(node, depth = 0) {
+    if (depth > 12 || node === null || node === undefined) return node;
+    if (Array.isArray(node)) {
+        return node.map((item) => stripHostPathsRecursive(item, depth + 1));
+    }
+    if (typeof node === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(node)) {
+            if (LOCAL_PROFILE_PATH_KEYS.has(k)) continue;
+            if (UNSAFE_METADATA_KEYS.has(k)) continue;
+            out[k] = stripHostPathsRecursive(v, depth + 1);
+        }
+        return out;
+    }
+    return node;
+}
+
+function stripHostPathsFromProfileSpec(spec) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return spec;
+    return stripHostPathsRecursive(spec, 0);
+}
+
 function measureRegularFilesBytes(dirPath, allowedRoot) {
     if (!fs.existsSync(dirPath)) {
         return { exists: false, sizeBytes: 0 };
@@ -563,6 +593,8 @@ export function createCloudBaasStore({
 
         CREATE INDEX IF NOT EXISTS idx_cloud_envs_tenant_status
             ON cloud_environments (tenant_id, status, last_used_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_cloud_envs_tenant_operator
+            ON cloud_environments (tenant_id, last_operator_id, status);
     `);
     if (effectiveDbPath !== ':memory:') {
         chmodFileBestEffort(`${effectiveDbPath}-wal`, 0o600);
@@ -911,6 +943,7 @@ export function createCloudBaasStore({
     function listEnvironments({
         tenantId = null,
         subjectId = null,
+        operatorId = null,
         includeDeleted = false,
         search = '',
         limit = DEFAULT_LIST_LIMIT,
@@ -925,6 +958,10 @@ export function createCloudBaasStore({
         if (subjectId) {
             where.push('subject_id = ?');
             params.push(String(subjectId));
+        }
+        if (operatorId) {
+            where.push('last_operator_id = ?');
+            params.push(String(operatorId));
         }
         if (!includeDeleted) {
             where.push("status = 'active'");
@@ -964,6 +1001,113 @@ export function createCloudBaasStore({
         const profileId = resolveProfileKey(safeSubject);
         const targetDir = assertWithinRoot(tenantProfilesDir, path.join(tenantProfilesDir, profileId));
         return measureRegularFilesBytes(targetDir, tenantProfilesDir);
+    }
+
+    function readEnvironmentProfileBundle(tenantId, subjectId, { maxBytes = 12 * 1024 * 1024 } = {}) {
+        const safeTenant = assertSafeId(String(tenantId || 'default'), 'tenantId');
+        const safeSubject = assertSafeId(String(subjectId || ''), 'subjectId');
+        const profileId = resolveProfileKey(safeSubject);
+        const effectiveMaxBytes = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+            ? Math.floor(Number(maxBytes))
+            : 12 * 1024 * 1024;
+
+        if (!effectiveProfilesRoot) {
+            return { exists: false, profileId, profileSpec: null, storageState: null };
+        }
+
+        const tenantProfilesDir = assertWithinRoot(
+            effectiveProfilesRoot,
+            path.join(effectiveProfilesRoot, resolveTenantDir(safeTenant))
+        );
+        const targetDir = assertWithinRoot(tenantProfilesDir, path.join(tenantProfilesDir, profileId));
+
+        let dirStat;
+        try {
+            dirStat = fs.lstatSync(targetDir);
+        } catch (err) {
+            if (err?.code === 'ENOENT') {
+                return { exists: false, profileId, profileSpec: null, storageState: null };
+            }
+            throw err;
+        }
+        if (dirStat.isSymbolicLink()) {
+            throw Object.assign(new Error('Symlink target escapes profile boundary'), {
+                status: 400,
+                code: 'symlink_escape_rejected'
+            });
+        }
+        if (!dirStat.isDirectory()) {
+            throw Object.assign(new Error('Environment profile path is not a regular directory'), {
+                status: 400,
+                code: 'invalid_profile_dir'
+            });
+        }
+
+        assertNoEscapingSymlinks(targetDir, targetDir);
+
+        const readJsonArtifact = (fileName) => {
+            const filePath = assertWithinRoot(targetDir, path.join(targetDir, fileName));
+            let st;
+            try {
+                st = fs.lstatSync(filePath);
+            } catch (err) {
+                if (err?.code === 'ENOENT') return null;
+                throw err;
+            }
+            if (st.isSymbolicLink()) {
+                throw Object.assign(new Error(`${fileName} cannot be a symbolic link`), {
+                    status: 400,
+                    code: 'symlink_escape_rejected'
+                });
+            }
+            if (!st.isFile()) {
+                throw Object.assign(new Error(`${fileName} must be a regular file`), {
+                    status: 400,
+                    code: 'invalid_profile_file'
+                });
+            }
+            if (Number(st.size) > effectiveMaxBytes) {
+                throw Object.assign(
+                    new Error(`${fileName} exceeds maximum allowed size of ${effectiveMaxBytes} bytes`),
+                    { status: 413, code: 'profile_bundle_too_large' }
+                );
+            }
+            const buf = fs.readFileSync(filePath);
+            if (buf.length > effectiveMaxBytes) {
+                throw Object.assign(
+                    new Error(`${fileName} exceeds maximum allowed size of ${effectiveMaxBytes} bytes`),
+                    { status: 413, code: 'profile_bundle_too_large' }
+                );
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(buf.toString('utf8'));
+            } catch {
+                throw Object.assign(new Error(`Invalid JSON in ${fileName}`), {
+                    status: 400,
+                    code: 'invalid_profile_json'
+                });
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw Object.assign(new Error(`${fileName} must contain a JSON object`), {
+                    status: 400,
+                    code: 'invalid_profile_json'
+                });
+            }
+            return parsed;
+        };
+
+        const rawProfileSpec = readJsonArtifact('profile.json');
+        const profileSpec = rawProfileSpec ? stripHostPathsFromProfileSpec(rawProfileSpec) : null;
+        const storageState = readJsonArtifact('storage-state.json');
+        const exists = Boolean(profileSpec || storageState);
+
+        return {
+            exists,
+            profileId,
+            profileSpec,
+            storageState
+        };
     }
 
     function promoteProfileDir({
@@ -1317,6 +1461,7 @@ export function createCloudBaasStore({
         ensureTenantProfilesDir,
         promoteProfileDir,
         inspectEnvironmentStorage,
+        readEnvironmentProfileBundle,
         deleteEnvironmentStorage,
         upsertSessionCreated,
         markSessionCallback,

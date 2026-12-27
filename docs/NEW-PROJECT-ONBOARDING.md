@@ -153,3 +153,17 @@ node ops/scripts/remote-ops.mjs exec -- node ops/scripts/check-distribution.mjs 
    - `sdk.getStats({ operatorId?, from?, to? })` → `GET /api/cloud/v1/stats`（返回会话数、转正数、平均/总时长、活跃环境数及 `byOperator` / `byDay` 汇总）
    - 号池场景示例：`openPoolAccount({ accountId, startUrl, captureCallback, webhookUrl, metadata })` 可在已有持久化云端环境内直达目标页或二次 OAuth 授权页。
 
+---
+
+## 附录二：独立纯云端工作台 + 受控回流 Studio Account Vault（以 `promo-cloud` 为范例）
+
+若业务项目不需要开发自己的前端系统，可直接采用 **`promo-cloud` 方式 2（独立纯云端网页版）+ 方案 A（受控单向回流 Studio Account Vault）** 模式：
+
+1. **独立操作员门户（`/api/ext/promo/*` + `promo-portal-store.mjs`）**：
+   - 地推员通过独立域名网页登录（`scryptSync` 口令哈希 + 60s 滑动窗口 429 防爆破 + `cfx_pm_*` 会话令牌），在工作台一键启动/重开**持久化云端浏览器**（严格按操作员隔离，跨操作员访问返回 `403 operator_environment_forbidden`）；
+   - 管理员通过 S2S Token 调 `/api/ext/promo/s2s/operators` 与 `/api/ext/promo/s2s/submissions` 管理操作员与查看提交台账；`promo-portal.sqlite` **绝不落盘明文密码、`totpSecret` 或 `recoveryPhone`**。
+2. **受控单向只写回流 Studio Account Vault（方案 A）**：
+   - 地推网关仅配置单向只写 Machine Token（`CAMOUFOX_PROMO_VAULT_URL` + `CAMOUFOX_PROMO_VAULT_TOKEN`，可选 `CAMOUFOX_PROMO_VAULT_TLS_SHA256`），无读取/揭示 Studio 存量账号权限；
+   - 提交账号（`POST /api/ext/promo/accounts/submit`）前先**优雅停止运行中浏览器**确保 `storage-state.json` 刷盘，再回流至 `POST /api/v1/accounts/ingest`（写入 `productId: 'promo-cloud'`、`tenantId`、`platformType` 与 `payload: { operatorId, environmentSubjectId, note, ... }`）并经 `cloud-baas-store.readEnvironmentProfileBundle` 最佳努力推入设备快照（`POST /api/v1/devices/:acctId/bundle`）；Vault 暂不可达时降级标记 `failed` 并支持 `POST /api/ext/promo/submissions/:id/retry` 补推；
+   - Studio 管理端（`AccountsView`）自动按 `product_id` / `tenant_id` / `sourceOperator` 展示「内部 / 地推 / 号池/云端」来源徽章并支持「来源项目」筛选与按地推员姓名秒搜。
+

@@ -35,6 +35,41 @@ type FilterKey =
 type UsedFilter = "all" | "unused" | "used";
 type ImportFilter = "all" | "external" | "non_external";
 
+const KNOWN_SOURCE_PRODUCTS = ["platform-studio", "promo-cloud", "cloud-baas"] as const;
+
+function sourceProductLabel(productId: string): string {
+  switch (productId) {
+    case "all":
+      return "全部来源";
+    case "platform-studio":
+      return "内部自建";
+    case "promo-cloud":
+      return "地推渠道";
+    case "cloud-baas":
+      return "号池云端";
+    default:
+      return productId;
+  }
+}
+
+function getSourcePayloadString(item: AccountManagerItem, key: string): string {
+  const val = item.sourcePayload?.[key];
+  return typeof val === "string" ? val.trim() : "";
+}
+
+function buildSourceTooltip(item: AccountManagerItem): string {
+  const productId = item.productId || "platform-studio";
+  const tenantId = item.tenantId || "default";
+  const operator = item.sourceOperator || getSourcePayloadString(item, "operatorId");
+  const envSubjectId = getSourcePayloadString(item, "environmentSubjectId");
+  const note = getSourcePayloadString(item, "note");
+  const parts = [`来源：${productId}`, `租户：${tenantId}`];
+  if (operator) parts.push(`操作人：${operator}`);
+  if (envSubjectId) parts.push(`来源环境：${envSubjectId}`);
+  if (note) parts.push(`备注：${note}`);
+  return parts.join(" · ");
+}
+
 function formatTime(iso: string | null): string {
   if (!iso) return "—";
   const ts = Date.parse(iso);
@@ -186,6 +221,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [sourceProductFilter, setSourceProductFilter] = useState<string>("all");
   const [usedFilter, setUsedFilter] = useState<UsedFilter>("all");
   const [importFilter, setImportFilter] = useState<ImportFilter>("all");
   const [busyEmails, setBusyEmails] = useState<Set<string>>(new Set());
@@ -326,6 +362,30 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     return map;
   }, [jobs]);
 
+  const sourceProductOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of data?.items ?? []) {
+      const pid = item.productId || "platform-studio";
+      counts.set(pid, (counts.get(pid) ?? 0) + 1);
+    }
+    const extraProducts = [...counts.keys()]
+      .filter((pid) => !(KNOWN_SOURCE_PRODUCTS as readonly string[]).includes(pid))
+      .sort();
+    return [
+      { id: "all", label: sourceProductLabel("all"), count: data?.items?.length ?? 0 },
+      ...KNOWN_SOURCE_PRODUCTS.map((pid) => ({
+        id: pid,
+        label: sourceProductLabel(pid),
+        count: counts.get(pid) ?? 0,
+      })),
+      ...extraProducts.map((pid) => ({
+        id: pid,
+        label: sourceProductLabel(pid),
+        count: counts.get(pid) ?? 0,
+      })),
+    ];
+  }, [data]);
+
   const filteredItems = useMemo(() => {
     if (!data?.items) return [];
     const q = query.trim().toLowerCase();
@@ -338,6 +398,8 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       }
       if (filter === "has_2fa" && !item.has2fa) return false;
       if (filter === "has_rt" && !(item.hasRt && item.eligibility === "ready" && !item.validationRequired)) return false;
+      const itemProductId = item.productId || "platform-studio";
+      if (sourceProductFilter !== "all" && itemProductId !== sourceProductFilter) return false;
       if (usedFilter === "unused" && item.used) return false;
       if (usedFilter === "used" && !item.used) return false;
       if (importFilter === "external" && !item.externalImported) return false;
@@ -346,9 +408,15 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       if (filter === "risk" && !item.risk && !item.inCooldown) return false;
       if (filter === "tunnel_lost" && !item.exit.tunnelLost) return false;
       if (!q) return true;
+      const sourceNote = getSourcePayloadString(item, "note").toLowerCase();
       return (
         item.email.includes(q) ||
         item.acctId.includes(q) ||
+        itemProductId.toLowerCase().includes(q) ||
+        String(item.tenantId || "").toLowerCase().includes(q) ||
+        String(item.sourceOperator || "").toLowerCase().includes(q) ||
+        String(item.platformType || "").toLowerCase().includes(q) ||
+        sourceNote.includes(q) ||
         String(item.device.primaryNativeProfileId || "").toLowerCase().includes(q) ||
         String(item.exit.sn || "").toLowerCase().includes(q) ||
         String(item.exit.ip || "").toLowerCase().includes(q) ||
@@ -358,7 +426,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         String(item.stage || "").toLowerCase().includes(q)
       );
     });
-  }, [data, query, filter, usedFilter, importFilter]);
+  }, [data, query, filter, usedFilter, importFilter, sourceProductFilter]);
 
   const validRtCount = useMemo(
     () => (data?.items ?? []).filter((item) => item.hasRt && item.eligibility === "ready" && !item.validationRequired).length,
@@ -379,7 +447,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   // 搜索/筛选变化时清空跨筛选选择，避免不可见账号被一起导出。
   useEffect(() => {
     setSelectedEmails(new Set());
-  }, [query, filter, usedFilter, importFilter]);
+  }, [query, filter, usedFilter, importFilter, sourceProductFilter]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -760,6 +828,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         item.email,
         item.id || "",
         item.acctId || "",
+        item.productId || "",
+        item.tenantId || "",
+        item.sourceOperator || "",
         item.device.primaryNativeProfileId || "",
         item.stage || "",
         item.exit.country || "",
@@ -1088,9 +1159,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索邮箱 / 设备 ID / 隧道 SN / IP / 运营商 / 城市 / 手机号…"
+            placeholder="搜索邮箱 / 来源 / 地推员 / 备注 / 设备 ID / 隧道 SN / IP / 手机号…"
             style={{
-              width: 340,
+              width: 360,
               maxWidth: "100%",
               padding: "6px 10px",
               borderRadius: "var(--r-sm)",
@@ -1632,6 +1703,24 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         </div>
       )}
 
+      {/* Source project filter: distinguishes internal Studio vs promo-cloud vs cloud-baas */}
+      {data?.configured && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ fontSize: 12, color: "var(--text-faint)" }}>来源项目</span>
+          {sourceProductOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={sourceProductFilter === opt.id ? "primary" : "ghost"}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => setSourceProductFilter(opt.id)}
+            >
+              {opt.label} ({opt.count})
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Independent external-import filter: combines with the pills above */}
       {data?.configured && (
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -1843,6 +1932,105 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                         >
                           {item.acctId}
                         </span>
+                        {(() => {
+                          const pid = item.productId || "platform-studio";
+                          const tooltip = buildSourceTooltip(item);
+                          if (pid === "promo-cloud") {
+                            return (
+                              <span
+                                title={tooltip}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  fontSize: 11,
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                  fontWeight: 600,
+                                  color: "var(--warn)",
+                                  background: "var(--raised)",
+                                  border: "1px solid var(--warn)",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                <span>地推</span>
+                                {item.sourceOperator && (
+                                  <span style={{ fontFamily: "var(--mono)", fontWeight: 500, color: "var(--text-dim)" }}>
+                                    {item.sourceOperator}
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          }
+                          if (pid === "cloud-baas") {
+                            const sub = item.sourceOperator || (item.tenantId && item.tenantId !== "default" ? item.tenantId : "");
+                            return (
+                              <span
+                                title={tooltip}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  fontSize: 11,
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                  fontWeight: 600,
+                                  color: "var(--ok)",
+                                  background: "var(--raised)",
+                                  border: "1px solid var(--ok)",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                <span>号池/云端</span>
+                                {sub && (
+                                  <span style={{ fontFamily: "var(--mono)", fontWeight: 500, color: "var(--text-dim)" }}>
+                                    {sub}
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          }
+                          if (pid === "platform-studio") {
+                            return (
+                              <span
+                                title={tooltip}
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 5px",
+                                  borderRadius: 4,
+                                  color: "var(--text-faint)",
+                                  background: "var(--surface)",
+                                  border: "1px solid var(--line)",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                内部
+                              </span>
+                            );
+                          }
+                          return (
+                            <span
+                              title={tooltip}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 11,
+                                padding: "1px 6px",
+                                borderRadius: 4,
+                                color: "var(--text-dim)",
+                                background: "var(--raised)",
+                                border: "1px solid var(--line-strong)",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              <span>{pid}</span>
+                              {item.sourceOperator && (
+                                <span style={{ fontFamily: "var(--mono)" }}>{item.sourceOperator}</span>
+                              )}
+                            </span>
+                          );
+                        })()}
                         {item.stage && (
                           <span
                             className="badge"

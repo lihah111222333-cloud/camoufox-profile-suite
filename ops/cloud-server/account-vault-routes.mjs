@@ -252,7 +252,18 @@ export function createAccountVaultRouteHandler({
                 }
                 const stage = reqUrl.searchParams.get('stage') || '';
                 const search = reqUrl.searchParams.get('search') || reqUrl.searchParams.get('q') || '';
-                const result = await vaultStore.listAccounts({ stage, search });
+                const filter = reqUrl.searchParams.get('filter') || '';
+                const productId = reqUrl.searchParams.get('productId') || '';
+                const tenantId = reqUrl.searchParams.get('tenantId') || '';
+                const operator = reqUrl.searchParams.get('operator') || '';
+                const result = await vaultStore.listAccounts({
+                    stage,
+                    search,
+                    filter,
+                    productId,
+                    tenantId,
+                    operator
+                });
                 sendJson(res, 200, { ok: true, ...result });
                 return true;
             }
@@ -286,9 +297,17 @@ export function createAccountVaultRouteHandler({
                 if ((body?.credentials || body?.oauthToken) && !hasScope(actor, VAULT_SCOPES.CREDENTIALS_WRITE)) {
                     return sendForbiddenScope(req, res, ip, actor, pathname, VAULT_SCOPES.CREDENTIALS_WRITE);
                 }
+                const allowOriginReassign = actor.actorType === 'human' && body?.allowOriginReassign === true;
                 const result = await vaultStore.ingestAccount({
                     email: body?.email,
                     acctId: body?.acctId,
+                    tenantId: body?.tenantId,
+                    productId: body?.productId,
+                    platformType: body?.platformType,
+                    payload: body?.payload,
+                    expectedSourceOperator: body?.expectedSourceOperator,
+                    expectedPromoUserId: body?.expectedPromoUserId,
+                    allowOriginReassign,
                     credentials: body?.credentials,
                     oauthToken: body?.oauthToken,
                     event: body?.event,

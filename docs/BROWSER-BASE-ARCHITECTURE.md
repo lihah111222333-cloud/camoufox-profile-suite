@@ -169,8 +169,9 @@ camoufox-profile-suite/
 │       └── tauri.overlay.json
 ├── extensions/                              # 业务扩展与项目专属轻 SDK 层（门禁：严禁被核心层反向 import；兄弟扩展 0 交叉引用）
 │   ├── pool-platform/sdk/index.mjs          # 号池台子专属 SDK（openOAuthOnboarding / openPoolAccount / Modal / Tab）
-│   ├── promo-channel/                       # 地推空白扩展骨架（待后续按实际业务需求填充）
-│   │   ├── cloud-plugin.mjs                 # 极简插件骨架（仅挂 GET /api/ext/promo/health，不附加额外限制）
+│   ├── promo-channel/                       # 地推独立网页版扩展（方式 2 操作员门户 + 方案 A 受控单向回流 Vault）
+│   │   ├── promo-portal-store.mjs           # 地推员账号/会话/提交台账 SQLite（scryptSync、防爆破 429、0 明文凭据落盘）
+│   │   ├── cloud-plugin.mjs                 # /api/ext/promo/* 操作员门户 & /api/ext/promo/s2s/* 管理路由 + 只写 Vault 回流桥
 │   │   └── sdk/index.mjs                    # 极简透传 SDK 骨架（openPromoBrowser / mountPromoBrowserModal）
 │   ├── google-antigravity/                  # Antigravity 资格核验 / 云端插件 / 桌面桥插件
 │   ├── account-vault/                       # Account Manager 桌面桥插件
@@ -210,7 +211,7 @@ camoufox-profile-suite/
 | 产品 ID | 业务归属与接入方式 | 需装 App？ | 需敲门？ | 执行策略 | 独立产物形态 | 构建位置（`AGENTS.md §1`） | 安全与裁剪红线 |
 | :--- | :--- | :-: | :-: | :--- | :--- | :--- | :--- |
 | **1. `cloud-baas`** | 通用公网云端浏览器网关（号池台子等业务方后端直连） | **否** | **否** | `cloud_only` | `cloud-baas-release-<ver>.tar.gz` | **100% `tp5`** | 物理不打包 Admin/Local/Farm/Extensions；仅认 S2S Token 与一次性 Ticket；禁本地同步与明文凭据。 |
-| **2. `promo-cloud`** | 地推纯云端网关（独立域名 HTTPS + `promo-channel` 空白扩展骨架，待后续按实际业务需求填充） | **否** | **否** | `cloud_only` | `promo-cloud-release-<ver>.tar.gz` | **100% `tp5`** | 仅保留纯云端基座安全红线：0 `@tauri-apps` / 0 桌面桥 / 0 管理路由 / 0 本地同步 / 0 明文凭据。 |
+| **2. `promo-cloud`** | 地推独立纯云端网页版（免App免敲门 · 地推员登录/持久浏览器/账号提交 + 方案 A 单向只写回流 Studio Account Vault） | **否** | **否** | `cloud_only` | `promo-cloud-release-<ver>.tar.gz` | **100% `tp5`** | 纯云端零 `@tauri-apps`/零 `/api/admin/*`/零本地同步；`promo-portal.sqlite` 0 明文密码/密钥落盘；回流仅持单向只写机器令牌并强制按操作员隔离。 |
 | **3. `sdk-pool-platform`** | 号池台子项目专属轻 SDK（双模式 persistent/ephemeral 云端上号与转正 + 环境复用 + 台账统计） | **否** | **否** | `cloud_only` | `@camoufox-suite/sdk-pool-platform-<ver>.tgz` | **100% `tp5`** | 0 外部重依赖 / 0 UI 框架 / 0 地推符号（禁 `promo-channel`/`createPromoBrowserSdk`）/ G4 隔离 `import()` 探活。 |
 | **4. `sdk-promo`** | 地推项目专属轻 SDK 骨架（极简透传 `openPromoBrowser` + 嵌页封装，待按需扩展） | **否** | **否** | `cloud_only` | `@camoufox-suite/sdk-promo-<ver>.tgz` | **100% `tp5`** | 0 外部重依赖 / 0 号池符号（禁 `pool-platform`/`openOAuthOnboarding`/`account-vault`）/ G4 隔离 `import()` 探活。 |
 | **5. `operator-client`** | 小哥受限桌面端（按需本地零延迟/HUD 时安装） | 按需 | 按需 | `local_sync` | 受限桌面 `.dmg` / `.exe` | UI/Win 在 `tp5`；macOS 签名在本机 | Cargo `product-operator-client` 互斥编译互锁 + Vite 静态裁剪 0 字节 Admin/Vault管理/Farm代码。 |
@@ -243,7 +244,10 @@ camoufox-profile-suite/
   - **P3.3**：差异化项目轻 SDK 打包器 `pack-sdk.mjs` + 统一构建编排 `product-build.mjs` + `product-security-gate.mjs` SDK G1/G3/G4 隔离 `import()` 探活；
   - **P3.4**：桌面端 Cargo `[features]` + `build_policy.rs` + `build_frontend.rs` + `tauri.overlay.json` / `tauri.windows.overlay.json` 四层编译期互锁 + `operator-client` 受限桌面入口与 `stage-resources --product` 隔离；
   - **1.1.96 线上双通道发布**：安全审查 16/16 修复并完成 TP5 云网关 + App OTA 热补丁上线终验。
-- [ ] **Phase 3.5（Cloud BaaS 持久化环境存储、动态转正与台账统计）**：
+- [x] **Phase 3.5（`874ca5c`, `v1.0.203` · Cloud BaaS 持久化环境存储、动态转正与台账统计）**：
   - 落地零外部依赖的 `ops/cloud-server/core/cloud-baas-store.mjs`（`node:sqlite` WAL 台账 + 租户隔离 `0o700` 持久化环境目录 + 原子 `promote` 转正 + 重启自愈）；
   - 扩展 `cloud-baas-sessions.mjs` 6 个 S2S 台账/环境/转正/统计端点与 `cloud-browser-runtime.mjs` 租户目录优先及动态 `getPromoteConfig`；
   - 升级 `sdk-core`、`sdk-pool-platform`（传 `accountId` 默认 `persistent`、支持 `promoteSession`/`openPoolAccount({ startUrl })`/台账统计）与 `sdk-promo` 透传方法。
+- [ ] **Phase 3.6（`promo-cloud` 独立地推网页版 + 方案 A 受控回流 Studio Account Vault）**：
+  - 方式 2 地推独立网页版：`extensions/promo-channel/promo-portal-store.mjs`（操作员账密 `scryptSync` + 429 防爆破 + `cfx_pm_` 会话 + 零明文提交台账）+ `cloud-plugin.mjs`（`/api/ext/promo/*` 操作员持久云端浏览器隔离与 `/api/ext/promo/s2s/*` 管理接口）+ `fingerprint/desktop/src/entries/promo-cloud.tsx` 工作台；
+  - 方案 A 受控单向回流：提交账号前强制先优雅停机浏览器，通过单向只写 Machine Token 调 Studio Vault `POST /api/v1/accounts/ingest`（写入 `product_id='promo-cloud'` / `tenant_id` / `payload_jsonb.operatorId`）与 `POST /api/v1/devices/:acctId/bundle`（经 `cloud-baas-store.readEnvironmentProfileBundle` 读取快照）；Studio `AccountsView` 支持按「来源项目」与地推操作人实时筛选。
