@@ -612,6 +612,7 @@ export function createLocalStreamNodeAdapter({
             sessionId,
             sessionMode: req.sessionMode === 'ephemeral' ? 'ephemeral' : 'persistent',
             subjectId: req.subjectId || req.accountId || req.profileId || null,
+            profileId: browserHandle?.profileId || req.profileId || null,
             tenantId: req.tenantId || 'default',
             productId: req.productId || 'platform-studio',
             display: displayCtx.display,
@@ -655,10 +656,32 @@ export function createLocalStreamNodeAdapter({
         const key = String(sessionId || '').trim();
         const session = sessions.get(key);
         if (!session) {
-            return { stopped: true, hadSession: false, revision: null };
+            return {
+                stopped: true,
+                hadSession: false,
+                revision: null,
+                stateSaved: false,
+                ephemeralDestroyed: false,
+                promoted: false,
+                promotedSubjectId: null,
+                promotedProfileId: null,
+                promoteError: null,
+                promoteErrorCode: null
+            };
         }
         if (session.closing) {
-            return { stopped: true, hadSession: true, revision: null };
+            return {
+                stopped: true,
+                hadSession: true,
+                revision: null,
+                stateSaved: false,
+                ephemeralDestroyed: false,
+                promoted: false,
+                promotedSubjectId: null,
+                promotedProfileId: null,
+                promoteError: null,
+                promoteErrorCode: null
+            };
         }
         session.closing = true;
         session.status = 'stopping';
@@ -671,20 +694,50 @@ export function createLocalStreamNodeAdapter({
         session.wsClients.clear();
 
         let revision = null;
+        let stateSaved = false;
+        let ephemeralDestroyed = false;
+        let promoted = false;
+        let promotedSubjectId = null;
+        let promotedProfileId = null;
+        let promoteError = null;
+        let promoteErrorCode = null;
         if (session.browserHandle) {
             // Strictly graceful browser shutdown — NEVER SIGKILL active browser (AGENTS.md §5)
             try {
+                let stopOut = null;
                 if (typeof session.browserHandle.gracefulStop === 'function') {
-                    const stopOut = await session.browserHandle.gracefulStop(reason);
-                    if (stopOut?.revision !== undefined) revision = stopOut.revision;
+                    stopOut = await session.browserHandle.gracefulStop(reason);
                 } else if (typeof session.browserHandle.stop === 'function') {
-                    const stopOut = await session.browserHandle.stop(reason);
-                    if (stopOut?.revision !== undefined) revision = stopOut.revision;
+                    stopOut = await session.browserHandle.stop(reason);
                 } else if (typeof session.browserHandle.close === 'function') {
                     await session.browserHandle.close();
                 }
-            } catch {
-                // Always finish Xvnc/openbox teardown even if browser stop reported error
+                if (stopOut && typeof stopOut === 'object') {
+                    if (stopOut.revision !== undefined) revision = stopOut.revision;
+                    if (stopOut.stateSaved !== undefined) stateSaved = Boolean(stopOut.stateSaved);
+                    if (stopOut.ephemeralDestroyed !== undefined) ephemeralDestroyed = Boolean(stopOut.ephemeralDestroyed);
+                    if (stopOut.promoted !== undefined) promoted = Boolean(stopOut.promoted);
+                    if (stopOut.promotedSubjectId !== undefined) promotedSubjectId = stopOut.promotedSubjectId ?? null;
+                    if (stopOut.promotedProfileId !== undefined) promotedProfileId = stopOut.promotedProfileId ?? null;
+                    if (stopOut.promoteError !== undefined) promoteError = stopOut.promoteError ?? null;
+                    if (stopOut.promoteErrorCode !== undefined) promoteErrorCode = stopOut.promoteErrorCode ?? null;
+                }
+            } catch (err) {
+                // Always finish Xvnc/openbox teardown even if browser stop/promote reported error
+                if (err && typeof err === 'object') {
+                    if (err.promoteError) {
+                        promoteError = String(err.promoteError);
+                        promoteErrorCode = err.promoteErrorCode
+                            ? String(err.promoteErrorCode)
+                            : (err.code ? String(err.code) : null);
+                    } else if (
+                        err.code
+                        && /(?:promote|persistence_storage|symlink_escape|environment_in_use)/i.test(String(err.code))
+                    ) {
+                        promoteError = err.message ? String(err.message) : 'promote_failed';
+                        promoteErrorCode = String(err.code);
+                    }
+                }
             }
         }
 
@@ -698,7 +751,18 @@ export function createLocalStreamNodeAdapter({
         });
 
         session.status = 'stopped';
-        return { stopped: true, hadSession: true, revision };
+        return {
+            stopped: true,
+            hadSession: true,
+            revision,
+            stateSaved,
+            ephemeralDestroyed,
+            promoted,
+            promotedSubjectId,
+            promotedProfileId,
+            promoteError,
+            promoteErrorCode
+        };
     }
 
     async function attachRfbStream(sessionId, ws, meta = {}) {
@@ -1130,13 +1194,15 @@ export function createCamoufoxEphemeralLauncher({
         ).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || `eph-${sessionId.slice(0, 12)}`;
 
         let ephemeralRoot = null;
-        let profilesDir = persistentProfilesDir || ctx.profilesDir || null;
+        let profilesDir = ctx.profilesDir || persistentProfilesDir || null;
         if (isEphemeral) {
             const baseTmp = tmpRoot ? path.resolve(tmpRoot) : os.tmpdir();
             fs.mkdirSync(baseTmp, { recursive: true });
             ephemeralRoot = fs.mkdtempSync(path.join(baseTmp, 'cfx-ephemeral-'));
             fs.chmodSync(ephemeralRoot, 0o700);
             profilesDir = ephemeralRoot;
+        } else if (profilesDir) {
+            fs.mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
         }
 
         const captureCallback = ctx.captureCallback && typeof ctx.captureCallback === 'object'
@@ -1148,7 +1214,6 @@ export function createCamoufoxEphemeralLauncher({
         const onPromote = typeof ctx.onPromoteSnapshot === 'function'
             ? ctx.onPromoteSnapshot
             : defaultOnPromote;
-        const promoteOnClose = Boolean(ctx.promoteOnClose);
 
         let callbackCaptured = false;
         const capturedCallbacks = [];
@@ -1279,11 +1344,24 @@ export function createCamoufoxEphemeralLauncher({
                 managed,
                 async gracefulStop(reason = 'stopped') {
                     if (stopped) {
-                        return { stateSaved: false, revision: null, ephemeralDestroyed: isEphemeral, promoted: false };
+                        return {
+                            stateSaved: false,
+                            revision: null,
+                            ephemeralDestroyed: isEphemeral,
+                            promoted: false,
+                            promotedSubjectId: null,
+                            promotedProfileId: null,
+                            promoteError: null,
+                            promoteErrorCode: null
+                        };
                     }
                     stopped = true;
                     let stopOut = { stateSaved: false, revision: null };
                     let promoted = false;
+                    let promotedSubjectId = null;
+                    let promotedProfileId = null;
+                    let promoteError = null;
+                    let promoteErrorCode = null;
                     try {
                         if (loopbackGroup) {
                             await loopbackGroup.closeAll();
@@ -1292,18 +1370,59 @@ export function createCamoufoxEphemeralLauncher({
                         if (managed && typeof managed.gracefulStop === 'function') {
                             stopOut = (await managed.gracefulStop(reason)) || stopOut;
                         }
-                        if (isEphemeral && promoteOnClose && typeof onPromote === 'function' && ephemeralRoot) {
-                            const promRes = await onPromote({
-                                sessionId,
-                                profileId: managed?.profileId || profileId,
-                                profileDir: ephemeralRoot,
-                                reason,
-                                specHash: managed?.specHash || null,
-                                promoteConfig: ctx.promoteOnClose
-                            });
-                            promoted = promRes !== false;
-                            if (promRes && promRes.revision !== undefined) {
-                                stopOut = { ...stopOut, revision: promRes.revision };
+                        const effectivePromote = typeof ctx.getPromoteConfig === 'function'
+                            ? ctx.getPromoteConfig()
+                            : ctx.promoteOnClose;
+                        if (
+                            isEphemeral
+                            && ephemeralRoot
+                            && reason !== 'launch_failed'
+                            && effectivePromote
+                            && typeof onPromote === 'function'
+                        ) {
+                            const onlyOnCallback = Boolean(
+                                typeof effectivePromote === 'object'
+                                && effectivePromote !== null
+                                && !Array.isArray(effectivePromote)
+                                && effectivePromote.onlyOnCallback === true
+                            );
+                            const effectiveCallbackCaptured = callbackCaptured
+                                || (typeof ctx.getCallbackCaptured === 'function' && Boolean(ctx.getCallbackCaptured()));
+                            if (!onlyOnCallback || effectiveCallbackCaptured) {
+                                try {
+                                    const promRes = await onPromote({
+                                        sessionId,
+                                        tenantId: ctx.tenantId,
+                                        subjectId: ctx.subjectId,
+                                        profileId: managed?.profileId || profileId,
+                                        profileDir: ephemeralRoot,
+                                        reason,
+                                        specHash: managed?.specHash || null,
+                                        callbackCaptured: effectiveCallbackCaptured,
+                                        promoteConfig: effectivePromote
+                                    });
+                                    if (promRes && typeof promRes === 'object') {
+                                        promoted = promRes.promoted !== undefined ? Boolean(promRes.promoted) : true;
+                                        if (promoted) {
+                                            promotedSubjectId = promRes.subjectId ?? promRes.promotedSubjectId ?? null;
+                                            promotedProfileId = promRes.profileId ?? promRes.promotedProfileId ?? null;
+                                        } else {
+                                            if (promRes.promoteError) promoteError = String(promRes.promoteError);
+                                            if (promRes.promoteErrorCode) promoteErrorCode = String(promRes.promoteErrorCode);
+                                        }
+                                        if (promRes.revision !== undefined) {
+                                            stopOut = { ...stopOut, revision: promRes.revision };
+                                        }
+                                    } else {
+                                        promoted = promRes !== false;
+                                    }
+                                } catch (err) {
+                                    promoted = false;
+                                    promotedSubjectId = null;
+                                    promotedProfileId = null;
+                                    promoteError = err?.message ? String(err.message) : 'promote_failed';
+                                    promoteErrorCode = err?.code ? String(err.code) : null;
+                                }
                             }
                         }
                     } finally {
@@ -1319,7 +1438,11 @@ export function createCamoufoxEphemeralLauncher({
                         stateSaved: Boolean(stopOut?.stateSaved),
                         revision: stopOut?.revision ?? null,
                         ephemeralDestroyed: isEphemeral,
-                        promoted
+                        promoted,
+                        promotedSubjectId,
+                        promotedProfileId,
+                        promoteError,
+                        promoteErrorCode
                     };
                 }
             };

@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "sdk-pool-platform",
   "displayName": "Camoufox Pool Platform Browser SDK",
-  "description": "Project-dedicated lightweight ESM SDK for account pool platforms (visual ephemeral OAuth onboarding with callback capture + persistent cloud account viewing).",
+  "description": "Project-dedicated lightweight ESM SDK for account pool platforms (dual-mode persistent/ephemeral cloud browser onboarding, ephemeral-to-persistent promote, session/environment ledger & stats).",
   "npmPackageName": "@camoufox-suite/sdk-pool-platform",
   "version": "1.0.0",
   "minCoreVersion": "1.0.192",

@@ -135,3 +135,21 @@ node ops/scripts/remote-ops.mjs exec -- node ops/scripts/check-distribution.mjs 
 ```
 
 完成以上 4 步后，提交代码由 `.githooks` 自动追加 `Sub-Scopes: ext:acme-ops,product:sdk-acme-ops`，并将产出的 `@camoufox-suite/sdk-acme-ops-<ver>.tgz` 交付给对应业务方直接 `npm install` 使用。
+
+---
+
+## 附录：云端环境双模式留存、临时转正（`promote`）与台账统计用法
+
+公共轻 SDK 底座（`fingerprint/shared/sdk-core/client.mjs`）及所有项目专属轻 SDK 均内置云端环境持久化与台账统计能力：
+
+1. **模式选择（不再一刀切用完即焚）**：
+   - **`persistent`（直接保留云端环境）**：已知业务实体 ID（`subjectId` / 号池 SDK 的 `accountId`）时调用 `openPersistent` 或 `openOAuthOnboarding({ accountId, oauthUrl, ... })`，浏览器环境直接保存在租户隔离持久化目录中，关窗优雅写回 `storage-state.json`，下次打开即时复用。
+   - **`ephemeral`（临时会话 + 按需转正）**：未预先指定 `subjectId` 时先在 `0o700` 临时目录启动；若关窗前无需留存则自动清理临时目录；若建号/授权成功需要留存，可在创建时传 `promoteOnClose: { targetSubjectId, onlyOnCallback: true }`、运行中调用 `sdk.promoteSession(sessionId, { subjectId, subjectLabel, metadata, onlyOnCallback })`，或在 `sdk.stopSession(sessionId, { reason, promoteOnClose })` 时动态指定转正目标，关窗时原子转存至租户持久化目录。
+2. **台账、环境与统计查询（均严格租户隔离、零宿主机路径泄露、SQLite 绝不落盘原始 OAuth `code`/token）**：
+   - `sdk.listSessions({ subjectId?, operatorId?, status?, sessionMode?, callbackCaptured?, promoted?, from?, to?, limit?, offset? })` → `GET /api/cloud/v1/sessions`
+   - `sdk.listEnvironments({ subjectId?, search?, includeDeleted?, limit?, offset? })` → `GET /api/cloud/v1/environments`
+   - `sdk.getEnvironment(subjectId)` → `GET /api/cloud/v1/environments/:subjectId`（返回实时运行状态与目录大小 `storage.sizeBytes`）
+   - `sdk.deleteEnvironment(subjectId)` → `DELETE /api/cloud/v1/environments/:subjectId`（运行中环境返回 `409 environment_in_use`，停机后安全清理）
+   - `sdk.getStats({ operatorId?, from?, to? })` → `GET /api/cloud/v1/stats`（返回会话数、转正数、平均/总时长、活跃环境数及 `byOperator` / `byDay` 汇总）
+   - 号池场景示例：`openPoolAccount({ accountId, startUrl, captureCallback, webhookUrl, metadata })` 可在已有持久化云端环境内直达目标页或二次 OAuth 授权页。
+

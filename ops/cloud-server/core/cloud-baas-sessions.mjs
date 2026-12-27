@@ -32,6 +32,12 @@ import {
     createCamoufoxEphemeralLauncher,
     createLocalStreamNodeAdapter
 } from './cloud-browser-runtime.mjs';
+import {
+    assertSafeId,
+    createCloudBaasStore,
+    resolveProfileKey,
+    sanitizeMetadata
+} from './cloud-baas-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -562,7 +568,15 @@ export function parseS2sTokensConfig(rawInput) {
         const tenantId = String(m.tenantId || m.tenant_id || 'default').trim() || 'default';
         const scopes = Array.isArray(m.scopes) && m.scopes.length > 0
             ? m.scopes.map((s) => String(s).trim()).filter(Boolean)
-            : ['sessions:write', 'sessions:read', 'sessions:delete', 'tickets:write'];
+            : [
+                'sessions:write',
+                'sessions:read',
+                'sessions:delete',
+                'tickets:write',
+                'environments:read',
+                'environments:delete',
+                'stats:read'
+            ];
         entries.push({
             id: String(m.id || tenantId),
             tokenDigest,
@@ -662,10 +676,103 @@ function isBaasRequestOriginAllowed(req, extraAllowedOrigins = []) {
     }
 }
 
+function parseQueryTimestampMs(raw, label = 'timestamp') {
+    if (raw === undefined || raw === null) return null;
+    const text = String(raw).trim();
+    if (!text) return null;
+    if (/^\d+$/.test(text)) {
+        const num = Number(text);
+        if (Number.isFinite(num) && num >= 0) return Math.floor(num);
+    }
+    const parsed = Date.parse(text);
+    if (!Number.isFinite(parsed)) {
+        throw Object.assign(new Error(`Invalid ${label} timestamp "${text}"`), {
+            status: 400,
+            code: 'invalid_time_range'
+        });
+    }
+    return parsed;
+}
+
+function parseOptionalBoolQuery(raw) {
+    if (raw === undefined || raw === null) return undefined;
+    const text = String(raw).trim().toLowerCase();
+    if (!text) return undefined;
+    if (text === 'true' || text === '1') return true;
+    if (text === 'false' || text === '0') return false;
+    return undefined;
+}
+
+function normalizePromoteOnCloseConfig(rawPromote) {
+    if (rawPromote === undefined || rawPromote === null || rawPromote === false) {
+        return false;
+    }
+    if (rawPromote === true) {
+        return {
+            enabled: true,
+            subjectId: null,
+            targetSubjectId: null,
+            subjectLabel: null,
+            metadata: null,
+            onlyOnCallback: false
+        };
+    }
+    if (typeof rawPromote !== 'object' || Array.isArray(rawPromote)) {
+        throw Object.assign(new Error('promoteOnClose must be a boolean or plain object'), {
+            status: 400,
+            code: 'invalid_promote_config'
+        });
+    }
+    if (rawPromote.enabled === false) return false;
+    const rawTarget = rawPromote.subjectId ?? rawPromote.targetSubjectId ?? '';
+    const targetSubjectId = String(rawTarget).trim()
+        ? assertSafeId(String(rawTarget), 'targetSubjectId')
+        : null;
+    const subjectLabel = typeof rawPromote.subjectLabel === 'string' && rawPromote.subjectLabel.trim()
+        ? rawPromote.subjectLabel.trim().slice(0, 160)
+        : null;
+    const metadata = rawPromote.metadata !== undefined && rawPromote.metadata !== null
+        ? sanitizeMetadata(rawPromote.metadata)
+        : null;
+    return {
+        enabled: true,
+        subjectId: targetSubjectId,
+        targetSubjectId,
+        subjectLabel,
+        metadata,
+        onlyOnCallback: Boolean(rawPromote.onlyOnCallback)
+    };
+}
+
+function hasS2sScope(principal, allowedScopes) {
+    if (!principal?.scopes) return false;
+    for (const sc of allowedScopes) {
+        if (principal.scopes.has(sc)) return true;
+    }
+    return false;
+}
+
+function resolveScopedTenantForQuery(principal, reqUrl) {
+    const requested = String(reqUrl?.searchParams?.get('tenantId') || '').trim();
+    if (principal.tenantId === '*') {
+        return requested ? assertSafeId(requested, 'tenantId') : '*';
+    }
+    if (requested && requested !== principal.tenantId) {
+        throw Object.assign(new Error('Cross-tenant query denied'), {
+            status: 403,
+            code: 'tenant_mismatch'
+        });
+    }
+    return principal.tenantId;
+}
+
 export function createCloudBaasSessionManager({
     productId = 'cloud-baas',
     tenantId: defaultTenantId = 'default',
     s2sTokens = process.env.CLOUD_S2S_TOKENS_JSON || null,
+    store = null,
+    dataDir = null,
+    profilesRootDir = null,
     streamNodeAdapter = null,
     sessionLauncher = null,
     usedDisplays = null,
@@ -689,6 +796,12 @@ export function createCloudBaasSessionManager({
 } = {}) {
     const cleanProductId = String(productId || 'cloud-baas').trim() || 'cloud-baas';
     const cleanDefaultTenantId = String(defaultTenantId || 'default').trim() || 'default';
+    const ownsStore = !store;
+    const activeStore = store || createCloudBaasStore({
+        dataDir: dataDir || null,
+        profilesRootDir: profilesRootDir || null,
+        nowImpl
+    });
     const normalizedGlobalAncestors = parseFrameAncestorsAllowlist(allowedFrameAncestors);
     const effectiveDefaultMaxDuration = Math.max(
         30,
@@ -726,6 +839,7 @@ export function createCloudBaasSessionManager({
 
     const sessions = new Map(); // sessionId -> sessionRecord
     const subjectIndex = new Map(); // `${tenantId}:${subjectId}` -> sessionId
+    const pendingEnvironments = new Map(); // `${tenantId}:${subjectId}` -> { sessionId, tenantId, subjectId, mode }
     const tickets = new Map(); // ticketHash -> ticketRecord
     const scopedTokenIndex = new Map(); // scopedTokenHash -> { sessionId, clientBinding, createdAtMs, expiresAtMs }
     const pendingWebhooks = new Set();
@@ -897,6 +1011,31 @@ export function createCloudBaasSessionManager({
         return parseFrameAncestorsAllowlist(merged);
     }
 
+    function findActiveSessionForEnvironment(tenantId, subjectId, { excludeSessionId = null, persistentOnly = false } = {}) {
+        const envKey = `${tenantId}:${subjectId}`;
+        const pending = pendingEnvironments.get(envKey);
+        if (pending && (!excludeSessionId || pending.sessionId !== excludeSessionId)) {
+            if (!persistentOnly || pending.mode === 'persistent') {
+                return { sessionId: pending.sessionId, tenantId: pending.tenantId, subjectId: pending.subjectId, pending: true };
+            }
+        }
+        for (const s of sessions.values()) {
+            if (s.status !== 'running' && s.status !== 'stopping') continue;
+            if (excludeSessionId && s.sessionId === excludeSessionId) continue;
+            if (s.tenantId !== tenantId) continue;
+            if (s.sessionMode === 'persistent' && s.subjectId === subjectId) {
+                return s;
+            }
+            if (!persistentOnly && s.sessionMode === 'ephemeral' && s.promoteOnClose && typeof s.promoteOnClose === 'object') {
+                const target = s.promoteOnClose.subjectId || s.promoteOnClose.targetSubjectId || s.subjectId;
+                if (target && target === subjectId) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
     function serializeSessionSummary(session, { includeSensitiveCallback = false } = {}) {
         const now = nowImpl();
         const remainingSec = session.status === 'running'
@@ -921,6 +1060,8 @@ export function createCloudBaasSessionManager({
             sessionMode: session.sessionMode || 'persistent',
             subjectId: session.subjectId,
             subjectLabel: session.subjectLabel,
+            profileId: session.profileId || null,
+            environmentPersisted: session.sessionMode === 'persistent',
             operatorId: session.operatorId,
             executionPolicy: 'cloud_only',
             startUrl: session.startUrlRedacted || null,
@@ -928,6 +1069,14 @@ export function createCloudBaasSessionManager({
             callbackCaptured: Boolean(session.callbackCaptured),
             callbackEvent,
             promoteOnClose: Boolean(session.promoteOnClose),
+            promoted: Boolean(session.promoted),
+            promotedSubjectId: session.promotedSubjectId || null,
+            promotedProfileId: session.promotedProfileId || null,
+            ...(session.promoteError ? {
+                promoteError: session.promoteError,
+                promoteErrorCode: session.promoteErrorCode || null
+            } : {}),
+            metadata: session.metadata || {},
             status: session.status,
             viewers: session.wsClients.size,
             embed: session.embed,
@@ -935,6 +1084,7 @@ export function createCloudBaasSessionManager({
             expiresAt: session.expiresAt,
             remainingSec,
             stoppedAt: session.stoppedAt,
+            durationSec: session.durationSec ?? null,
             stopReason: session.stopReason,
             revision: session.revision,
             exitSummary: session.exitSummary || (session.proxyRedacted ? { proxy: session.proxyRedacted } : null)
@@ -1032,6 +1182,14 @@ export function createCloudBaasSessionManager({
             status: 'stopped',
             reason: String(reason || 'stopped'),
             callbackCaptured: Boolean(session.callbackCaptured),
+            promoted: Boolean(session.promoted),
+            promotedSubjectId: session.promotedSubjectId || null,
+            promotedProfileId: session.promotedProfileId || null,
+            ...(session.promoteError ? {
+                promoteError: session.promoteError,
+                promoteErrorCode: session.promoteErrorCode || null
+            } : {}),
+            durationSec: session.durationSec ?? 0,
             revision: session.revision,
             stoppedAt: session.stoppedAt
         });
@@ -1068,6 +1226,12 @@ export function createCloudBaasSessionManager({
         session.callbackCaptured = true;
         session.callbackPayload = normalizedPayload;
         session.callbackAutoClosing = shouldAutoClose;
+
+        try {
+            activeStore.markSessionCallback(session.sessionId, normalizedPayload);
+        } catch {
+            // ledger update must not break callback webhook dispatch
+        }
 
         const webhookScheduled = dispatchSignedWebhook(session, 'callback.captured', {
             event: 'callback.captured',
@@ -1196,6 +1360,14 @@ export function createCloudBaasSessionManager({
                 status: 'stopped',
                 reason: session.stopReason,
                 revision: session.revision,
+                promoted: Boolean(session.promoted),
+                promotedSubjectId: session.promotedSubjectId || null,
+                promotedProfileId: session.promotedProfileId || null,
+                ...(session.promoteError ? {
+                    promoteError: session.promoteError,
+                    promoteErrorCode: session.promoteErrorCode || null
+                } : {}),
+                durationSec: session.durationSec ?? 0,
                 stoppedAt: session.stoppedAt,
                 webhookScheduled: false
             };
@@ -1226,42 +1398,99 @@ export function createCloudBaasSessionManager({
 
             // Strictly graceful browser shutdown (AGENTS.md §5: never SIGKILL active browser)
             let revision = session.revision;
+            let stopOut = null;
+            let stopThrownError = null;
             try {
                 if (session.usedAdapter && adapter) {
-                    const out = await adapter.stopSession(session.sessionId, reason);
-                    if (out && out.revision !== undefined && out.revision !== null) {
-                        revision = out.revision;
-                    }
+                    stopOut = await adapter.stopSession(session.sessionId, reason);
                 } else if (session.streamHandle) {
                     if (typeof session.streamHandle.gracefulStop === 'function') {
-                        const out = await session.streamHandle.gracefulStop(reason);
-                        if (out && out.revision !== undefined && out.revision !== null) {
-                            revision = out.revision;
-                        }
+                        stopOut = await session.streamHandle.gracefulStop(reason);
                     } else if (typeof session.streamHandle.stop === 'function') {
-                        const out = await session.streamHandle.stop(reason);
-                        if (out && out.revision !== undefined && out.revision !== null) {
-                            revision = out.revision;
-                        }
+                        stopOut = await session.streamHandle.stop(reason);
                     } else if (typeof session.streamHandle.close === 'function') {
                         await session.streamHandle.close();
                     }
                 }
-            } catch {
-                // Ensure status & lease release still complete cleanly
+            } catch (err) {
+                stopThrownError = err;
             }
+
+            if (stopOut && stopOut.revision !== undefined && stopOut.revision !== null) {
+                revision = stopOut.revision;
+            }
+            const promoteRes = session.lastPromoteResult || null;
+            const promoteError = stopOut?.promoteError
+                ? String(stopOut.promoteError)
+                : (session.lastPromoteError?.message
+                    ? String(session.lastPromoteError.message)
+                    : (stopThrownError && session.promoteOnClose ? String(stopThrownError.message || 'promote_failed') : null));
+            const promoteErrorCode = stopOut?.promoteErrorCode
+                || session.lastPromoteError?.code
+                || (stopThrownError && session.promoteOnClose ? (stopThrownError.code || null) : null)
+                || null;
+
+            const promoted = !promoteError && Boolean(stopOut?.promoted || promoteRes?.promoted);
+            const promotedSubjectId = promoted
+                ? (stopOut?.promotedSubjectId || promoteRes?.subjectId || null)
+                : null;
+            const promotedProfileId = promoted
+                ? (stopOut?.promotedProfileId || promoteRes?.profileId || null)
+                : null;
+
+            const stoppedAtMs = nowImpl();
+            const durationSec = Math.max(0, Math.round((stoppedAtMs - session.createdAtMs) / 1000));
 
             session.status = 'stopped';
             session.stopReason = String(reason || 'stopped');
-            session.stoppedAt = new Date(nowImpl()).toISOString();
+            session.stoppedAt = new Date(stoppedAtMs).toISOString();
+            session.durationSec = durationSec;
             session.revision = revision ?? null;
+            session.promoted = promoted;
+            session.promotedSubjectId = promotedSubjectId;
+            session.promotedProfileId = promotedProfileId;
+            session.promoteError = promoteError;
+            session.promoteErrorCode = promoteErrorCode;
+
+            try {
+                activeStore.markSessionStopped({
+                    sessionId: session.sessionId,
+                    stoppedAt: session.stoppedAt,
+                    stoppedAtMs,
+                    durationSec,
+                    stopReason: session.stopReason,
+                    revision: session.revision,
+                    promoted,
+                    promotedSubjectId,
+                    promotedProfileId,
+                    callbackCaptured: session.callbackCaptured,
+                    sessionMode: session.sessionMode,
+                    tenantId: session.tenantId,
+                    subjectId: session.subjectId
+                });
+            } catch {
+                // ledger persistence failure must not break shutdown
+            }
 
             const webhookScheduled = scheduleWebhook(session, session.stopReason);
+            if (promoteError) {
+                emitAudit('cloud_baas.session.promote_failed', {
+                    sessionId: session.sessionId,
+                    tenantId: session.tenantId,
+                    subjectId: session.subjectId,
+                    error: promoteError,
+                    code: promoteErrorCode
+                });
+            }
             emitAudit('cloud_baas.session.stopped', {
                 sessionId: session.sessionId,
                 tenantId: session.tenantId,
                 subjectId: session.subjectId,
                 reason: session.stopReason,
+                promoted,
+                promotedSubjectId,
+                ...(promoteError ? { promoteError, promoteErrorCode } : {}),
+                durationSec,
                 revision: session.revision
             });
 
@@ -1272,6 +1501,11 @@ export function createCloudBaasSessionManager({
                 status: 'stopped',
                 reason: session.stopReason,
                 revision: session.revision,
+                promoted,
+                promotedSubjectId,
+                promotedProfileId,
+                ...(promoteError ? { promoteError, promoteErrorCode } : {}),
+                durationSec,
                 stoppedAt: session.stoppedAt,
                 webhookScheduled
             };
@@ -1311,7 +1545,16 @@ export function createCloudBaasSessionManager({
             });
         }
 
-        const requestedTenantId = String(body?.tenantId || s2sPrincipal.tenantId || cleanDefaultTenantId).trim();
+        const rawRequestedTenant = typeof body?.tenantId === 'string' ? body.tenantId.trim() : '';
+        if (rawRequestedTenant === '*') {
+            throw Object.assign(new Error('tenantId cannot be literal wildcard "*"'), {
+                status: 400,
+                code: 'invalid_tenant_id'
+            });
+        }
+        const resolvedTenantRaw = rawRequestedTenant
+            || (s2sPrincipal.tenantId && s2sPrincipal.tenantId !== '*' ? s2sPrincipal.tenantId : cleanDefaultTenantId);
+        const requestedTenantId = assertSafeId(resolvedTenantRaw, 'tenantId');
         if (s2sPrincipal.tenantId !== '*' && requestedTenantId !== s2sPrincipal.tenantId) {
             throw Object.assign(new Error('tenantId does not match authenticated S2S token'), {
                 status: 403,
@@ -1339,13 +1582,9 @@ export function createCloudBaasSessionManager({
                 code: 'invalid_subject_id'
             });
         }
-        if (rawSubjectId.length > 160) {
-            throw Object.assign(new Error('subjectId exceeds max length (160 chars)'), {
-                status: 400,
-                code: 'invalid_subject_id'
-            });
-        }
-        const subjectId = rawSubjectId || `eph_${crypto.randomBytes(6).toString('hex')}`;
+        const subjectId = rawSubjectId
+            ? assertSafeId(rawSubjectId, 'subjectId')
+            : `eph_${crypto.randomBytes(6).toString('hex')}`;
         const operatorId = String(body?.operatorId || 'operator').trim().slice(0, 128) || 'operator';
         const subjectLabel = String(
             body?.subjectLabel || (sessionMode === 'ephemeral' && !rawSubjectId ? '无痕浏览器' : subjectId)
@@ -1360,10 +1599,22 @@ export function createCloudBaasSessionManager({
         )
             ? body.fingerprintPreset
             : null;
-        const promoteOnClose = body?.promoteOnClose === true
-            || (body?.promoteOnClose && typeof body.promoteOnClose === 'object' && !Array.isArray(body.promoteOnClose))
-            ? body.promoteOnClose
-            : false;
+        const metadata = sanitizeMetadata(body?.metadata);
+        const promoteOnClose = normalizePromoteOnCloseConfig(body?.promoteOnClose);
+
+        const effectivePromoteTargetId = (sessionMode === 'ephemeral' && promoteOnClose && typeof promoteOnClose === 'object')
+            ? (promoteOnClose.targetSubjectId || subjectId)
+            : null;
+        if (effectivePromoteTargetId) {
+            const conflicting = findActiveSessionForEnvironment(requestedTenantId, effectivePromoteTargetId);
+            if (conflicting) {
+                throw Object.assign(new Error('Target promotion environment is already in use by an active session'), {
+                    status: 409,
+                    code: 'environment_in_use',
+                    activeSessionId: conflicting.sessionId
+                });
+            }
+        }
 
         let requestedMaxDurationSec = Number(body?.maxDurationSec ?? body?.ttlSec ?? effectiveDefaultMaxDuration);
         if (!Number.isFinite(requestedMaxDurationSec) || requestedMaxDurationSec <= 0) {
@@ -1444,10 +1695,22 @@ export function createCloudBaasSessionManager({
         const sessionId = sessionIdPreview;
         const proxyRedacted = redactProxyForSummary(rawProxy);
 
+        // Resolve tenant-isolated persistent profile directory and collision-free profileId
+        let persistentProfilesDir = null;
+        let profileId;
+        if (sessionMode === 'persistent') {
+            const resolved = activeStore.ensureTenantProfilesDir(requestedTenantId, subjectId);
+            persistentProfilesDir = resolved.tenantProfilesDir;
+            profileId = resolved.profileId;
+        } else {
+            profileId = resolveProfileKey(subjectId);
+        }
+
         // Buffer any callbacks that fire during startSession / first-hop startUrl redirect
         // before sessions.set(sessionId, session) runs so early OAuth callbacks are never lost.
         const earlyCallbackQueue = [];
         let sessionRegistered = false;
+        let sessionRef = null;
         const handleLaunchCallback = (payload) => {
             if (!sessionRegistered) {
                 earlyCallbackQueue.push(payload);
@@ -1456,6 +1719,116 @@ export function createCloudBaasSessionManager({
             return recordSessionCallback(sessionId, payload);
         };
 
+        const handlePromoteSnapshot = async (info = {}) => {
+            const effectiveCfg = info.promoteConfig !== undefined
+                ? info.promoteConfig
+                : (sessionRef ? sessionRef.promoteOnClose : promoteOnClose);
+            if (!effectiveCfg) return false;
+            const cfgObj = typeof effectiveCfg === 'object' ? effectiveCfg : {};
+            const effectiveCallbackCaptured = Boolean(info.callbackCaptured || sessionRef?.callbackCaptured);
+            if (cfgObj.onlyOnCallback === true && !effectiveCallbackCaptured) {
+                return false;
+            }
+            try {
+                const targetSubjectId = assertSafeId(
+                    String(cfgObj.subjectId || cfgObj.targetSubjectId || info.subjectId || sessionRef?.subjectId || subjectId),
+                    'targetSubjectId'
+                );
+                const conflict = findActiveSessionForEnvironment(requestedTenantId, targetSubjectId, {
+                    excludeSessionId: sessionId,
+                    persistentOnly: true
+                });
+                if (conflict) {
+                    throw Object.assign(new Error('Target promotion environment is currently occupied by an active session'), {
+                        status: 409,
+                        code: 'environment_in_use'
+                    });
+                }
+                const targetLabel = cfgObj.subjectLabel || sessionRef?.subjectLabel || targetSubjectId;
+                const mergedMeta = {
+                    ...(sessionRef?.metadata || metadata || {}),
+                    ...(cfgObj.metadata ? sanitizeMetadata(cfgObj.metadata) : {})
+                };
+                const elapsedSec = sessionRef
+                    ? Math.max(0, Math.round((nowImpl() - sessionRef.createdAtMs) / 1000))
+                    : 0;
+                const promOut = activeStore.promoteProfileDir({
+                    tenantId: requestedTenantId,
+                    subjectId: targetSubjectId,
+                    sourceDir: info.profileDir,
+                    sourceProfileId: info.profileId || profileId,
+                    subjectLabel: targetLabel,
+                    specHash: info.specHash || null,
+                    proxyRedacted,
+                    fingerprintPreset,
+                    metadata: mergedMeta,
+                    operatorId,
+                    sessionId,
+                    durationSec: elapsedSec,
+                    callbackCaptured: effectiveCallbackCaptured
+                });
+                if (sessionRef) {
+                    sessionRef.lastPromoteResult = promOut;
+                    sessionRef.lastPromoteError = null;
+                }
+                return promOut;
+            } catch (err) {
+                if (sessionRef) {
+                    sessionRef.lastPromoteError = {
+                        message: err?.message || 'promote_failed',
+                        code: err?.code || null
+                    };
+                }
+                throw err;
+            }
+        };
+
+        // Reserve target persistent / promotion environment keys synchronously BEFORE any async startSession
+        // to eliminate TOCTOU race conditions with concurrent POST /sessions or DELETE /environments/:subjectId.
+        const reservedEnvKeys = [];
+        if (sessionMode === 'persistent') {
+            const conflict = findActiveSessionForEnvironment(requestedTenantId, subjectId, {
+                excludeSessionId: sessionId
+            });
+            if (conflict) {
+                throw Object.assign(new Error('Environment is currently in use or being promoted by another active session'), {
+                    status: 409,
+                    code: 'environment_in_use',
+                    activeSessionId: conflict.sessionId
+                });
+            }
+            pendingEnvironments.set(subjectKey, {
+                sessionId,
+                tenantId: requestedTenantId,
+                subjectId,
+                mode: 'persistent'
+            });
+            reservedEnvKeys.push(subjectKey);
+        }
+        if (effectivePromoteTargetId) {
+            const promKey = `${requestedTenantId}:${effectivePromoteTargetId}`;
+            const conflict = findActiveSessionForEnvironment(requestedTenantId, effectivePromoteTargetId, {
+                excludeSessionId: sessionId
+            });
+            if (conflict) {
+                for (const k of reservedEnvKeys) pendingEnvironments.delete(k);
+                throw Object.assign(new Error('Target promotion environment is already in use by an active session'), {
+                    status: 409,
+                    code: 'environment_in_use',
+                    activeSessionId: conflict.sessionId
+                });
+            }
+            if (!pendingEnvironments.has(promKey)) {
+                pendingEnvironments.set(promKey, {
+                    sessionId,
+                    tenantId: requestedTenantId,
+                    subjectId: effectivePromoteTargetId,
+                    mode: 'ephemeral_promote'
+                });
+                reservedEnvKeys.push(promKey);
+            }
+        }
+
         const launchSpec = {
             sessionId,
             tenantId: requestedTenantId,
@@ -1463,6 +1836,8 @@ export function createCloudBaasSessionManager({
             sessionMode,
             subjectId,
             subjectLabel,
+            profileId,
+            ...(persistentProfilesDir ? { profilesDir: persistentProfilesDir } : {}),
             operatorId,
             executionPolicy: 'cloud_only',
             startUrl: validatedStartUrl?.raw || null,
@@ -1471,6 +1846,9 @@ export function createCloudBaasSessionManager({
             fingerprintPreset,
             captureCallback,
             promoteOnClose,
+            getPromoteConfig: () => (sessionRef ? sessionRef.promoteOnClose : promoteOnClose),
+            getCallbackCaptured: () => Boolean(sessionRef?.callbackCaptured),
+            onPromoteSnapshot: handlePromoteSnapshot,
             width: Number(body?.width) || 1440,
             height: Number(body?.height) || 900,
             maxDurationSec,
@@ -1479,64 +1857,125 @@ export function createCloudBaasSessionManager({
 
         let streamHandle = null;
         let usedAdapter = false;
-        if (typeof sessionLauncher === 'function') {
-            streamHandle = await sessionLauncher(launchSpec);
-        } else if (adapter) {
-            streamHandle = await adapter.startSession(launchSpec);
-            usedAdapter = true;
+        let session = null;
+        try {
+            if (typeof sessionLauncher === 'function') {
+                streamHandle = await sessionLauncher(launchSpec);
+            } else if (adapter) {
+                streamHandle = await adapter.startSession(launchSpec);
+                usedAdapter = true;
+            }
+
+            session = {
+                sessionId,
+                tenantId: requestedTenantId,
+                productId: cleanProductId,
+                sessionMode,
+                subjectId,
+                subjectLabel,
+                profileId,
+                operatorId,
+                executionPolicy: 'cloud_only',
+                startUrlRedacted: validatedStartUrl?.redacted || null,
+                captureCallback,
+                callbackCaptured: false,
+                callbackPayload: null,
+                callbackAutoClosing: false,
+                promoteOnClose,
+                promoted: false,
+                promotedSubjectId: null,
+                promotedProfileId: null,
+                promoteError: null,
+                promoteErrorCode: null,
+                lastPromoteResult: null,
+                lastPromoteError: null,
+                metadata,
+                status: 'running',
+                embed,
+                allowedFrameAncestors: effectiveAncestors,
+                proxyRedacted,
+                exitSummary: streamHandle?.exitSummary || (proxyRedacted ? { proxy: proxyRedacted } : null),
+                webhookUrl,
+                webhookSecret: s2sPrincipal.webhookSecret || webhookSecret || null,
+                createdAt: new Date(now).toISOString(),
+                createdAtMs: now,
+                expiresAt: new Date(expiresAtMs).toISOString(),
+                expiresAtMs,
+                maxDurationSec,
+                stoppedAt: null,
+                durationSec: null,
+                stopReason: null,
+                revision: null,
+                activeTicketHash: null,
+                scopedTokenHashes: new Set(),
+                wsClients: new Set(),
+                streamHandle,
+                usedAdapter,
+                expiryTimer: null,
+                idleTimer: null,
+                autoCloseTimer: null,
+                stoppingPromise: null
+            };
+            sessionRef = session;
+
+            session.expiryTimer = setTimeout(() => {
+                stopSession(session.sessionId, { reason: 'session_expired', closeCode: 4003 }).catch(() => {});
+            }, Math.max(50, expiresAtMs - now));
+            session.expiryTimer.unref?.();
+
+            sessions.set(sessionId, session);
+            if (sessionMode === 'persistent') {
+                subjectIndex.set(subjectKey, sessionId);
+            }
+            resetIdleTimer(session);
+        } finally {
+            for (const k of reservedEnvKeys) {
+                const cur = pendingEnvironments.get(k);
+                if (cur && cur.sessionId === sessionId) {
+                    pendingEnvironments.delete(k);
+                }
+            }
         }
 
-        const session = {
-            sessionId,
-            tenantId: requestedTenantId,
-            productId: cleanProductId,
-            sessionMode,
-            subjectId,
-            subjectLabel,
-            operatorId,
-            executionPolicy: 'cloud_only',
-            startUrlRedacted: validatedStartUrl?.redacted || null,
-            captureCallback,
-            callbackCaptured: false,
-            callbackPayload: null,
-            callbackAutoClosing: false,
-            promoteOnClose,
-            status: 'running',
-            embed,
-            allowedFrameAncestors: effectiveAncestors,
-            proxyRedacted,
-            exitSummary: streamHandle?.exitSummary || (proxyRedacted ? { proxy: proxyRedacted } : null),
-            webhookUrl,
-            webhookSecret: s2sPrincipal.webhookSecret || webhookSecret || null,
-            createdAt: new Date(now).toISOString(),
-            createdAtMs: now,
-            expiresAt: new Date(expiresAtMs).toISOString(),
-            expiresAtMs,
-            maxDurationSec,
-            stoppedAt: null,
-            stopReason: null,
-            revision: null,
-            activeTicketHash: null,
-            scopedTokenHashes: new Set(),
-            wsClients: new Set(),
-            streamHandle,
-            usedAdapter,
-            expiryTimer: null,
-            idleTimer: null,
-            autoCloseTimer: null,
-            stoppingPromise: null
-        };
-
-        session.expiryTimer = setTimeout(() => {
-            stopSession(session.sessionId, { reason: 'session_expired', closeCode: 4003 }).catch(() => {});
-        }, Math.max(50, expiresAtMs - now));
-        session.expiryTimer.unref?.();
-
-        sessions.set(sessionId, session);
-        if (sessionMode === 'persistent') {
-            subjectIndex.set(subjectKey, sessionId);
+        try {
+            activeStore.upsertSessionCreated({
+                sessionId,
+                tenantId: requestedTenantId,
+                productId: cleanProductId,
+                sessionMode,
+                subjectId,
+                subjectLabel,
+                profileId,
+                operatorId,
+                startUrlRedacted: session.startUrlRedacted,
+                proxyRedacted,
+                status: 'running',
+                promoteOnClose: Boolean(promoteOnClose),
+                metadata,
+                createdAt: session.createdAt,
+                createdAtMs: now,
+                expiresAt: session.expiresAt
+            });
+            if (sessionMode === 'persistent') {
+                activeStore.upsertEnvironmentActive({
+                    tenantId: requestedTenantId,
+                    subjectId,
+                    profileId,
+                    subjectLabel,
+                    sourceMode: 'persistent',
+                    specHash: streamHandle?.specHash || streamHandle?.browserHandle?.specHash || null,
+                    proxyRedacted,
+                    fingerprintPreset,
+                    metadata,
+                    lastSessionId: sessionId,
+                    lastOperatorId: operatorId,
+                    nowIso: session.createdAt
+                });
+            }
+        } catch {
+            // ledger write error should not crash active session creation
         }
-        resetIdleTimer(session);
+
         sessionRegistered = true;
         if (earlyCallbackQueue.length > 0) {
             for (const earlyPayload of earlyCallbackQueue) {
@@ -1659,6 +2098,38 @@ export function createCloudBaasSessionManager({
             return true;
         }
 
+        // GET /api/cloud/v1/sessions  (S2S paginated & filtered session ledger)
+        if (pathname === '/api/cloud/v1/sessions' && req.method === 'GET') {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            if (!hasS2sScope(principal, ['sessions:read', 'sessions:write'])) {
+                sendBaasJson(res, 403, { error: 'S2S token lacks sessions:read scope', code: 's2s_scope_denied' });
+                return true;
+            }
+            const tenantFilter = resolveScopedTenantForQuery(principal, reqUrl);
+            const sp = reqUrl.searchParams;
+            const fromMs = parseQueryTimestampMs(sp.get('from'), 'from');
+            const toMs = parseQueryTimestampMs(sp.get('to'), 'to');
+            const result = activeStore.listSessions({
+                tenantId: tenantFilter,
+                subjectId: String(sp.get('subjectId') || '').trim() || null,
+                operatorId: String(sp.get('operatorId') || '').trim() || null,
+                status: String(sp.get('status') || '').trim() || null,
+                sessionMode: String(sp.get('sessionMode') || '').trim() || null,
+                callbackCaptured: parseOptionalBoolQuery(sp.get('callbackCaptured')),
+                promoted: parseOptionalBoolQuery(sp.get('promoted')),
+                fromMs,
+                toMs,
+                limit: sp.get('limit'),
+                offset: sp.get('offset')
+            });
+            sendBaasJson(res, 200, { ok: true, ...result });
+            return true;
+        }
+
         // POST /api/cloud/v1/sessions  (S2S authenticated)
         if (pathname === '/api/cloud/v1/sessions' && req.method === 'POST') {
             const principal = authenticateS2s(req);
@@ -1680,9 +2151,12 @@ export function createCloudBaasSessionManager({
                 productId: result.session.productId,
                 sessionMode: result.session.sessionMode || 'persistent',
                 subjectId: result.session.subjectId,
+                profileId: result.session.profileId || null,
+                environmentPersisted: result.session.sessionMode === 'persistent',
                 startUrl: result.session.startUrlRedacted || null,
                 callbackCaptureEnabled: Boolean(result.session.captureCallback),
                 promoteOnClose: Boolean(result.session.promoteOnClose),
+                metadata: result.session.metadata || {},
                 status: result.session.status,
                 executionPolicy: 'cloud_only',
                 launchTicket: result.launchTicket,
@@ -1690,6 +2164,93 @@ export function createCloudBaasSessionManager({
                 ticketExpiresAt: result.ticketExpiresAt,
                 expiresAt: result.session.expiresAt,
                 embed: result.session.embed
+            });
+            return true;
+        }
+
+        // POST /api/cloud/v1/sessions/:id/promote  (S2S authenticated, bind running ephemeral session for persistence on close)
+        const promoteMatch = /^\/api\/cloud\/v1\/sessions\/([^/]+)\/promote$/.exec(pathname);
+        if (promoteMatch && req.method === 'POST') {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            if (!principal.scopes.has('sessions:write')) {
+                sendBaasJson(res, 403, { error: 'S2S token lacks sessions:write scope', code: 's2s_scope_denied' });
+                return true;
+            }
+            let sessionId;
+            try {
+                sessionId = decodeURIComponent(promoteMatch[1]);
+            } catch {
+                sendBaasJson(res, 400, { error: 'Invalid sessionId encoding', code: 'invalid_session_id' });
+                return true;
+            }
+            const session = sessions.get(sessionId);
+            if (!session) {
+                sendBaasJson(res, 404, { error: 'Cloud session not found', code: 'session_not_found' });
+                return true;
+            }
+            if (principal.tenantId !== '*' && session.tenantId !== principal.tenantId) {
+                sendBaasJson(res, 403, { error: 'Cross-tenant session access denied', code: 'tenant_mismatch' });
+                return true;
+            }
+            if (session.status !== 'running' || session.sessionMode !== 'ephemeral') {
+                sendBaasJson(res, 409, {
+                    error: 'Only running ephemeral sessions can be marked for promotion',
+                    code: 'session_not_promotable'
+                });
+                return true;
+            }
+            const body = await readBaasJsonBody(req);
+            const rawTarget = body?.subjectId ?? body?.targetSubjectId ?? '';
+            const targetSubjectId = assertSafeId(String(rawTarget), 'subjectId');
+            const conflicting = findActiveSessionForEnvironment(session.tenantId, targetSubjectId, {
+                excludeSessionId: session.sessionId
+            });
+            if (conflicting) {
+                sendBaasJson(res, 409, {
+                    error: 'Target environment is currently occupied by another active session',
+                    code: 'environment_in_use',
+                    activeSessionId: conflicting.sessionId
+                });
+                return true;
+            }
+            const targetSubjectLabel = typeof body?.subjectLabel === 'string' && body.subjectLabel.trim()
+                ? body.subjectLabel.trim().slice(0, 160)
+                : targetSubjectId;
+            const promoteMeta = body?.metadata !== undefined && body?.metadata !== null
+                ? sanitizeMetadata(body.metadata)
+                : null;
+            const targetProfileId = resolveProfileKey(targetSubjectId);
+            session.promoteOnClose = {
+                enabled: true,
+                subjectId: targetSubjectId,
+                targetSubjectId,
+                subjectLabel: targetSubjectLabel,
+                metadata: promoteMeta,
+                onlyOnCallback: Boolean(body?.onlyOnCallback)
+            };
+            try {
+                activeStore.markSessionPromoteTarget(session.sessionId, session.promoteOnClose);
+            } catch {}
+            emitAudit('cloud_baas.session.promote_scheduled', {
+                sessionId: session.sessionId,
+                tenantId: session.tenantId,
+                targetSubjectId,
+                targetProfileId,
+                onlyOnCallback: Boolean(body?.onlyOnCallback)
+            });
+            sendBaasJson(res, 200, {
+                ok: true,
+                sessionId: session.sessionId,
+                promoteTarget: {
+                    subjectId: targetSubjectId,
+                    profileId: targetProfileId,
+                    subjectLabel: targetSubjectLabel,
+                    onlyOnCallback: Boolean(body?.onlyOnCallback)
+                }
             });
             return true;
         }
@@ -1753,7 +2314,9 @@ export function createCloudBaasSessionManager({
 
             const bearer = extractBearerToken(req);
             let session = null;
+            let historicalSession = null;
             let isS2sCaller = false;
+            let s2sPrincipal = null;
             if (bearer.startsWith(S2S_TOKEN_PREFIX)) {
                 isS2sCaller = true;
                 const principal = authenticateS2s(req);
@@ -1761,17 +2324,22 @@ export function createCloudBaasSessionManager({
                     sendBaasJson(res, 401, { error: 'Invalid S2S token', code: 's2s_auth_required' });
                     return true;
                 }
+                s2sPrincipal = principal;
                 const requiredScope = req.method === 'DELETE' ? 'sessions:delete' : 'sessions:read';
                 if (!principal.scopes.has(requiredScope) && !principal.scopes.has('sessions:write')) {
                     sendBaasJson(res, 403, { error: `S2S token lacks ${requiredScope} scope`, code: 's2s_scope_denied' });
                     return true;
                 }
-                session = sessions.get(sessionId);
-                if (!session) {
+                session = sessions.get(sessionId) || null;
+                if (!session && req.method === 'GET') {
+                    historicalSession = activeStore.getSessionRecord(sessionId);
+                }
+                if (!session && !historicalSession) {
                     sendBaasJson(res, 404, { error: 'Cloud session not found', code: 'session_not_found' });
                     return true;
                 }
-                if (principal.tenantId !== '*' && session.tenantId !== principal.tenantId) {
+                const ownerTenant = session ? session.tenantId : historicalSession.tenantId;
+                if (principal.tenantId !== '*' && ownerTenant !== principal.tenantId) {
                     sendBaasJson(res, 403, { error: 'Cross-tenant session access denied', code: 'tenant_mismatch' });
                     return true;
                 }
@@ -1790,12 +2358,47 @@ export function createCloudBaasSessionManager({
             if (req.method === 'GET') {
                 sendBaasJson(res, 200, {
                     ok: true,
-                    session: serializeSessionSummary(session, { includeSensitiveCallback: isS2sCaller })
+                    session: session
+                        ? serializeSessionSummary(session, { includeSensitiveCallback: isS2sCaller })
+                        : historicalSession
                 });
                 return true;
             }
 
             const body = await readBaasJsonBody(req).catch(() => ({}));
+            if (isS2sCaller && body && Object.prototype.hasOwnProperty.call(body, 'promoteOnClose')) {
+                if (!s2sPrincipal?.scopes?.has('sessions:write')) {
+                    sendBaasJson(res, 403, {
+                        error: 'S2S token lacks sessions:write scope required to set promoteOnClose',
+                        code: 's2s_scope_denied'
+                    });
+                    return true;
+                }
+                if (session.status === 'running' && session.sessionMode === 'ephemeral') {
+                    const nextPromote = normalizePromoteOnCloseConfig(body.promoteOnClose);
+                    const nextPromoteTarget = (nextPromote && typeof nextPromote === 'object')
+                        ? (nextPromote.targetSubjectId || session.subjectId)
+                        : null;
+                    if (nextPromoteTarget) {
+                        const conflict = findActiveSessionForEnvironment(session.tenantId, nextPromoteTarget, {
+                            excludeSessionId: session.sessionId
+                        });
+                        if (conflict) {
+                            sendBaasJson(res, 409, {
+                                error: 'Target promotion environment is already in use by an active session',
+                                code: 'environment_in_use',
+                                activeSessionId: conflict.sessionId
+                            });
+                            return true;
+                        }
+                    }
+                    session.promoteOnClose = nextPromote;
+                    try {
+                        activeStore.markSessionPromoteTarget(session.sessionId, nextPromote);
+                    } catch {}
+                }
+            }
+
             const rawReason = (typeof body?.reason === 'string' && body.reason.trim())
                 ? body.reason.trim()
                 : String(reqUrl.searchParams.get('reason') || '').trim();
@@ -1806,6 +2409,152 @@ export function createCloudBaasSessionManager({
             sendBaasJson(res, 200, {
                 ok: true,
                 ...stopOut
+            });
+            return true;
+        }
+
+        // GET /api/cloud/v1/environments  (S2S paginated list of cloud persistent environments)
+        if (pathname === '/api/cloud/v1/environments' && req.method === 'GET') {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            if (!hasS2sScope(principal, ['environments:read', 'sessions:read', 'sessions:write'])) {
+                sendBaasJson(res, 403, { error: 'S2S token lacks environments:read scope', code: 's2s_scope_denied' });
+                return true;
+            }
+            const tenantFilter = resolveScopedTenantForQuery(principal, reqUrl);
+            const sp = reqUrl.searchParams;
+            const listRes = activeStore.listEnvironments({
+                tenantId: tenantFilter,
+                subjectId: String(sp.get('subjectId') || '').trim() || null,
+                includeDeleted: parseOptionalBoolQuery(sp.get('includeDeleted')) === true,
+                search: String(sp.get('search') || '').trim(),
+                limit: sp.get('limit'),
+                offset: sp.get('offset')
+            });
+            const enrichedItems = listRes.items.map((env) => {
+                const active = findActiveSessionForEnvironment(env.tenantId, env.subjectId, { persistentOnly: true });
+                return {
+                    ...env,
+                    isRunning: Boolean(active),
+                    activeSessionId: active ? active.sessionId : null
+                };
+            });
+            sendBaasJson(res, 200, {
+                ok: true,
+                items: enrichedItems,
+                total: listRes.total,
+                limit: listRes.limit,
+                offset: listRes.offset
+            });
+            return true;
+        }
+
+        // GET / DELETE /api/cloud/v1/environments/:subjectId  (S2S inspect or delete persistent environment)
+        const envMatch = /^\/api\/cloud\/v1\/environments\/([^/]+)$/.exec(pathname);
+        if (envMatch && (req.method === 'GET' || req.method === 'DELETE')) {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            const requiredScopes = req.method === 'DELETE'
+                ? ['environments:delete', 'sessions:delete', 'sessions:write']
+                : ['environments:read', 'sessions:read', 'sessions:write'];
+            if (!hasS2sScope(principal, requiredScopes)) {
+                sendBaasJson(res, 403, { error: `S2S token lacks ${requiredScopes[0]} scope`, code: 's2s_scope_denied' });
+                return true;
+            }
+            let rawSubject;
+            try {
+                rawSubject = decodeURIComponent(envMatch[1]);
+            } catch {
+                sendBaasJson(res, 400, { error: 'Invalid subjectId encoding', code: 'invalid_identifier' });
+                return true;
+            }
+            const subjectId = assertSafeId(rawSubject, 'subjectId');
+            const tenantFilter = resolveScopedTenantForQuery(principal, reqUrl);
+            const effectiveTenant = tenantFilter === '*' ? cleanDefaultTenantId : tenantFilter;
+
+            if (req.method === 'GET') {
+                const env = activeStore.getEnvironment(effectiveTenant, subjectId);
+                if (!env) {
+                    sendBaasJson(res, 404, { error: 'Cloud environment not found', code: 'environment_not_found' });
+                    return true;
+                }
+                const storage = activeStore.inspectEnvironmentStorage(effectiveTenant, subjectId);
+                const active = findActiveSessionForEnvironment(effectiveTenant, subjectId, { persistentOnly: true });
+                sendBaasJson(res, 200, {
+                    ok: true,
+                    environment: {
+                        ...env,
+                        storage,
+                        isRunning: Boolean(active),
+                        activeSessionId: active ? active.sessionId : null
+                    }
+                });
+                return true;
+            }
+
+            // DELETE /api/cloud/v1/environments/:subjectId
+            const active = findActiveSessionForEnvironment(effectiveTenant, subjectId);
+            if (active) {
+                sendBaasJson(res, 409, {
+                    error: 'Cloud environment is currently in use by an active session',
+                    code: 'environment_in_use',
+                    activeSessionId: active.sessionId
+                });
+                return true;
+            }
+            const existingEnv = activeStore.getEnvironment(effectiveTenant, subjectId);
+            const storageInfo = activeStore.inspectEnvironmentStorage(effectiveTenant, subjectId);
+            if (!existingEnv && !storageInfo.exists) {
+                sendBaasJson(res, 404, { error: 'Cloud environment not found', code: 'environment_not_found' });
+                return true;
+            }
+            const delOut = activeStore.deleteEnvironmentStorage(effectiveTenant, subjectId);
+            emitAudit('cloud_baas.environment.deleted', {
+                tenantId: effectiveTenant,
+                subjectId,
+                removedStorage: delOut.removedStorage
+            });
+            sendBaasJson(res, 200, {
+                ok: true,
+                tenantId: effectiveTenant,
+                subjectId,
+                deleted: delOut.deleted,
+                removedStorage: delOut.removedStorage
+            });
+            return true;
+        }
+
+        // GET /api/cloud/v1/stats  (S2S tenant-scoped ledger & environment statistics)
+        if (pathname === '/api/cloud/v1/stats' && req.method === 'GET') {
+            const principal = authenticateS2s(req);
+            if (!principal) {
+                sendBaasJson(res, 401, { error: 'Valid S2S Bearer token required', code: 's2s_auth_required' });
+                return true;
+            }
+            if (!hasS2sScope(principal, ['stats:read', 'sessions:read', 'sessions:write'])) {
+                sendBaasJson(res, 403, { error: 'S2S token lacks stats:read scope', code: 's2s_scope_denied' });
+                return true;
+            }
+            const tenantFilter = resolveScopedTenantForQuery(principal, reqUrl);
+            const sp = reqUrl.searchParams;
+            const fromMs = parseQueryTimestampMs(sp.get('from'), 'from');
+            const toMs = parseQueryTimestampMs(sp.get('to'), 'to');
+            const stats = activeStore.getStats({
+                tenantId: tenantFilter,
+                operatorId: String(sp.get('operatorId') || '').trim() || null,
+                fromMs,
+                toMs
+            });
+            sendBaasJson(res, 200, {
+                ok: true,
+                tenantId: tenantFilter,
+                stats
             });
             return true;
         }
@@ -2021,12 +2770,16 @@ export function createCloudBaasSessionManager({
         }
         tickets.clear();
         scopedTokenIndex.clear();
+        if (ownsStore && activeStore && typeof activeStore.close === 'function') {
+            activeStore.close();
+        }
     }
 
     return {
         productId: cleanProductId,
         hasDefaultEphemeralLauncher: defaultLauncherUsed,
         adapter,
+        store: activeStore,
         usedDisplays: usedDisplays instanceof Set ? usedDisplays : null,
         addPolicyHook,
         addS2sToken,
@@ -2302,6 +3055,8 @@ export function createPublicBaasServer({
     pluginDirs = null,
     cloudPlugins = null,
     disabledExtensions = process.env.CAMOUFOX_DISABLED_EXTENSIONS || '',
+    store = null,
+    profilesRootDir = null,
     streamNodeAdapter = null,
     sessionLauncher = null,
     usedDisplays = null,
@@ -2340,6 +3095,9 @@ export function createPublicBaasServer({
     const sessionManager = createCloudBaasSessionManager({
         productId,
         s2sTokens,
+        store,
+        dataDir: effectiveDataDir,
+        profilesRootDir,
         streamNodeAdapter,
         sessionLauncher,
         usedDisplays,
@@ -2613,6 +3371,7 @@ export function createPublicBaasServer({
     return {
         server,
         sessionManager,
+        store: sessionManager.store,
         product: productId,
         service: serviceName,
         mode: 'public_baas',

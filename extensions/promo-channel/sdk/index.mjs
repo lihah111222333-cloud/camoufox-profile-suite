@@ -57,17 +57,21 @@ export function createPromoBrowserSdk({
 
     function verifyPromoWebhook({
         rawBody,
-        signatureHeader,
+        headers = null,
+        signatureHeader = null,
         timestamp = null,
         secret = defaultWebhookSecret,
+        toleranceSec = null,
         maxSkewSec = null,
         nowSec = undefined
     } = {}) {
         return verifyWebhookSignature({
             rawBody,
+            headers,
             signatureHeader,
             timestamp,
             secret,
+            toleranceSec,
             maxSkewSec,
             ...(nowSec !== undefined ? { nowSec } : {})
         });
@@ -78,6 +82,12 @@ export function createPromoBrowserSdk({
         baseUrl: client.baseUrl,
         tenantId: client.tenantId,
         openPromoBrowser,
+        promoteSession: (sessionId, opts) => client.promoteSession(sessionId, opts),
+        listSessions: (filters) => client.listSessions(filters),
+        listEnvironments: (filters) => client.listEnvironments(filters),
+        getEnvironment: (subjectId, opts) => client.getEnvironment(subjectId, opts),
+        deleteEnvironment: (subjectId, opts) => client.deleteEnvironment(subjectId, opts),
+        getStats: (filters) => client.getStats(filters),
         refreshTicket: (sessionId, opts) => client.refreshTicket(sessionId, opts),
         getSession: (sessionId) => client.getSession(sessionId),
         stopSession: (sessionId, opts) => client.stopSession(sessionId, opts),

@@ -1344,6 +1344,8 @@ export function createCloudGateway({
         if (fs.existsSync(bundledApp)) return bundledApp;
         return null;
     })();
+    const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
+    const hasPersistentCloudDataDir = Boolean(dataDir || (dbPath && String(dbPath) !== ':memory:'));
     const usedDisplays = new Set();
     const cloudBaasSessions = (
         cloudBaasSessionsModule
@@ -1355,6 +1357,7 @@ export function createCloudGateway({
             tenantId: gatewayTenantId,
             s2sTokens,
             usedDisplays,
+            ...(hasPersistentCloudDataDir ? { dataDir: effectiveDataDir } : {}),
             allowedFrameAncestors: globalFrameAncestors,
             trustProxy,
             ...(cloudBaasOptions && typeof cloudBaasOptions === 'object' ? cloudBaasOptions : {})
@@ -1466,7 +1469,6 @@ export function createCloudGateway({
         return pluginCapabilities.get('antigravityEligibility') || null;
     }
 
-    const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
     const releaseUpdateKeyPath = path.join(effectiveDataDir, 'release-token.key');

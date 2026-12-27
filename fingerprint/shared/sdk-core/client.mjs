@@ -354,10 +354,50 @@ function resolveReturnedViewerUrl(cleanBase, payload) {
     return payload;
 }
 
+function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function encodeFilterQuery(filters, allowedKeys) {
+    if (!filters || typeof filters !== 'object') return '';
+    const qs = new URLSearchParams();
+    for (const key of allowedKeys) {
+        const raw = filters[key];
+        if (raw === undefined || raw === null) continue;
+        if (typeof raw === 'boolean') {
+            qs.set(key, raw ? 'true' : 'false');
+            continue;
+        }
+        if (raw instanceof Date) {
+            if (Number.isNaN(raw.getTime())) {
+                throw new CloudBrowserSdkError(`${key} must be a valid Date`, { code: 'invalid_query_param' });
+            }
+            qs.set(key, raw.toISOString());
+            continue;
+        }
+        if (key === 'limit' || key === 'offset') {
+            if (raw === '') continue;
+            const num = Number(raw);
+            if (!Number.isFinite(num) || num < 0) {
+                throw new CloudBrowserSdkError(`${key} must be a non-negative finite number`, {
+                    code: 'invalid_query_param'
+                });
+            }
+            qs.set(key, String(Math.trunc(num)));
+            continue;
+        }
+        const text = String(raw).trim();
+        if (!text) continue;
+        qs.set(key, text);
+    }
+    const serialized = qs.toString();
+    return serialized ? `?${serialized}` : '';
+}
+
 export function createCloudBrowserClient({
     baseUrl,
     s2sToken,
-    tenantId = 'default',
+    tenantId = undefined,
     fetchImpl = globalThis.fetch,
     defaultHeaders = {}
 } = {}) {
@@ -366,11 +406,22 @@ export function createCloudBrowserClient({
     if (!cleanToken) {
         throw new CloudBrowserSdkError('s2sToken is required', { code: 'invalid_s2s_token' });
     }
-    const cleanTenantId = String(tenantId || 'default').trim() || 'default';
+    const rawExplicitTenantId = tenantId !== undefined && tenantId !== null ? String(tenantId).trim() : '';
+    const explicitTenantId = rawExplicitTenantId && rawExplicitTenantId !== '*' ? rawExplicitTenantId : null;
+    const cleanTenantId = explicitTenantId || 'default';
     if (typeof fetchImpl !== 'function') {
         throw new CloudBrowserSdkError('fetchImpl is required in environments without global fetch', {
             code: 'fetch_unavailable'
         });
+    }
+
+    function resolveQueryTenantId(overrideTenantId) {
+        if (overrideTenantId !== undefined && overrideTenantId !== null) {
+            const trimmed = String(overrideTenantId).trim();
+            if (!trimmed || trimmed === '*') return null;
+            return trimmed;
+        }
+        return explicitTenantId;
     }
 
     async function requestJson(method, apiPath, body = undefined) {
@@ -415,6 +466,12 @@ export function createCloudBrowserClient({
         };
         if (payload.startUrl !== undefined && payload.startUrl !== null && payload.startUrl !== '') {
             payload.startUrl = assertValidHttpUrl(payload.startUrl, 'startUrl');
+        }
+        if (payload.metadata !== undefined && payload.metadata !== null) {
+            if (!isPlainObject(payload.metadata)) {
+                throw new CloudBrowserSdkError('metadata must be a plain object', { code: 'invalid_metadata' });
+            }
+            payload.metadata = { ...payload.metadata };
         }
         const result = await requestJson('POST', '/api/cloud/v1/sessions', payload);
         return resolveReturnedViewerUrl(cleanBase, result);
@@ -461,13 +518,129 @@ export function createCloudBrowserClient({
         return requestJson('GET', `/api/cloud/v1/sessions/${encodeURIComponent(cleanId)}`);
     }
 
-    async function stopSession(sessionId, { reason } = {}) {
+    async function stopSession(sessionId, { reason, promoteOnClose } = {}) {
         const cleanId = String(sessionId || '').trim();
         if (!cleanId) {
             throw new CloudBrowserSdkError('sessionId is required', { code: 'invalid_session_id' });
         }
-        const suffix = reason ? `?reason=${encodeURIComponent(String(reason))}` : '';
+        const cleanReason = reason !== undefined && reason !== null && String(reason).trim() !== ''
+            ? String(reason).trim()
+            : '';
+        const suffix = cleanReason ? `?reason=${encodeURIComponent(cleanReason)}` : '';
+        if (promoteOnClose !== undefined && promoteOnClose !== null) {
+            let normalizedPromote;
+            if (typeof promoteOnClose === 'boolean') {
+                normalizedPromote = promoteOnClose;
+            } else if (isPlainObject(promoteOnClose)) {
+                normalizedPromote = { ...promoteOnClose };
+            } else {
+                throw new CloudBrowserSdkError('promoteOnClose must be a boolean or plain object', {
+                    code: 'invalid_promote_on_close'
+                });
+            }
+            const body = {
+                ...(cleanReason ? { reason: cleanReason } : {}),
+                promoteOnClose: normalizedPromote
+            };
+            return requestJson('DELETE', `/api/cloud/v1/sessions/${encodeURIComponent(cleanId)}${suffix}`, body);
+        }
         return requestJson('DELETE', `/api/cloud/v1/sessions/${encodeURIComponent(cleanId)}${suffix}`);
+    }
+
+    async function promoteSession(sessionId, { subjectId, subjectLabel, metadata, onlyOnCallback } = {}) {
+        const cleanId = String(sessionId || '').trim();
+        if (!cleanId) {
+            throw new CloudBrowserSdkError('sessionId is required', { code: 'invalid_session_id' });
+        }
+        const cleanSubjectId = String(subjectId || '').trim();
+        if (!cleanSubjectId) {
+            throw new CloudBrowserSdkError('subjectId is required for promoteSession', {
+                code: 'invalid_subject_id'
+            });
+        }
+        const body = { subjectId: cleanSubjectId };
+        if (subjectLabel !== undefined && subjectLabel !== null && String(subjectLabel).trim() !== '') {
+            body.subjectLabel = String(subjectLabel).trim();
+        }
+        if (metadata !== undefined && metadata !== null) {
+            if (!isPlainObject(metadata)) {
+                throw new CloudBrowserSdkError('metadata must be a plain object', { code: 'invalid_metadata' });
+            }
+            body.metadata = { ...metadata };
+        }
+        if (onlyOnCallback !== undefined && onlyOnCallback !== null) {
+            body.onlyOnCallback = Boolean(onlyOnCallback);
+        }
+        return requestJson('POST', `/api/cloud/v1/sessions/${encodeURIComponent(cleanId)}/promote`, body);
+    }
+
+    async function listSessions(filters = {}) {
+        const effectiveTenantId = resolveQueryTenantId(filters?.tenantId);
+        const queryInput = {
+            ...(filters && typeof filters === 'object' ? filters : {}),
+            tenantId: effectiveTenantId
+        };
+        const qs = encodeFilterQuery(queryInput, [
+            'tenantId',
+            'subjectId',
+            'operatorId',
+            'status',
+            'sessionMode',
+            'callbackCaptured',
+            'promoted',
+            'from',
+            'to',
+            'limit',
+            'offset'
+        ]);
+        return requestJson('GET', `/api/cloud/v1/sessions${qs}`);
+    }
+
+    async function listEnvironments(filters = {}) {
+        const effectiveTenantId = resolveQueryTenantId(filters?.tenantId);
+        const queryInput = {
+            ...(filters && typeof filters === 'object' ? filters : {}),
+            tenantId: effectiveTenantId
+        };
+        const qs = encodeFilterQuery(queryInput, [
+            'tenantId',
+            'subjectId',
+            'search',
+            'includeDeleted',
+            'limit',
+            'offset'
+        ]);
+        return requestJson('GET', `/api/cloud/v1/environments${qs}`);
+    }
+
+    async function getEnvironment(subjectId, opts = {}) {
+        const cleanSubjectId = String(subjectId || '').trim();
+        if (!cleanSubjectId) {
+            throw new CloudBrowserSdkError('subjectId is required', { code: 'invalid_subject_id' });
+        }
+        const effectiveTenantId = resolveQueryTenantId(opts?.tenantId);
+        const qs = encodeFilterQuery({ tenantId: effectiveTenantId }, ['tenantId']);
+        return requestJson('GET', `/api/cloud/v1/environments/${encodeURIComponent(cleanSubjectId)}${qs}`);
+    }
+
+    async function deleteEnvironment(subjectId, opts = {}) {
+        const cleanSubjectId = String(subjectId || '').trim();
+        if (!cleanSubjectId) {
+            throw new CloudBrowserSdkError('subjectId is required', { code: 'invalid_subject_id' });
+        }
+        const effectiveTenantId = resolveQueryTenantId(opts?.tenantId);
+        const qs = encodeFilterQuery({ tenantId: effectiveTenantId }, ['tenantId']);
+        return requestJson('DELETE', `/api/cloud/v1/environments/${encodeURIComponent(cleanSubjectId)}${qs}`);
+    }
+
+    async function getStats(filters = {}) {
+        const effectiveTenantId = resolveQueryTenantId(filters?.tenantId);
+        const queryInput = {
+            ...(filters && typeof filters === 'object' ? filters : {}),
+            tenantId: effectiveTenantId
+        };
+        const qs = encodeFilterQuery(queryInput, ['tenantId', 'operatorId', 'from', 'to']);
+        return requestJson('GET', `/api/cloud/v1/stats${qs}`);
     }
 
     return {
@@ -480,6 +653,12 @@ export function createCloudBrowserClient({
         refreshTicket,
         getSession,
         stopSession,
+        promoteSession,
+        listSessions,
+        listEnvironments,
+        getEnvironment,
+        deleteEnvironment,
+        getStats,
         buildViewerUrl: (launchTicket, opts = {}) => buildViewerUrl(cleanBase, launchTicket, opts)
     };
 }
