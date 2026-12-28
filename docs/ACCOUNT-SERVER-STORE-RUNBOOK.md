@@ -8,6 +8,10 @@
 
 ---
 
+## 本次中转机迁移范围
+
+生产网关、独立更新监听和存储继续归 TP5，原端口 8443、8444 保持不变。旧机 `vpn1` 上的目录或客户端中的 9443、9444 兼容预设不能证明服务仍在运行。迁往 `vpn1-1` 前先核对旧机单元、实际监听与转发、独有数据和接入方。仅对确认仍使用旧机的入口安排切换，按新端点独立核验证书和更新通路。不得复用另一主机的信任配置，也不要改动现有 TP5 客户端。旧地址仅用于历史核对与回退。异地备份见第 8.1 节。
+
 ## 目录
 
 1. [在 `tp5` 安装独立 PostgreSQL 实例（不触碰现有容器）](#1-在-tp5-安装独立-postgresql-实例不触碰现有容器)
@@ -270,21 +274,20 @@ node ops/scripts/export-from-server.mjs \
 
 ## 8. 日常三分离备份与季度恢复演练
 
-### 8.1 配置每日三分离备份（在 `tp5` 上运行）
+### 8.1 在 TP5 核对每日备份和可选异地副本
 
-`ops/scripts/vault-ops/backup-vault.sh` 严格保证：
-- 仅备份 `pg_dump`（`--format=custom --no-owner`）与不可变加密 Blobs；
-- **硬拦截**任何包含 `master.key` / `*.key` 的路径进入备份目录或异地推送目标；
-- 本地仅保留 7 天，通过 `CAMOUFOX_VAULT_OFFSITE_RSYNC` 或 `CAMOUFOX_VAULT_OFFSITE_RCLONE` 推送至 `vpn1` 或加密对象存储。
+TP5 继续承载生产数据库、云网关和备份调度。管理轻量机 `vpn1-1` 是本次 SSH 异地副本的目标，`vpn1` 标识历史目标和回退路径。第 10.7 节记录的是交接当时的情况。先核对实际调度和最近的成功回执，不能依据示例判定已启用异地备份。原先只做本地备份或使用加密对象存储的环境，保持原方案，另行确认是否启用 SSH 异地副本。
+
+`ops/scripts/vault-ops/backup-vault.sh` 备份 PostgreSQL 自定义格式转储与不可变加密文件。主加密密钥须与两者分离，禁止进入备份目录或异地副本。仅在 TP5 的实际备份运行身份下登记目标别名，核验主机指纹和目标目录权限。以下预演只检查本地路径与分离规则，不能证明远端可写。
 
 ```bash
-# 先干跑确认路径隔离
-sudo bash ops/scripts/vault-ops/backup-vault.sh --dry-run
-
-# 生产执行（可写入 root cron 或 systemd timer 每日凌晨跑一次）
-sudo CAMOUFOX_VAULT_OFFSITE_RSYNC="vpn1:/var/backups/camoufox-account-vault" \
-  bash ops/scripts/vault-ops/backup-vault.sh --confirm-tp5-prod
+BACKUP_HOST=vpn1-1
+BACKUP_TARGET="${BACKUP_HOST}:/var/backups/camoufox-account-vault"
+sudo CAMOUFOX_VAULT_OFFSITE_RSYNC="$BACKUP_TARGET" \
+  bash ops/scripts/vault-ops/backup-vault.sh --dry-run
 ```
+
+仅在确认原任务需要迁移且新目标验收通过后，把上述 `CAMOUFOX_VAULT_OFFSITE_RSYNC` 值交给原有的受管任务。实际备份继续使用 `--confirm-tp5-prod`。保留旧副本，核对转储和加密文件清单并按下一节做隔离恢复演练。失败时恢复原调度目标，核实新的备份回执。不得借迁移在中转机创建第二个可写生产库。
 
 ### 8.2 季度全链路恢复演练（完全隔离，不碰生产）
 

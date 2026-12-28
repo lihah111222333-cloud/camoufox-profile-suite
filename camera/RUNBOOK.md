@@ -4,15 +4,15 @@
 
 ## 拓扑
 
-```
-                   ┌── 直连 LAN ────────────── 192.168.3.11:8089 ──┐
-Mac (192.168.3.198)┤                                              ├─ f9b3 (GB10) serve.py  :8089
-                   ├── 本机 netd zstd-ad ──── 127.0.0.1:29190 ─────┤   （systemd --user 自愈）
-                   └── 公网 tp5 ────────────── 156.240.236.16:29190┘
-                                              └ vpn1:19090 ← f9b3 反向隧道
+本次仅调整公网回退链的中转机。管理轻量机的 SSH 别名为 `vpn1-1`，旧机 `vpn1` 保留作历史核对和回退。下图为目标路径，是否已切换要核实两端的服务和回环监听。TP4 上的源服务、TP5 对外入口与 Mac 上的本地映射保持原职责。
+
+```text
+局域网直连    Mac  →  TP4 Rank 1 的源服务 TCP 8089
+本机 netd     Mac 回环 TCP 29190  →  同一源服务
+公网备用      TP5 TCP 29190  →  vpn1-1 回环 TCP 19090  ←  TP4 Rank 1 反向连接
 ```
 
-三条路都指向 f9b3 上同一个服务，随便选；实测吞吐差 4 倍，所以：
+这些路径使用同一源服务。以下为原路径的历史测量，不能用来判定新中转机的性能或可用性。
 
 | 路径 | 帧率 | 带宽 | 适用 |
 |---|---|---|---|
@@ -37,22 +37,28 @@ netd 那条 4.5 Mbps 是 tp4 pipe 的硬上限（4 条并发合计反而更低�
 `serve.py` 的 `/swap` 现在是 `X-Mode: passthrough`（原样回传）；inswapper 权重落到
 `~/facecam/models/inswapper_128.onnx` 后自动切 `onnx`，接口契约不变。
 
-## 启停
+## 运行状态与启停
+
+在受管终端按别名分别检查。仅确认状态时不重启 TP4 源服务、TP5 跳点或本机 netd。
 
 ```bash
-# f9b3（GB10，局域网最优节点，load 0.88）
-ssh -o ControlMaster=no -o ControlPath=none spark-f9b3
-systemctl --user status|restart|stop facecam      # Restart=always + Linger=yes，掉线自动拉起
-journalctl --user -u facecam -n 50 --no-pager
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes spark-f9b3 'systemctl --user is-active facecam.service'
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes tp5 'systemctl is-active facecam-hop.service'
+RELAY_HOST=vpn1-1
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "$RELAY_HOST" \
+  'ss -H -lnt "sport = :19090"'
 
-# tp5（公网回退跳点）
-ssh tp5
-systemctl status|restart facecam-hop              # 0.0.0.0:29190 → vpn1:19090
-
-# 本机 netd 映射（zstd-ad 通道）
-#   ~/.tp4-netd/etc/netd-mac.ini 的 tcp_map 里加了 127.0.0.1:29190->192.168.3.11:8089
-launchctl kickstart -k gui/$(id -u)/com.tp4.netd-v4-pipe
+# Mac 本机只查已登记的 netd 服务
+launchctl print "gui/$(id -u)/com.tp4.netd-v4-pipe" >/dev/null
 ```
+
+启停仍由各自的服务管理器负责。TP4 使用用户级 `facecam.service`，TP5 使用系统级 `facecam-hop.service`。本机映射见 [netd 配置记录](configs/README.md)。变更前保存原配置与状态，避免同时重启多条路径。
+
+### 公网备用链的迁移与回退
+
+先确认 TP5 的 `facecam-hop.service` 与 TP4 的反向发送单元仍在使用这条链。单独出现目录、旧配置或端口不能证明通路可用。两端都要登记目标别名并独立核验 SSH 主机指纹。不得沿用[历史配置](configs/README.md)中跳过主机校验的选项。
+
+保留原链和 TP5 的来源限制，独立验证新链。中转机只允许回环监听 TCP 19090。验收时核对监听归属和健康接口，避免读取真实影像。通过后才切换 TP5 的中转目标，保留原 TCP 29190 入口。若失败，先恢复已验证的旧发送链和 TP5 原目标，核实可用后再停新链。
 
 ## 指纹浏览器摄像头注入（不用 OBS）
 
