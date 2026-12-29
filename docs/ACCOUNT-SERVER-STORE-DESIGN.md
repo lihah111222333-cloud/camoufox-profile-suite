@@ -64,7 +64,7 @@
 
 > **关键发现 `[已确认]`**：剔除 `traffic/` 后，这 10 个账号全部核心设备指纹与登录态合计不到 **300 KB**（Zstd 压缩后约 **60–90 KB**）。跨机拉取单个账号的有效载荷仅 ~5–15 KB，网络延迟可控制在毫秒级。
 
-### 2.3 服务端（`tp5` 与 `vpn1`）现状盘点
+### 2.3 服务端（`tp5`）现状盘点
 
 - **`tp5`（`156.240.236.16:8443`）`[已确认]`**：
   - 硬件：192 核 CPU、1.0 TiB 内存（当前空闲 942 GiB）、根分区 465 GB（可用 **377 GB**）。
@@ -78,9 +78,6 @@
     - `localLeases` 与 `profileSyncRevisions` 均为 **纯内存 `Map`**（TTL 5 分钟），网关重启即全部丢失；
     - `/api/sync/pull-profile` 与 `/api/sync/push-profile` 强耦合于 `camoufox-studio-backend` 的 `desktop-state.json` 环境模型，且未对落盘数据做应用层加密；
     - `auth-db.mjs` 仅有面向人类登录的 `users`/`sessions`，无「按机器签发、带最小 Scope 权限」的长期服务令牌机制。
-- **`vpn1`（`156.238.245.223:9443`）`[未验证]`**：
-  - 源码 `fingerprint/desktop/scripts/build-editions.mjs:52-58` 确认存在 `vpn1` 节点预设，但本机缺少 `~/.ssh/vps-three-exits.conf`，未能只读核查其 CPU/内存/磁盘/服务状态。已知 `phone-edge` 主通道部署在 `tp5`。
-
 ---
 
 ## 3. 总体架构
@@ -111,7 +108,7 @@ flowchart LR
         PhoneEdge["phone-edge :18081\n隧道/SIM 代理出口"]
     end
 
-    subgraph Offsite["异地冷备（vpn1 或 S3/R2）"]
+    subgraph Offsite["异地冷备（专机或 S3/R2）"]
         Backup["每日加密 DB 备份 + Blob 增量\n（不含 KEK）"]
     end
 
@@ -501,7 +498,7 @@ sequenceDiagram
 
 1. **数据库备份**：
    - PostgreSQL：每日定时 `pg_dump --format=custom --no-owner`（或每小时增量 WAL 归档）；若选独立 SQLite 则使用在线一致快照 `sqlite3 ... ".backup"`（严禁直接 `cp` 正在写入的 WAL 文件）；
-   - 备份文件本地仅留 7 天（`0600`），同步用 `restic` 或 `rclone` 加密推往异地节点（`vpn1` 或 S3/R2），保留 **7 日 + 4 周 + 6 月**。
+   - 备份文件本地仅留 7 天（`0600`），同步用 `restic` 或 `rclone` 加密推往异地节点（`vpn1-1` 或 S3/R2），保留 **7 日 + 4 周 + 6 月**。
 2. **加密 Blob 备份**：
    - 因为 `/var/lib/camoufox-account-vault/blobs/` 内部文件天生按 `sha256` 内容寻址、不可变且已用 DEK 加密，直接增量同步到异地即可（增量体积极小，每次只传新增快照）。
 3. **KEK 密钥备份（物理隔离）**：
@@ -561,9 +558,7 @@ sequenceDiagram
 
 在进入 Phase 0 编码实施前，请对以下 **5 项关键决策**拍板：
 
-1. **托管服务器：放 `tp5` 还是 `vpn1`？**
-   - **选项 A（推荐）：放 `tp5`（`156.240.236.16:8443`）独立隔离目录 + 异地备份到 `vpn1`/对象存储**。理由：`tp5` 已实测有 192 核 / 1 TiB 内存 / 377 GB 空余磁盘，且 `camoufox-cloud-gateway`、`knockd`、`phone-edge` 全都在 `tp5`，所有终端只需维护一条敲门和隧道链路；`vpn1` 硬件现状本次未能验证。
-   - **选项 B：放 `vpn1`（`156.238.245.223:9443`）**。理由：物理上与 `tp5` 的编译测试宿主彻底分离，但需先补齐 `vpn1` SSH 配置核验资源，且终端要同时连 `vpn1`（账号库）和 `tp5`（`phone-edge`）。
+1. **托管服务器**　生产网关与存储使用 `tp5`。独立备份目标按[运维手册](ACCOUNT-SERVER-STORE-RUNBOOK.md)核准。
 
 2. **数据库引擎：PostgreSQL 还是独立 SQLite？**
    - **选项 A（推荐）：在选定服务器上部署独立 PostgreSQL（仅监听 `127.0.0.1`/Unix Socket）**。理由：符合仓库现有 `docs/BROWSING-SETTINGS-POSTGRES.md` 规范，原生支持最小权限角色、行级并发锁、`JSONB`、WAL 在线热备与未来多服务扩展，且 `tp5` 内存/磁盘极其充裕。

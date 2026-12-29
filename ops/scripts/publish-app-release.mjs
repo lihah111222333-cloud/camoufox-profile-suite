@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Publish desktop app updates (Admin Edition `admin` and/or Client Edition `client`)
-// to a Camoufox Cloud Gateway (e.g. vpn1 https://156.238.245.223:9443).
+// to the selected Camoufox Cloud Gateway.
 //
 // Supports two package types:
 //   1. `--file <path>`: Upload an existing `.dmg` or `.tar.gz` update package (streaming, low RAM).
@@ -36,7 +36,6 @@ const REPO_ROOT = (!fs.existsSync(path.join(_oneUp, 'package.json')) && fs.exist
 
 const CLOUD_SERVER_PRESETS = Object.freeze({
     tp5: 'https://156.240.236.16:8443',
-    vpn1: 'https://156.238.245.223:9443'
 });
 
 export const ALL_OTA_CLIENT_PLATFORMS = Object.freeze(['macos-arm64', 'macos-x64', 'windows-x64']);
@@ -79,6 +78,9 @@ export function parseArgs(argv) {
         // Universal JS/UI hot-patches (--pack-patch) MUST default to all client platforms so Intel Macs / Windows
         // never get left on stale manifest slots or suffer single-platform SHA-256 drift.
         opts.platform = opts.packPatch ? 'all' : 'macos-arm64';
+    }
+    if (opts.tag === 'vpn1' || String(opts.server || '').includes('156.238.245.223')) {
+        throw new Error('Retired cloud target');
     }
     if (!opts.server && opts.tag && CLOUD_SERVER_PRESETS[opts.tag]) {
         opts.server = CLOUD_SERVER_PRESETS[opts.tag];

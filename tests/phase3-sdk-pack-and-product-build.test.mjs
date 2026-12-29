@@ -342,14 +342,14 @@ test('product-security-gate blocks SDK cross-project leaks, missing exports, G1 
 test('product-build routes all 6 canonical products cleanly under --dry-run and rejects illegal product/platform pairs', () => {
     const parsed = parseProductBuildArgs([
         '--product', 'admin',
-        '--target', 'vpn1',
+        '--target', 'staging',
         '--platform', 'macos',
         '--bump', 'patch',
         '--dry-run',
         '--json'
     ]);
     assert.equal(parsed.product, 'admin');
-    assert.equal(parsed.target, 'vpn1');
+    assert.equal(parsed.target, 'staging');
     assert.equal(parsed.platform, 'macos');
     assert.equal(parsed.bump, 'patch');
     assert.equal(parsed.dryRun, true);
@@ -426,11 +426,13 @@ test('product-build routes all 6 canonical products cleanly under --dry-run and 
     assert.equal(studioCloud.platform, 'cloud');
     assert.deepEqual(studioCloud.steps.map((s) => s.id), ['build-ui', 'publish-cloud-release', 'security-gate']);
 
-    const studioWin = planProductBuild({ product: 'platform-studio', platform: 'windows', target: 'vpn1', repoRoot: REPO_ROOT });
+    assert.throws(() => planProductBuild({ product: 'platform-studio', platform: 'windows',
+        target: 'vpn1', repoRoot: REPO_ROOT }), /Invalid --target/);
+    const studioWin = planProductBuild({ product: 'platform-studio', platform: 'windows', target: 'tp5', repoRoot: REPO_ROOT });
     assert.equal(studioWin.platform, 'windows');
     assert.deepEqual(studioWin.steps.map((s) => s.id), ['build-ui', 'windows-build', 'security-gate']);
     assert.ok(studioWin.steps.every((s) => s.host === 'tp5'));
-    assert.match(studioWin.steps[1].commandLine, /build-windows\.mjs --product platform-studio --tag vpn1/);
+    assert.match(studioWin.steps[1].commandLine, /build-windows\.mjs --product platform-studio --tag tp5/);
 
     // 6. operator-client (via alias 'client') across macos & windows (P0-5: explicit cwd + absolute --config + TAURI_CONFIG + --product)
     const opMac = planProductBuild({ product: 'client', target: 'tp5', repoRoot: REPO_ROOT });

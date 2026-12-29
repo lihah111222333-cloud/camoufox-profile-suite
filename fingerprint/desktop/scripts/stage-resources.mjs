@@ -944,9 +944,8 @@ if (fs.existsSync(desktopCoreDir)) {
 }
 copyDir(path.join(desktopDir, 'dist'), path.join(stageRoot, 'desktop', 'dist'));
 
-// Ship the desktop package manifest. The standalone VPN1 upgrade tool and the
-// patch installer read <suite>/desktop/package.json to determine the installed
-// version; the runtime fallback (suite/package.json) is not enough for them.
+// Ship the desktop package manifest. The patch installer reads <suite>/desktop/package.json to determine the installed
+// version; the runtime fallback (suite/package.json) is not enough.
 fs.copyFileSync(path.join(desktopDir, 'package.json'), path.join(stageRoot, 'desktop', 'package.json'));
 
 // Vendored xfrpc-ios (NexusEdge netd) native engine, nexus-doh & core plugins

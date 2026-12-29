@@ -174,7 +174,8 @@ test('resolveCloudTlsPinForServer heals cross-node vpn1 pin to tp5 pin and prese
     const tp5Url = 'https://156.240.236.16:8443';
     const vpn1Url = 'https://156.238.245.223:9443';
     const tp5Pin = OFFICIAL_CLOUD_GATEWAY_PINS[tp5Url];
-    const vpn1Pin = OFFICIAL_CLOUD_GATEWAY_PINS[vpn1Url];
+    assert.equal(OFFICIAL_CLOUD_GATEWAY_PINS[vpn1Url], undefined);
+    const vpn1Pin = 'CC:'.repeat(31) + 'DD';
     const vpn1Bundled = { serverUrl: vpn1Url, tlsFingerprintSha256: vpn1Pin };
 
     // 1. vpn1 bundle switching to tp5 with stale vpn1 pin or empty pin -> resolves tp5 pin
@@ -238,7 +239,7 @@ test('desktop server.mjs cold-boots cleanly and migrates legacy vpn1 desktop-sta
                 serverUrl: 'https://156.238.245.223:9443',
                 serverUrlUserSet: true,
                 knockToken: '',
-                tlsFingerprintSha256: OFFICIAL_CLOUD_GATEWAY_PINS['https://156.238.245.223:9443']
+                tlsFingerprintSha256: 'CC:'.repeat(31) + 'DD'
             },
             adminGateSession: {
                 username: 'legacy_admin',

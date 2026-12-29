@@ -8,7 +8,7 @@
 #   1. 建工作目录 + venv，装 numpy/opencv（--gpu 时再装 onnxruntime-gpu + cuDNN 并修 libcudnn.so shim）
 #   2. 生成单图微动帧库（若不存在）
 #   3. setsid 拉起 serve.py（只绑 127.0.0.1，外网一律走 SSH 反向隧道）
-#   4. 生成/打印隧道公钥，供 vpn1 侧授权
+#   4. 生成/打印隧道公钥，供 vpn1-1 侧授权
 set -euo pipefail
 
 GPU=0
@@ -87,5 +87,5 @@ echo "[i] health: $(curl -s --max-time 5 "http://127.0.0.1:$PORT/health" || echo
 # ---- 4. 隧道密钥 ----
 KEY="$HOME/.ssh/id_ed25519_vcamtunnel"
 [ -f "$KEY" ] || ssh-keygen -t ed25519 -N "" -C "facecam-tunnel@$(hostname)" -f "$KEY" -q
-echo "[i] 隧道公钥（授权到 vpn1 时用 permitlisten=127.0.0.1:19090）:"
+echo "[i] 隧道公钥（授权到 vpn1-1 时用 permitlisten=127.0.0.1:19090）:"
 cat "$KEY.pub"

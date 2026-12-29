@@ -9,7 +9,7 @@
 // and executes steps sequentially (or prints the exact plan under `--dry-run`).
 //
 // Usage:
-//   node ops/scripts/product-build.mjs --product <id> [--target tp5|vpn1|custom] [--platform cloud|sdk|macos|windows] [--bump patch|minor|major|X.Y.Z] [--out <path>] [--skip-gate] [--dry-run] [--json]
+//   node ops/scripts/product-build.mjs --product <id> [--target tp5|custom] [--platform cloud|sdk|macos|windows] [--bump patch|minor|major|X.Y.Z] [--out <path>] [--skip-gate] [--dry-run] [--json]
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -160,8 +160,8 @@ export function planProductBuild({
     const manifest = loadProductManifest(canonicalId, { repoRoot: resolvedRepo });
 
     const normTarget = String(target || 'tp5').trim();
-    if (!VALID_TARGET_RE.test(normTarget)) {
-        throw new Error(`Invalid --target "${target}". Expected tp5, vpn1, custom, or an alphanumeric target tag.`);
+    if (normTarget.toLowerCase() === 'vpn1' || !VALID_TARGET_RE.test(normTarget)) {
+        throw new Error(`Invalid --target "${target}". Expected tp5, custom, or an alphanumeric target tag.`);
     }
 
     if (bump && !VALID_BUMP_RE.test(bump)) {
@@ -505,7 +505,7 @@ if (isMain) {
         const opts = parseProductBuildArgs(process.argv.slice(2));
         if (opts.help || !opts.product) {
             console.log(`Usage:
-  node ops/scripts/product-build.mjs --product <id> [--target tp5|vpn1|custom] [--platform cloud|sdk|macos|windows] [--bump patch|minor|major|X.Y.Z] [--out <path>] [--skip-gate] [--dry-run] [--json]
+  node ops/scripts/product-build.mjs --product <id> [--target tp5|custom] [--platform cloud|sdk|macos|windows] [--bump patch|minor|major|X.Y.Z] [--out <path>] [--skip-gate] [--dry-run] [--json]
 `);
             process.exit(opts.help ? 0 : 1);
         }

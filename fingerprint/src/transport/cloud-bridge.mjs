@@ -63,9 +63,14 @@ export const DEFAULT_CLOUD_CONFIG = Object.freeze({
 export const OFFICIAL_CLOUD_GATEWAY_PINS = Object.freeze({
     'https://156.240.236.16:8443': 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
     'https://156.240.236.16:8444': 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
-    'https://156.238.245.223:9443': '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD',
-    'https://156.238.245.223:9444': '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD'
 });
+
+// Deny the former server even when an older installation still has a saved URL.
+export function assertCurrentCloudHost(host) {
+    if (String(host || '').trim().replace(/\.$/, '') === '156.238.245.223') {
+        throw Object.assign(new Error('Cloud endpoint retired'), {code: 'retired_endpoint'});
+    }
+}
 
 export function normalizeFingerprint(fp) {
     return String(fp || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
@@ -139,15 +144,6 @@ export function decodeKnockToken(rawToken) {
     }
 }
 
-export function selectVpn1Token(saved, bundled) {
-    for (const cfg of [saved, bundled]) {
-        const parsed = decodeKnockToken(cfg?.knockToken);
-        if (parsed?.host === '156.238.245.223' && parsed.url === 'https://156.238.245.223:9443' &&
-            parsed.ports.join(',') !== '43545,53182,49151') return cfg.knockToken;
-    }
-    return '';
-}
-
 export function normalizeCloudConfig(raw = {}) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const explicitServerUrlRaw = typeof src.serverUrl === 'string' ? src.serverUrl.trim() : '';
@@ -160,7 +156,7 @@ export function normalizeCloudConfig(raw = {}) {
     }
     const finalServerUrl = serverUrl || DEFAULT_CLOUD_CONFIG.serverUrl;
     const isSameAsDefault = finalServerUrl.toLowerCase() === DEFAULT_CLOUD_CONFIG.serverUrl.toLowerCase();
-    // Never silently bind tp5's bundled knock token or TLS pin onto a different custom host (e.g. vpn1)
+    // Never silently bind tp5's bundled knock token or TLS pin onto a different custom host
     if (!isSameAsDefault && !hasExplicitToken) {
         token = '';
         parsedToken = null;
@@ -168,20 +164,13 @@ export function normalizeCloudConfig(raw = {}) {
     const tlsFingerprintSha256 = src.tlsFingerprintSha256 !== undefined
         ? String(src.tlsFingerprintSha256).trim()
         : (isSameAsDefault ? DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256 : '');
-    // Only migrate the retired VPN1 sequence when the installed bundle pins the same endpoint.
-    const replacement = isSameAsDefault && finalServerUrl === 'https://156.238.245.223:9443'
-        && parsedToken?.url === finalServerUrl && parsedToken.host === '156.238.245.223'
-        && parsedToken.ports.join(',') === '43545,53182,49151'
-        && normalizeFingerprint(tlsFingerprintSha256).length === 64
-        && normalizeFingerprint(tlsFingerprintSha256) === normalizeFingerprint(DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256)
-        && selectVpn1Token(null, DEFAULT_CLOUD_CONFIG);
     return {
         serverUrl: finalServerUrl,
         serverUrlUserSet: Boolean(src.serverUrlUserSet),
-        knockToken: replacement || token,
+        knockToken: token,
         tlsFingerprintSha256,
         lastUsername: String(src.lastUsername || '').trim(),
-        lastKnockedAt: replacement ? null : src.lastKnockedAt || null
+        lastKnockedAt: src.lastKnockedAt || null
     };
 }
 
@@ -303,6 +292,7 @@ export async function sendCloudKnockSequence({
     protocol = 'auto',
     tcpTimeoutMs = 3500
 }) {
+    assertCurrentCloudHost(host);
     if (!host || !secret || !Array.isArray(ports) || ports.length !== 3) {
         throw new Error('敲门配置不完整：需要 host、3 个有序端口与 secret（或粘贴完整 Knock Token）。');
     }
@@ -367,6 +357,7 @@ export function checkCloudPeerCertificate(cert, expectedFingerprintSha256) {
 }
 
 export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256, { timeoutMs = 0, requirePin = false } = {}) {
+    assertCurrentCloudHost(hostname);
     const pinnedFp = normalizeFingerprint(expectedFingerprintSha256);
     if ((requirePin || pinnedFp) && !/^[0-9a-fA-F]{64}$/.test(pinnedFp)) {
         const err = new Error('无效的 TLS 证书 SHA-256 指纹（必须是 64 位十六进制字符）');
@@ -463,6 +454,7 @@ export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256
 
 export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', timeoutMs = 12_000 } = {}) {
     const parsed = new URL(serverUrl);
+    assertCurrentCloudHost(parsed.hostname);
     const isHttps = parsed.protocol === 'https:';
     const mod = isHttps ? https : http;
     const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
@@ -679,6 +671,7 @@ export async function requestCloudGatewayBinary(
     } = {}
 ) {
     const parsed = new URL(serverUrl);
+    assertCurrentCloudHost(parsed.hostname);
     const isHttps = parsed.protocol === 'https:';
     const mod = isHttps ? https : http;
     const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
@@ -924,6 +917,7 @@ export async function streamCloudGatewayRequest(
     } = {}
 ) {
     const parsed = new URL(serverUrl);
+    assertCurrentCloudHost(parsed.hostname);
     const isHttps = parsed.protocol === 'https:';
     const mod = isHttps ? https : http;
     const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
@@ -1293,6 +1287,7 @@ export function proxyCloudHttpRequest(
     let parsedTarget;
     try {
         parsedTarget = new URL(serverUrl);
+        assertCurrentCloudHost(parsedTarget.hostname);
     } catch {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: '无效的云服务器地址' }));
@@ -1433,6 +1428,7 @@ export function proxyCloudWebSocketUpgrade(req, clientSocket, head, { serverUrl,
     let parsedTarget;
     try {
         parsedTarget = new URL(serverUrl);
+        assertCurrentCloudHost(parsedTarget.hostname);
     } catch {
         clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
         clientSocket.destroy();

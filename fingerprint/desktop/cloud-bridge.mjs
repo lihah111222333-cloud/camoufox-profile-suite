@@ -66,7 +66,7 @@ export const {
     normalizeFingerprint,
     resolveCloudTlsPinForServer,
     decodeKnockToken,
-    selectVpn1Token,
+    assertCurrentCloudHost,
     normalizeCloudConfig,
     buildKnockPacket,
     sendCloudKnockSequence,

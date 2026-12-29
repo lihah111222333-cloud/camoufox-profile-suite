@@ -11,8 +11,6 @@ import { LocalBrowsing } from "../LocalBrowsing";
 const OFFICIAL_GATEWAY_PINS: Record<string, string> = {
   "https://156.240.236.16:8443":
     "F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57",
-  "https://156.238.245.223:9443":
-    "9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD",
 };
 
 function normalizeHexFp(fp: string): string {

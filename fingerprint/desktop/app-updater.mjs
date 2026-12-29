@@ -26,7 +26,7 @@ import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
-    OFFICIAL_CLOUD_GATEWAY_PINS,
+    assertCurrentCloudHost,
     checkCloudPeerCertificate,
     createPinnedHttpsAgent,
     decodeKnockToken,
@@ -119,6 +119,7 @@ export function locateEnclosingAppBundle(startDir) {
 }
 
 function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method = 'GET', timeoutMs = 15_000, headers = {} } = {}) {
+    assertCurrentCloudHost(parsedUrl.hostname);
     const isHttps = parsedUrl.protocol === 'https:';
     const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
     const opts = {
@@ -140,8 +141,7 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
     if (isHttps) {
         opts.rejectUnauthorized = false;
         // Always route HTTPS through createPinnedHttpsAgent: when pinnedFp is set it enforces
-        // strict SHA-256 certificate pinning; when empty (e.g. custom self-signed gateway such as
-        // vpn1 without an explicit pin) it still allows self-signed cloud gateway certs cleanly.
+        // strict SHA-256 certificate pinning.
         opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp, { timeoutMs });
     } else {
         opts.agent = new http.Agent({ keepAlive: false });
@@ -164,8 +164,16 @@ function buildAuthHeaders(auth = {}) {
 
 export function deriveKnockFreeUpdateServerUrl(serverUrl, explicitUpdateUrl = '') {
     const explicit = String(explicitUpdateUrl || process.env.CAMOUFOX_CLOUD_UPDATE_URL || '').trim().replace(/\/+$/, '');
-    if (explicit) return explicit;
     const trimmed = String(serverUrl || '').trim().replace(/\/+$/, '');
+    if (trimmed) {
+        let origin;
+        try { origin = new URL(trimmed); } catch { return ''; }
+        assertCurrentCloudHost(origin.hostname);
+    }
+    if (explicit) {
+        assertCurrentCloudHost(new URL(explicit).hostname);
+        return explicit;
+    }
     if (!trimmed) return '';
     try {
         const parsed = new URL(trimmed);
@@ -267,12 +275,6 @@ export async function authenticateCloudUpdateCredentials(
     const candidateSpecs = [];
     if (knockFreeBase && knockFreeBase !== cleanServer) {
         candidateSpecs.push({ baseUrl: knockFreeBase, pin: tlsFingerprintSha256 });
-        if (cleanServer.includes('156.238.245.223')) {
-            candidateSpecs.push({
-                baseUrl: 'https://156.240.236.16:8444',
-                pin: OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8444'] || OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8443'] || ''
-            });
-        }
     } else {
         candidateSpecs.push({ baseUrl: cleanServer, pin: tlsFingerprintSha256 });
     }
@@ -1644,12 +1646,6 @@ export function createDesktopAppUpdater({
         // 1) Always use the knock-free authenticated update listener (:8444 / :9444) without port knocking!
         if (knockFreeBaseUrl && knockFreeBaseUrl !== serverUrl) {
             const kfCandidates = [{ baseUrl: knockFreeBaseUrl, pin: cfg.tlsFingerprintSha256 }];
-            if (serverUrl.includes('156.238.245.223')) {
-                kfCandidates.push({
-                    baseUrl: 'https://156.240.236.16:8444',
-                    pin: OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8444'] || OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8443'] || ''
-                });
-            }
             for (const cand of kfCandidates) {
                 try {
                     const kfResp = await fetchCloudJson(

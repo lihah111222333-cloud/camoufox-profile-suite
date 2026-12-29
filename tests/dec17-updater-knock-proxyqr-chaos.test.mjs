@@ -123,10 +123,6 @@ import {
     sendKnockSequence
 } from '../ops/scripts/knock-client.mjs';
 import { stageCameraInjectModules } from '../ops/scripts/publish-app-release.mjs';
-import {
-    run as runVpn1Upgrade,
-    statePath as resolveVpn1StatePath
-} from '../fingerprint/desktop/scripts/vpn1-upgrade.mjs';
 import { purgeLegacyBundledAppExtensions } from '../fingerprint/desktop/scripts/stage-resources.mjs';
 import {
     createDesktopAppUpdater,
@@ -138,7 +134,6 @@ import {
     extractCookiePairFromCookieHeader,
     normalizeFingerprint,
     requestCloudGatewayJson,
-    selectVpn1Token,
     sendCloudKnockSequence
 } from '../fingerprint/desktop/cloud-bridge.mjs';
 import {
@@ -1290,136 +1285,9 @@ test('Chaos 3 [gateway+server ba5ae2b, 508a82a]: Studio member self-update storm
 });
 
 // ===========================================================================
-// Subtest 4: vpn1-upgrade.mjs, cloud-bridge.mjs & stage-resources.mjs migration chaos (10cc309, c053ca4, af74056)
-// ===========================================================================
-test('Chaos 4 [vpn1-upgrade+stage-resources 10cc309, c053ca4, af74056]: dual-dir state resolution, retired token migration, corrupt manifest/patch rejection & staged package.json parity', async () => {
-    const rng = createPrng(INITIAL_SEED_U32 ^ 0x40404040);
-    const tmpDir = makeSubTmpDir('vpn1-migration-chaos');
-
-    // 1) Non-darwin / invalid edition guard on vpn1-upgrade.mjs run()
-    await assert.rejects(() => runVpn1Upgrade('invalid-edition'), /请选择 macOS 管理端或用户端/);
-    if (process.platform !== 'darwin') {
-        await assert.rejects(() => runVpn1Upgrade('admin'), /请选择 macOS 管理端或用户端/);
-        await assert.rejects(() => runVpn1Upgrade('client'), /请选择 macOS 管理端或用户端/);
-    }
-
-    // 2) 80 seeded randomized directory layouts for statePath(admin, root)
-    // Proves Studio vs local-engine Cloud Client vs pure-cloud legacy Client never cross editions!
-    for (let i = 0; i < 80; i++) {
-        const root = path.join(tmpDir, `state-layout-${i}`);
-        const studioDir = path.join(root, 'gmail-account-creator');
-        const clientDir = path.join(root, 'camoufox-cloud-client');
-        const hasStudioDesktop = rng.bool();
-        const hasClientDesktop = rng.bool();
-        const hasClientCloudOnly = rng.bool();
-
-        if (hasStudioDesktop) {
-            fs.mkdirSync(studioDir, { recursive: true });
-            fs.writeFileSync(path.join(studioDir, 'desktop-state.json'), '{"edition":"admin"}');
-        }
-        if (hasClientDesktop || hasClientCloudOnly) {
-            fs.mkdirSync(clientDir, { recursive: true });
-            if (hasClientDesktop) {
-                fs.writeFileSync(path.join(clientDir, 'desktop-state.json'), '{"edition":"client-local"}');
-            }
-            if (hasClientCloudOnly) {
-                fs.writeFileSync(path.join(clientDir, 'cloud-client-state.json'), '{"edition":"client-pure-cloud"}');
-            }
-        }
-
-        const resolvedAdmin = resolveVpn1StatePath(true, root);
-        assert.equal(resolvedAdmin, path.join(studioDir, 'desktop-state.json'));
-
-        const resolvedClient = resolveVpn1StatePath(false, root);
-        const expectedClient = hasClientDesktop
-            ? path.join(clientDir, 'desktop-state.json')
-            : path.join(clientDir, 'cloud-client-state.json');
-        assert.equal(resolvedClient, expectedClient);
-    }
-
-    // 3) Randomized VPN1 token selection & isolated cloud-bridge normalizeCloudConfig migration matrix
-    const VPN1_HOST = '156.238.245.223';
-    const VPN1_URL = 'https://156.238.245.223:9443';
-    const RETIRED_PORTS = [43545, 53182, 49151];
-    const mkToken = ({ host = VPN1_HOST, url = VPN1_URL, ports = [45101, 45102, 45103], secret = rng.hex(32) } = {}) =>
-        Buffer.from(JSON.stringify({ host, url, ports, secret }), 'utf8').toString('base64url');
-
-    for (let i = 0; i < 60; i++) {
-        const activePortsA = [rng.int(31000, 39999), rng.int(40000, 48999), rng.int(50000, 59999)];
-        const activePortsB = [rng.int(31000, 39999), rng.int(40000, 48999), rng.int(50000, 59999)];
-        const tokActiveA = mkToken({ ports: activePortsA });
-        const tokActiveB = mkToken({ ports: activePortsB });
-        const tokRetired = mkToken({ ports: RETIRED_PORTS });
-        const tokWrongHost = mkToken({ host: '156.240.236.16', url: 'https://156.240.236.16:8443', ports: activePortsA });
-        const tokWrongPortUrl = mkToken({ host: VPN1_HOST, url: 'https://156.238.245.223:8443', ports: activePortsA });
-        const tokCorrupt = rng.pick(['', '!!!not-base64!!!', Buffer.from('{broken-json', 'utf8').toString('base64url')]);
-
-        assert.equal(selectVpn1Token({ knockToken: tokRetired }, { knockToken: tokActiveB }), tokActiveB);
-        assert.equal(selectVpn1Token({ knockToken: tokActiveA }, { knockToken: tokActiveB }), tokActiveA);
-        assert.equal(selectVpn1Token({ knockToken: tokWrongHost }, { knockToken: tokRetired }), '');
-        assert.equal(selectVpn1Token({ knockToken: tokWrongPortUrl }, { knockToken: tokCorrupt }), '');
-    }
-
-    // Test isolated cloud-bridge.mjs instances with randomized cloud-defaults.json bundles
-    const bridgeSrc = path.join(DESKTOP_ROOT, 'cloud-bridge.mjs');
-    for (let b = 0; b < 8; b++) {
-        const bundleDir = path.join(tmpDir, `bridge-bundle-${b}`);
-        fs.mkdirSync(bundleDir, { recursive: true });
-        fs.copyFileSync(bridgeSrc, path.join(bundleDir, 'cloud-bridge.mjs'));
-
-        const pinHex = rng.hex(32);
-        const colonPin = pinHex.match(/.{2}/g).join(':').toUpperCase();
-        const freshPorts = [33000 + b * 3, 33001 + b * 3, 33002 + b * 3];
-        const bundledToken = mkToken({ ports: freshPorts });
-        const isVpn1Bundle = b % 2 === 0;
-        const bundleDefaults = isVpn1Bundle
-            ? { serverUrl: VPN1_URL, tlsFingerprintSha256: colonPin, knockToken: bundledToken }
-            : { serverUrl: 'https://156.240.236.16:8443', tlsFingerprintSha256: colonPin, knockToken: mkToken({ host: '156.240.236.16', url: 'https://156.240.236.16:8443', ports: freshPorts }) };
-        fs.writeFileSync(path.join(bundleDir, 'cloud-defaults.json'), JSON.stringify(bundleDefaults));
-
-        const mod = await import(`${pathToFileURL(path.join(bundleDir, 'cloud-bridge.mjs')).href}?b=${b}`);
-        const retiredTok = mkToken({ ports: RETIRED_PORTS });
-        const customVpn1Tok = mkToken({ ports: [49001, 49002, 49003] });
-
-        if (isVpn1Bundle) {
-            // Matching VPN1 server + matching TLS pin (even lowercase uncolonized!) + retired ports -> migrates & resets lastKnockedAt
-            const migrated = mod.normalizeCloudConfig({
-                serverUrl: `${VPN1_URL}///`,
-                tlsFingerprintSha256: pinHex.toLowerCase(),
-                knockToken: retiredTok,
-                lastKnockedAt: 1700000000000
-            });
-            assert.equal(migrated.knockToken, bundledToken);
-            assert.equal(migrated.lastKnockedAt, null);
-
-            // Custom active VPN1 token -> preserved untouched
-            const keptCustom = mod.normalizeCloudConfig({
-                serverUrl: VPN1_URL,
-                tlsFingerprintSha256: colonPin,
-                knockToken: customVpn1Tok,
-                lastKnockedAt: 123456
-            });
-            assert.equal(keptCustom.knockToken, customVpn1Tok);
-            assert.equal(keptCustom.lastKnockedAt, 123456);
-
-            // Mismatched TLS fingerprint -> refuses automatic token swap
-            const mismatchPin = mod.normalizeCloudConfig({
-                serverUrl: VPN1_URL,
-                tlsFingerprintSha256: rng.hex(32),
-                knockToken: retiredTok,
-                lastKnockedAt: 999
-            });
-            assert.equal(mismatchPin.knockToken, retiredTok);
-            assert.equal(mismatchPin.lastKnockedAt, 999);
-        } else {
-            // Non-VPN1 bundle (e.g. tp5) switching to custom serverUrl without explicit knockToken must NOT leak tp5's bundled token/pin!
-            const switchedHost = mod.normalizeCloudConfig({ serverUrl: VPN1_URL });
-            assert.equal(switchedHost.knockToken, '');
-            assert.equal(switchedHost.tlsFingerprintSha256, '');
-        }
-    }
-
-    // 4) Staged desktop/package.json contract (af74056) & purgeLegacyBundledAppExtensions + validateAndApplyAppPatch fault chaos
+// Subtest 4 retains the active resource and patch installer checks.
+test('Chaos 4: staged desktop manifest, cache cleanup and corrupt update handling', async () => {
+    const tmpDir = makeSubTmpDir('staged-resources');
     const stageResourcesSrc = fs.readFileSync(path.join(DESKTOP_ROOT, 'scripts', 'stage-resources.mjs'), 'utf8');
     assert.match(
         stageResourcesSrc,

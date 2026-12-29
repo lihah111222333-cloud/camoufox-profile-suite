@@ -993,7 +993,8 @@ test('regression: client applyAppHotPatch rejects patch with missing static rela
 
 test('knock-free updateServer authenticates valid credentials without port knocking, isolates non-release routes, and blocks wrong passwords', async () => {
     assert.equal(deriveKnockFreeUpdateServerUrl('https://156.240.236.16:8443'), 'https://156.240.236.16:8444');
-    assert.equal(deriveKnockFreeUpdateServerUrl('https://156.238.245.223:9443'), 'https://156.238.245.223:9444');
+    assert.throws(() => deriveKnockFreeUpdateServerUrl('https://156.238.245.223:9443'), { code: 'retired_endpoint' });
+    assert.equal(deriveKnockFreeUpdateServerUrl('https://custom.example:9443'), 'https://custom.example:9444');
 
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-knockfree-upd-'));
     const serverRoot = path.join(tmpRoot, 'server');

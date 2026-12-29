@@ -1,23 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { selectVpn1Token as selectToken } from '../fingerprint/desktop/cloud-bridge.mjs';
-import { createDesktopAppUpdater } from '../fingerprint/desktop/app-updater.mjs';
+import { OFFICIAL_CLOUD_GATEWAY_PINS, assertCurrentCloudHost, probeCloudHealth } from '../fingerprint/desktop/cloud-bridge.mjs';
+import { createDesktopAppUpdater, deriveKnockFreeUpdateServerUrl } from '../fingerprint/desktop/app-updater.mjs';
 
-test('VPN1: discard retired configuration, keep current custom settings and reject other hosts', () => {
-    function make(ports, host = '156.238.245.223') {
-        return { knockToken: Buffer.from(JSON.stringify({ host, url: 'https://' + host + ':9443', ports, secret: 'test' })).toString('base64url') };
+test('Retired cloud gateway has no trust entry, update target or network probe', async () => {
+    const host = '156.238.245.223';
+    const retired = {code: 'retired_endpoint'};
+    const {reportBootCrash} = await import('../fingerprint/desktop/boot-crash-reporter.mjs');
+    for (const port of [9443, 9444]) {
+        const url = `https://${host}:${port}`;
+        assert.equal(OFFICIAL_CLOUD_GATEWAY_PINS[url], undefined);
+        assert.throws(() => assertCurrentCloudHost(host), retired);
+        assert.throws(() => deriveKnockFreeUpdateServerUrl(url), retired);
+        assert.throws(() => deriveKnockFreeUpdateServerUrl('https://custom.example', url), retired);
+        await assert.rejects(probeCloudHealth(url), retired);
+        const result = await reportBootCrash({crashMessage: 'synthetic', stateDir: '/nonexistent',
+            cloudConfigOverride: {serverUrl: url, knockToken: ''}});
+        assert.deepEqual(result, {ok: false, error: 'retired_endpoint'});
     }
-    const retired = make([43545,53182,49151]);
-    const current = make([45111,45112,45113]);
-    const other = make([45211,45212,45213], 'example.org');
-    assert.equal(selectToken(retired, current), current.knockToken);
-    assert.equal(selectToken(current, retired), current.knockToken);
-    assert.equal(selectToken(retired, other), '');
-    assert.equal(selectToken({}, undefined), '');
+    assert.doesNotThrow(() => assertCurrentCloudHost('custom.example'));
 });
 
-test('VPN1: unavailable, forbidden and malformed manifests never start downloads or report success', async t => {
+test('Updater: unavailable, forbidden and malformed manifests never start downloads or report success', async t => {
     let status = 503;
     let hits = 0;
     const server = http.createServer((req,res) => {
@@ -40,36 +45,20 @@ test('VPN1: unavailable, forbidden and malformed manifests never start downloads
     assert.equal(hits, 3);
 });
 
-test('VPN1 migration requires matching bundle, server, retired ports and TLS pin', async t => {
-    const fs = await import('node:fs');
-    const dir = fs.mkdtempSync(process.env.TMPDIR + '/vpn1-migration-');
-    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
-    fs.copyFileSync('fingerprint/desktop/cloud-bridge.mjs', dir + '/cloud-bridge.mjs');
-    const serverUrl = 'https://156.238.245.223:9443';
-    const token = ports => Buffer.from(JSON.stringify({host:'156.238.245.223', url:serverUrl, ports, secret:'test'})).toString('base64url');
-    const bundled = {serverUrl, tlsFingerprintSha256:'ab'.repeat(32), knockToken:token([33001,33002,33003])};
-    fs.writeFileSync(dir + '/cloud-defaults.json', JSON.stringify(bundled));
-    const {normalizeCloudConfig} = await import(dir + '/cloud-bridge.mjs');
-    const saved = {...bundled, knockToken:token([43545,53182,49151]), lastKnockedAt:123};
-    assert.equal(normalizeCloudConfig(saved).knockToken, bundled.knockToken);
-    assert.equal(normalizeCloudConfig(saved).lastKnockedAt, null);
-    assert.equal(normalizeCloudConfig({...saved,tlsFingerprintSha256:'cd'.repeat(32)}).knockToken, saved.knockToken);
-    assert.equal(normalizeCloudConfig({...saved,serverUrl:'https://other.example'}).knockToken, saved.knockToken);
-    assert.equal(normalizeCloudConfig({...saved,knockToken:''}).knockToken, '');
-});
-
-test('Upgrade selects Studio, local-capable Cloud or legacy cloud-only state without crossing editions', async () => {
-    const {statePath} = await import('../fingerprint/desktop/scripts/vpn1-upgrade.mjs');
-    assert.equal(statePath(true, '/state', () => false), '/state/gmail-account-creator/desktop-state.json');
-    assert.equal(statePath(false, '/state', () => true), '/state/camoufox-cloud-client/desktop-state.json');
-    assert.equal(statePath(false, '/state', () => false), '/state/camoufox-cloud-client/cloud-client-state.json');
-});
-
-test('VPN1: staged app suite ships desktop/package.json so the upgrader can read the installed version', async () => {
+test('Updater: staged app suite ships desktop/package.json so the upgrader can read the installed version', async () => {
     const fs = await import('node:fs');
     const src = fs.readFileSync('fingerprint/desktop/scripts/stage-resources.mjs', 'utf8');
     assert.match(
         src,
         /copyFileSync\(path\.join\(desktopDir, 'package\.json'\), path\.join\(stageRoot, 'desktop', 'package\.json'\)\)/
     );
+});
+
+test('Retired server cannot be selected by a build or release preset', async () => {
+    const {parseArgs: build} = await import('../fingerprint/desktop/scripts/build-windows.mjs');
+    const {parseArgs: publish} = await import('../ops/scripts/publish-app-release.mjs');
+    for (const option of ['--tag', '--target']) {
+        assert.throws(() => build([option, 'vpn1']), /Retired|Unknown --target/);
+        assert.throws(() => publish([option, 'vpn1']), /Retired/);
+    }
 });

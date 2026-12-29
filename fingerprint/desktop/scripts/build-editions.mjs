@@ -5,7 +5,7 @@
 //   2. Sub-Account Edition: Camoufox Cloud_<ver>_aarch64.dmg        (sub-account client + local Camoufox + auto Zstd cloud sync; pass --cloud-only for legacy lightweight bundle)
 //
 // Usage:
-//   node desktop/scripts/build-editions.mjs [--tag tp5|vpn1] [--edition admin|client|both] [--cloud-only] [--knock-token <token>] [--server-url <url>] [--tls-pin <sha256>] [--keep-version] [--no-copy-desktop] [--dry-run]
+//   node desktop/scripts/build-editions.mjs [--tag tp5] [--edition admin|client|both] [--cloud-only] [--knock-token <token>] [--server-url <url>] [--tls-pin <sha256>] [--keep-version] [--no-copy-desktop] [--dry-run]
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -54,13 +54,6 @@ export const CLOUD_TARGET_PRESETS = Object.freeze({
         tlsPin: 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
         sshArgs: ['tp5']
     },
-    vpn1: {
-        tag: 'vpn1',
-        host: '156.238.245.223',
-        serverUrl: 'https://156.238.245.223:9443',
-        tlsPin: '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD',
-        sshArgs: ['-F', path.join(os.homedir(), '.ssh', 'vps-three-exits.conf'), 'vpn1']
-    }
 });
 
 function fetchKnockTokenFromPreset(preset) {
@@ -108,8 +101,12 @@ function parseArgs(argv) {
         else if (a === '--dry-run') opts.dryRun = true;
     }
 
-    // Allow `--tag tp5` or `--tag vpn1` to automatically activate the matching server preset!
+    // Allow `--tag tp5` to automatically activate the matching server preset!
     const presetKey = opts.target || (opts.profileTag ? opts.profileTag.toLowerCase() : '');
+    if (presetKey.toLowerCase() === 'vpn1' || opts.profileTag?.toLowerCase() === 'vpn1'
+        || String(opts.serverUrl || '').includes('156.238.245.223')) {
+        throw new Error('Retired cloud target');
+    }
     const preset = CLOUD_TARGET_PRESETS[presetKey] || null;
     if (opts.target && !preset) {
         throw new Error(`Unknown --target "${opts.target}". Supported targets: ${Object.keys(CLOUD_TARGET_PRESETS).join(', ')}`);
@@ -118,7 +115,7 @@ function parseArgs(argv) {
     if (!opts.serverUrl) opts.serverUrl = fallback.serverUrl;
     if (!opts.tlsPin) opts.tlsPin = fallback.tlsPin;
     if (!opts.profileTag && preset) opts.profileTag = preset.tag;
-    opts.resolvedPreset = preset ? preset.tag : (opts.serverUrl === CLOUD_TARGET_PRESETS.vpn1.serverUrl ? 'vpn1' : 'tp5');
+    opts.resolvedPreset = preset?.tag || 'tp5';
 
     const autoKnockPreset = preset || (opts.serverUrl === CLOUD_TARGET_PRESETS.tp5.serverUrl ? CLOUD_TARGET_PRESETS.tp5 : null);
     if (!opts.knockToken && autoKnockPreset && opts.autoKnockToken && !opts.dryRun) {

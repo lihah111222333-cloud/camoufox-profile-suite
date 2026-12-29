@@ -25,8 +25,6 @@ const __dirname = path.dirname(__filename);
 const OFFICIAL_PINS = Object.freeze({
     '156.240.236.16:8443': 'F952BB9108ECB8B409AF7EF611F7478B7AE7BEAD987B3E9ADCB4DB81AC888E57',
     '156.240.236.16:8444': 'F952BB9108ECB8B409AF7EF611F7478B7AE7BEAD987B3E9ADCB4DB81AC888E57',
-    '156.238.245.223:9443': '9A007B260633F6DD5315C7E7A83D5204BAC662E99559F60F16BA922C52C257FD',
-    '156.238.245.223:9444': '9A007B260633F6DD5315C7E7A83D5204BAC662E99559F60F16BA922C52C257FD'
 });
 
 function normalizePin(fp) {
@@ -212,6 +210,7 @@ export async function reportBootCrash({
     } catch {
         return { ok: false, error: 'invalid_server_url' };
     }
+    if (parsedUrl.hostname === '156.238.245.223') return { ok: false, error: 'retired_endpoint' };
     const hostPort = `${parsedUrl.hostname.toLowerCase()}:${parsedUrl.port || (parsedUrl.protocol === 'https:' ? '443' : '80')}`;
     const rawPin = cloudConfigOverride?.tlsFingerprintSha256 !== undefined
         ? cloudConfigOverride.tlsFingerprintSha256
