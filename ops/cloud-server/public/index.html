@@ -5352,11 +5352,12 @@
         const presetItems = (!hasCurrentPreset && existing?.persona_id)
           ? [{ presetId: existing.persona_id, deviceModel: existing.persona_id, os: '' }, ...presetsList]
           : presetsList;
-        const presetOpts = presetItems
+        const presetOpts = (!isEdit ? '<option value="" selected>自动均衡分配（同系统防重，推荐）</option>' : '') +
+          presetItems
           .map((pr) => {
             const val = pr.presetId || pr.id;
             const osLabel = pr.os ? ` (${esc(pr.os)})` : '';
-            return `<option value="${esc(val)}" ${existing?.persona_id === val ? 'selected' : ''}>${esc(pr.deviceModel || val)}${osLabel}</option>`;
+            return `<option value="${esc(val)}" ${isEdit && existing?.persona_id === val ? 'selected' : ''}>${esc(pr.deviceModel || val)}${osLabel}</option>`;
           }).join('');
 
         const projList = isEdit ? state.projects : getCreatableProjects();
@@ -5503,6 +5504,12 @@
           }
           if (canEditFingerprint) {
             payload.persona_id = document.getElementById('mProfPreset').value;
+          }
+          if (!isEdit && (!payload.persona_id || payload.persona_id === 'auto')) {
+            const uaStr = String(navigator.userAgent || '');
+            if (/Macintosh|Mac OS X/i.test(uaStr)) payload.preferred_os = 'macos';
+            else if (/Windows/i.test(uaStr)) payload.preferred_os = 'windows';
+            else if (/\bLinux\b/i.test(uaStr) && !/Android/i.test(uaStr)) payload.preferred_os = 'linux';
           }
 
           let parsedPasteToSave = null;

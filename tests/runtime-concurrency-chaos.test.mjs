@@ -1143,7 +1143,7 @@ test(`Chaos Suite 2B (seed=${CHAOS_SEED}): Cross-platform camou-static-catalog.j
 
         const regenerated = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
         const parsedKey = JSON.parse(regenerated.cacheKey);
-        assert.equal(parsedKey[0], 'v6');
+        assert.equal(parsedKey[0], 'v7');
         assert.equal(
             parsedKey[1],
             process.platform,

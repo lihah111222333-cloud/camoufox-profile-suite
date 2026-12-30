@@ -319,6 +319,22 @@ const REVEAL_SECRET_FIELDS = ['account_password', 'account_totp'];
 const EDIT_FINGERPRINT_FIELDS = ['persona_id', 'overrides', 'fp_seed', 'timezone', 'languages', 'start_urls', 'blocklists'];
 const EDIT_PROXY_FIELDS = ['proxy_id'];
 
+function normalizePreferredOsHint(rawOs) {
+    const norm = String(rawOs || '').trim().toLowerCase();
+    if (norm === 'macos' || norm === 'mac' || norm === 'darwin') return 'macos';
+    if (norm === 'windows' || norm === 'win' || norm === 'win32') return 'windows';
+    if (norm === 'linux' || norm === 'lin') return 'linux';
+    return null;
+}
+
+function inferPreferredOsFromUserAgent(rawUa) {
+    const ua = String(rawUa || '');
+    if (/Macintosh|Mac OS X/i.test(ua)) return 'macos';
+    if (/Windows NT|Win64|WOW64/i.test(ua)) return 'windows';
+    if (/\bLinux\b/i.test(ua) && !/Android/i.test(ua)) return 'linux';
+    return null;
+}
+
 const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
@@ -7161,6 +7177,7 @@ export function createCloudGateway({
                 } else {
                     const allowedOnCreate = new Set([
                         'project_id',
+                        'preferred_os',
                         ...EDIT_PROFILE_FIELDS,
                         ...EDIT_PROXY_FIELDS,
                         ...EDIT_FINGERPRINT_FIELDS,
@@ -7172,6 +7189,24 @@ export function createCloudGateway({
                     }
                     sanitizedPayload.project_id = projId;
                     delete sanitizedPayload.project_name_new;
+                }
+                // On new profile creation, when persona_id is empty/auto, infer client OS so
+                // server.mjs pickBalancedStudioPreset distributes across same-OS SKUs without monoculture.
+                const rawCreatePersona = String(sanitizedPayload.persona_id || '').trim();
+                const isAutoCreatePersona = !rawCreatePersona
+                    || rawCreatePersona.toLowerCase() === 'auto'
+                    || rawCreatePersona.toLowerCase() === 'random';
+                if (isAutoCreatePersona) {
+                    sanitizedPayload.persona_id = '';
+                    const resolvedPrefOs = normalizePreferredOsHint(sanitizedPayload.preferred_os || sanitizedPayload.os)
+                        || inferPreferredOsFromUserAgent(req.headers['user-agent']);
+                    if (resolvedPrefOs) {
+                        sanitizedPayload.preferred_os = resolvedPrefOs;
+                    } else {
+                        delete sanitizedPayload.preferred_os;
+                    }
+                } else {
+                    delete sanitizedPayload.preferred_os;
                 }
             }
 

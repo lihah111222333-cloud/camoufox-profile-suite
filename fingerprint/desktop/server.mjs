@@ -15010,6 +15010,108 @@ function findPreset(presetId, { cloudMode = CLOUD_MODE, headless = false } = {})
     return studioPresets.find((p) => p.presetId === effectiveId) || getStudioRandomPresetPool({ cloudMode, headless })[0] || studioPresets[0];
 }
 
+function normalizePreferredPresetOs(rawOs) {
+    const norm = String(rawOs || '').trim().toLowerCase();
+    if (norm === 'macos' || norm === 'mac' || norm === 'darwin') return 'macos';
+    if (norm === 'windows' || norm === 'win' || norm === 'win32') return 'windows';
+    if (norm === 'linux' || norm === 'lin') return 'linux';
+    return null;
+}
+
+/**
+ * Pick a diverse, least-used device preset from the eligible host-affinity pool while
+ * avoiding hardware preset collisions on the same proxy/exit IP. Prevents fleet monoculture
+ * where empty/omitted `persona_id` repeatedly collapsed onto catalog index 0 (`mac-mba13-m1-8c-16g`).
+ */
+function pickBalancedStudioPreset(stateArg, {
+    targetOs = null,
+    cloudMode = CLOUD_MODE,
+    headless = false,
+    proxyId = null,
+    excludePresetIds = null,
+    poolOverride = null
+} = {}) {
+    const normTargetOs = normalizePreferredPresetOs(targetOs);
+    let pool = Array.isArray(poolOverride) && poolOverride.length > 0
+        ? poolOverride.filter((p) => p && p.supportedByCamoufox !== false && p.excludeFromRandomPool !== true)
+        : getStudioRandomPresetPool({
+            targetOs: normTargetOs,
+            cloudMode,
+            headless
+        });
+
+    // When a cloud Linux backend (cloudMode=true) allocates a macOS preset for macOS clients,
+    // prefer modern Apple Silicon SKUs (14 diverse M1–M5 presets) over legacy 2018–2020 Intel Macs.
+    if (cloudMode && normTargetOs === 'macos' && pool.length > 1) {
+        const appleSiliconPool = pool.filter(
+            (p) => p.architecture === 'arm' || /\bapple\s+m\d/i.test(String(p.cpuModel || ''))
+        );
+        if (appleSiliconPool.length > 0) {
+            pool = appleSiliconPool;
+        }
+    }
+
+    if (pool.length === 0) {
+        return findPreset('', { cloudMode, headless });
+    }
+
+    const profiles = Array.isArray(stateArg?.profiles) ? stateArg.profiles : [];
+    const proxies = Array.isArray(stateArg?.proxies) ? stateArg.proxies : [];
+
+    const usageCounts = new Map();
+    for (const prof of profiles) {
+        const pid = String(prof?.persona_id || '').trim();
+        if (!pid) continue;
+        usageCounts.set(pid, (usageCounts.get(pid) || 0) + 1);
+    }
+
+    const sameProxyPresets = new Set();
+    const cleanProxyId = proxyId ? String(proxyId).trim() : '';
+    if (cleanProxyId) {
+        const targetProxy = proxies.find((px) => px && px.id === cleanProxyId) || null;
+        const targetHost = String(targetProxy?.host || '').trim().toLowerCase();
+        const targetLastIp = String(targetProxy?.last_ip || '').trim();
+        const relatedProxyIds = new Set([cleanProxyId]);
+        if (targetHost || targetLastIp) {
+            for (const px of proxies) {
+                if (!px?.id) continue;
+                const h = String(px.host || '').trim().toLowerCase();
+                const lip = String(px.last_ip || '').trim();
+                if ((targetHost && h === targetHost) || (targetLastIp && lip === targetLastIp)) {
+                    relatedProxyIds.add(px.id);
+                }
+            }
+        }
+        for (const prof of profiles) {
+            if (prof?.proxy_id && relatedProxyIds.has(prof.proxy_id) && prof?.persona_id) {
+                sameProxyPresets.add(String(prof.persona_id).trim());
+            }
+        }
+    }
+
+    let candidates = pool;
+    const exclSet = excludePresetIds instanceof Set
+        ? excludePresetIds
+        : (Array.isArray(excludePresetIds) ? new Set(excludePresetIds) : null);
+    if (exclSet && exclSet.size > 0) {
+        const filtered = candidates.filter((p) => !exclSet.has(p.presetId));
+        if (filtered.length > 0) candidates = filtered;
+    }
+    if (sameProxyPresets.size > 0) {
+        const nonColliding = candidates.filter((p) => !sameProxyPresets.has(p.presetId));
+        if (nonColliding.length > 0) candidates = nonColliding;
+    }
+
+    let minUsage = Infinity;
+    for (const cand of candidates) {
+        const c = usageCounts.get(cand.presetId) || 0;
+        if (c < minUsage) minUsage = c;
+    }
+    const leastUsed = candidates.filter((cand) => (usageCounts.get(cand.presetId) || 0) === minUsage);
+    const pickIdx = leastUsed.length > 1 ? crypto.randomInt(0, leastUsed.length) : 0;
+    return leastUsed[pickIdx] || candidates[0];
+}
+
 function getPersonasList() {
     const studioPresets = getStudioUsablePresets();
     const weight = Number((1 / studioPresets.length).toFixed(4));
@@ -23094,9 +23196,34 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
         case 'save_profile': {
             const incoming = params.profile || {};
             const isEdit = Boolean(incoming.id && state.profiles.some((p) => p.id === incoming.id));
-            const preset = findPreset(incoming.persona_id);
             const id = isEdit ? incoming.id : `camoufox-${crypto.randomUUID().slice(0, 12)}`;
             const existing = isEdit ? state.profiles.find((p) => p.id === id) : null;
+            const normalizedProxyId = (incoming.proxy_id === '' || incoming.proxy_id === null || incoming.proxy_id === undefined)
+                ? null
+                : String(incoming.proxy_id).trim() || null;
+            const rawPersonaId = String(incoming.persona_id || '').trim();
+            const isAutoPersonaToken = !rawPersonaId
+                || rawPersonaId.toLowerCase() === 'auto'
+                || rawPersonaId.toLowerCase() === 'random';
+            let preset;
+            if (isEdit) {
+                preset = isAutoPersonaToken
+                    ? findPreset(existing?.persona_id)
+                    : findPreset(rawPersonaId);
+            } else if (!isAutoPersonaToken) {
+                preset = findPreset(rawPersonaId);
+            } else {
+                const requestedOs = normalizePreferredPresetOs(incoming.preferred_os || incoming.os)
+                    || (!CLOUD_MODE && process.platform === 'darwin'
+                        ? 'macos'
+                        : (!CLOUD_MODE && process.platform === 'win32' ? 'windows' : null));
+                preset = pickBalancedStudioPreset(state, {
+                    targetOs: requestedOs,
+                    cloudMode: CLOUD_MODE,
+                    headless: incoming.headless,
+                    proxyId: normalizedProxyId
+                });
+            }
             let resolvedProjectId = incoming.project_id ?? existing?.project_id ?? null;
             const newProjectName = String(incoming.project_name_new || '').trim();
             if (newProjectName) {
@@ -23122,9 +23249,6 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                 (max, x) => Math.max(max, Number.isInteger(x.serial_number) ? x.serial_number : 0),
                 0
             );
-            const normalizedProxyId = (incoming.proxy_id === '' || incoming.proxy_id === null || incoming.proxy_id === undefined)
-                ? null
-                : String(incoming.proxy_id).trim() || null;
             const record = {
                 id,
                 origin: 'local',
@@ -23217,25 +23341,22 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             const count = Math.min(100, Math.max(1, Number(params.count) || 1));
             const pattern = String(params.namePattern || 'Profile {n}');
             const tpl = params.template || {};
-            const studioPresets = (!tpl.persona_id && !tpl.overrides?.gpu)
-                ? getStudioRandomPresetPool({
-                    targetOs: tpl.os || null,
-                    cloudMode: CLOUD_MODE,
-                    headless: tpl.headless
-                })
-                : getStudioUsablePresets();
+            const rawTplPersona = String(tpl.persona_id || '').trim();
+            const hasExplicitPreset = Boolean(
+                rawTplPersona && !['auto', 'random'].includes(rawTplPersona.toLowerCase())
+            );
             const created = [];
             const failed = [];
             for (let i = 1; i <= count; i++) {
                 try {
-                    const preset = studioPresets[(i - 1) % studioPresets.length];
                     const name = pattern.includes('{n}') ? pattern.replace(/\{n\}/g, String(i)) : `${pattern} ${i}`;
                     const res = await handleRpc('save_profile', {
                         profile: {
                             ...tpl,
                             id: undefined,
                             name,
-                            persona_id: tpl.persona_id || preset.presetId,
+                            persona_id: hasExplicitPreset ? rawTplPersona : '',
+                            preferred_os: tpl.preferred_os || tpl.os || null,
                             fp_seed: crypto.randomInt(1, 0x7fffffff)
                         }
                     });
@@ -24284,8 +24405,10 @@ if res.returncode != 0:
                         }
                     }
 
-                    const unused = pool.filter((x) => !usedPresetIds.has(x.presetId));
-                    const chosen = (unused.length ? unused : pool)[i % (unused.length ? unused.length : pool.length)];
+                    const chosen = pickBalancedStudioPreset(state, {
+                        poolOverride: pool,
+                        proxyId: useProxyId
+                    });
                     usedPresetIds.add(chosen.presetId);
 
                     const countryCode = geo?.country ? String(geo.country).toUpperCase() : null;
@@ -29678,6 +29801,8 @@ export const __serverTestHooks = {
     getStudioUsablePresets,
     getStudioRandomPresetPool,
     findPreset,
+    pickBalancedStudioPreset,
+    normalizePreferredPresetOs,
     buildCamoufoxLaunchBundle,
     writeFirefoxUserJs,
     writeCloudFirefoxPolicies,
