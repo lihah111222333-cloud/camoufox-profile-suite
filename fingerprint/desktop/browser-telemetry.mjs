@@ -675,6 +675,8 @@ function maskEmailSegmentsInPath(pathname) {
     return out.slice(0, 220);
 }
 
+const INTERNAL_SYNTHETIC_PROBE_URL_RE = /^https?:\/\/canvas-probe\.camoufox\.invalid(?:[:/?#]|$)/i;
+
 export function isInternalTelemetryUrl(rawUrl) {
     if (rawUrl === null || rawUrl === undefined || typeof rawUrl === 'symbol') return true;
     const s = safeToString(rawUrl).trim();
@@ -683,6 +685,7 @@ export function isInternalTelemetryUrl(rawUrl) {
     for (const scheme of INTERNAL_URL_SCHEMES) {
         if (lower.startsWith(scheme)) return true;
     }
+    if (INTERNAL_SYNTHETIC_PROBE_URL_RE.test(s)) return true;
     return false;
 }
 

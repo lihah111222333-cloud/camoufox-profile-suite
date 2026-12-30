@@ -988,6 +988,13 @@ export const DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS = Object.freeze({
     'privacy.fingerprintingProtection.overrides': '-AllTargets,+CanvasRandomization'
 });
 
+const BFP_OVERRIDES_PREF = 'privacy.baselineFingerprintingProtection.overrides';
+const CAMOUFOX_BFP_CANVAS_PLACEHOLDER_TARGETS = new Set([
+    '+CanvasImageExtractionPrompt',
+    '+CanvasExtractionBeforeUserInputIsBlocked',
+    '+CanvasExtractionFromThirdPartiesIsBlocked'
+]);
+
 function isDeterministicCanvasNoiseEnabled(value) {
     if (value === true) return true;
     if (typeof value === 'string') {
@@ -1000,7 +1007,9 @@ function isDeterministicCanvasNoiseEnabled(value) {
 /**
  * Attach Gecko's native per-session/per-site deterministic CanvasRandomization FPP prefs
  * whenever `canvas_noise` is enabled, superseding Camoufox's per-read BFP placeholder
- * (`CanvasImageExtractionPrompt`) while preserving cross-OS/GPU pixel masking.
+ * (`CanvasImageExtractionPrompt`) while preserving cross-OS/GPU pixel masking and
+ * stripping the superseded BFP canvas placeholder tokens so they never conflict on
+ * future Gecko upgrades.
  */
 export function applyDeterministicCanvasNoisePrefs(prefs, canvasNoiseEnabled) {
     const next = {};
@@ -1021,6 +1030,22 @@ export function applyDeterministicCanvasNoisePrefs(prefs, canvasNoiseEnabled) {
     if (!Object.hasOwn(next, 'privacy.fingerprintingProtection.overrides')) {
         next['privacy.fingerprintingProtection.overrides'] =
             DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS['privacy.fingerprintingProtection.overrides'];
+    }
+    // Strip superseded Camoufox BFP per-read placeholder tokens once FPP CanvasRandomization is active,
+    // preserving any unrelated custom BFP override tokens a caller may have supplied.
+    if (
+        next['privacy.fingerprintingProtection'] !== false &&
+        typeof next[BFP_OVERRIDES_PREF] === 'string'
+    ) {
+        const remainingBfpTokens = next[BFP_OVERRIDES_PREF]
+            .split(',')
+            .map((t) => t.trim())
+            .filter((t) => t && !CAMOUFOX_BFP_CANVAS_PLACEHOLDER_TARGETS.has(t));
+        if (remainingBfpTokens.length > 0) {
+            next[BFP_OVERRIDES_PREF] = remainingBfpTokens.join(',');
+        } else {
+            delete next[BFP_OVERRIDES_PREF];
+        }
     }
     return next;
 }

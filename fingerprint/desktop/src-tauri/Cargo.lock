@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "camoufox-studio"
-version = "1.1.98"
+version = "1.1.99"
 dependencies = [
  "tauri",
  "tauri-build",

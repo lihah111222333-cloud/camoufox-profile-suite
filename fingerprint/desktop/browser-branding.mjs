@@ -936,7 +936,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         const n = Number(val);
         return Number.isFinite(n) && n > 0 ? Math.max(minMs, Math.min(maxMs, Math.trunc(n))) : fallback;
       };
-      const mediaProbeTimeoutMs = clampBudgetMs(__expected.mediaProbeTimeoutMs, 1500, 100, 5000);
+      const mediaProbeTimeoutMs = clampBudgetMs(__expected.mediaProbeTimeoutMs, 3500, 100, 8000);
       const permProbeTimeoutMs = clampBudgetMs(__expected.permProbeTimeoutMs, 1500, 100, 5000);
       const webrtcStunTimeoutMs = clampBudgetMs(__expected.webrtcStunTimeoutMs, 1200, 200, 3000);
       const awaitBounded = (promiseOrFn, timeoutMs, fallbackVal) => {
@@ -966,6 +966,47 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             );
         });
       };
+
+      // Pre-warm navigator.mediaDevices.enumerateDevices() concurrently at audit start so macOS
+      // AVFoundation / CoreMediaIO cold-boot initialization overlaps with Checks 1–14 instead of
+      // stalling Check 15 sequentially.
+      const prewarmedEnumPromise = (() => {
+        try {
+          const md = navigator.mediaDevices;
+          if (!md || typeof md.enumerateDevices !== 'function') return null;
+          return Promise.resolve()
+            .then(() => md.enumerateDevices())
+            .then(
+              (list) => ({ ok: true, value: list }),
+              () => ({ ok: false, value: null })
+            );
+        } catch {
+          return null;
+        }
+      })();
+
+      // Parse optional top-level web-origin CanvasRandomization probe result passed via #webCanvas=
+      // from server.mjs's pre-flight http://canvas-probe.camoufox.invalid/ check (closes file:// FPP exemption blind spot).
+      let webCanvasProbe = null;
+      try {
+        if (typeof location !== 'undefined' && typeof location.hash === 'string' && location.hash.includes('webCanvas=')) {
+          const m = location.hash.match(/(?:^#|&)webCanvas=([^&]+)/);
+          if (m && m[1]) {
+            const parsed = JSON.parse(decodeURIComponent(m[1]));
+            if (parsed && typeof parsed === 'object' && typeof parsed.hash === 'string' && /^[0-9a-f]{16}$/i.test(parsed.hash)) {
+              webCanvasProbe = {
+                hash: parsed.hash.toLowerCase(),
+                sameTwoReads: Boolean(parsed.sameTwoReads),
+                bgNonZero: Number.isFinite(Number(parsed.bgNonZero)) ? Number(parsed.bgNonZero) : 0,
+                pxSum: Number.isFinite(Number(parsed.pxSum)) ? Number(parsed.pxSum) : 0
+              };
+            }
+          }
+          if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+            try { history.replaceState(null, '', location.pathname + (location.search || '')); } catch {}
+          }
+        }
+      } catch {}
 
       // 1. Engine, UA, Platform, oscpu, vendor, maxTouchPoints, buildID & Version Floor Coherence
       const ua = navigator.userAgent || '';
@@ -1580,19 +1621,39 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       }
       const glExtOk = glExtensionsCount === null || glExtensionsCount > 0;
       const expectDeterministic = __expected.canvasNoiseActive !== true;
+      const rawFileCanvasHash = canvasHash;
+      let canvasWebVerified = false;
+      let canvasWebRandomized = null;
+      let canvasWebIssue = null;
+      if (webCanvasProbe && rawFileCanvasHash !== 'unavailable') {
+        canvasWebVerified = true;
+        canvasWebRandomized = webCanvasProbe.hash !== rawFileCanvasHash;
+        if (webCanvasProbe.pxSum <= 0) {
+          canvasWebIssue = 'Web 源 Canvas 2D 返回全零空白缓冲区';
+        } else if (!webCanvasProbe.sameTwoReads || webCanvasProbe.bgNonZero > 0) {
+          canvasWebIssue = '检测到 Web 源随机 Canvas 占位噪点污染 (sameTwoReads=' + webCanvasProbe.sameTwoReads + ', bgNonZero=' + webCanvasProbe.bgNonZero + ')';
+        } else if (__expected.canvasNoiseActive === true && !canvasWebRandomized) {
+          canvasWebIssue = 'Web 源 CanvasRandomization 未生效 (与 file:// 原生哈希相同: ' + rawFileCanvasHash + ')';
+        } else {
+          // Report the real per-session web-origin CanvasRandomization hash instead of raw host file:// hash
+          canvasHash = webCanvasProbe.hash;
+        }
+      }
       const graphicsDetOk = !expectDeterministic || (canvasDeterministic && glReadPixelsOk);
       pushCheck(
         '10. Canvas 2D · WebGL 像素与浮点指纹',
-        canvasHash !== 'unavailable' && canvasNonBlank && glExtOk && __expected.browserKind === 'camoufox' && graphicsDetOk && mathMismatches.length === 0,
+        canvasHash !== 'unavailable' && canvasNonBlank && glExtOk && __expected.browserKind === 'camoufox' && graphicsDetOk && mathMismatches.length === 0 && !canvasWebIssue,
         !canvasNonBlank
           ? 'Canvas 2D 返回全零空白缓冲区'
-          : (!glExtOk
-            ? 'WebGL 支持扩展列表为空 (0 extensions)'
-            : (mathMismatches.length > 0
-              ? ('OS IEEE-754 浮点签名偏差 (' + mathOsKey + '): ' + mathMismatches.join(', '))
-              : (graphicsDetOk
-                ? ('Canvas=' + canvasHash + (expectDeterministic ? ' · 2D/WebGL 读回一致' : ' · 跨平台占位噪点') + ' · 6维Math对齐 (' + sinHex + ')')
-                : ('检测到随机 Canvas/WebGL 噪点污染 (2D确定=' + canvasDeterministic + ', WebGL像素一致=' + glReadPixelsOk + ')'))))
+          : (canvasWebIssue
+            ? canvasWebIssue
+            : (!glExtOk
+              ? 'WebGL 支持扩展列表为空 (0 extensions)'
+              : (mathMismatches.length > 0
+                ? ('OS IEEE-754 浮点签名偏差 (' + mathOsKey + '): ' + mathMismatches.join(', '))
+                : (graphicsDetOk
+                  ? ('Canvas=' + canvasHash + (canvasWebVerified ? (canvasWebRandomized ? ' · Web FPP 确定性加噪已实测' : ' · Web 源确定性一致') : (expectDeterministic ? ' · 2D/WebGL 读回一致' : ' · 跨平台占位噪点')) + ' · 6维Math对齐 (' + sinHex + ')')
+                  : ('检测到随机 Canvas/WebGL 噪点污染 (2D确定=' + canvasDeterministic + ', WebGL像素一致=' + glReadPixelsOk + ')')))))
       );
 
       // 11. AudioContext & SpeechVoices OS Coherence
@@ -1697,6 +1758,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
 
       // 13. Live WebRTC Local/Public IP Leak, Optional Bounded STUN srflx Probe & OS Ephemeral UDP Port Range Coherence
       let webrtcLeakedIps = [], webrtcPublicBypassIps = [], webrtcBadPorts = [], webrtcMacPortAdvisory = null, webrtcCandsCount = 0;
+      let webrtcCandidateBreakdown = null;
       let webrtcSrflxIps = [];
       let webrtcSrflxStatus = 'skipped';
       const configuredStunServers = Array.isArray(__expected.webrtcStunServers)
@@ -1738,6 +1800,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             }
           });
           webrtcCandsCount = cands.length;
+          let candUdp = 0, candTcp = 0, candSrflx = 0, candRelay = 0;
+          const uniqueMdnsHosts = new Set();
           const ephMin = __expected.os === 'linux' ? 32768 : 49152;
           const ephMax = __expected.os === 'linux' ? 60999 : 65535;
           const expPubIp = __expected.expectedPublicIp ? String(__expected.expectedPublicIp).trim() : '';
@@ -1750,8 +1814,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             const port = Number(parts[5]);
             const typIdx = parts.indexOf('typ');
             const candType = typIdx >= 0 && parts[typIdx + 1] ? String(parts[typIdx + 1]).toLowerCase() : '';
+            if (proto === 'UDP') candUdp += 1;
+            else if (proto === 'TCP') candTcp += 1;
+            if (candType === 'srflx') candSrflx += 1;
+            else if (candType === 'relay') candRelay += 1;
             if (candType === 'srflx' && addr) webrtcSrflxIps.push(addr);
             const isMdns = /\\.local$/i.test(addr);
+            if (isMdns) uniqueMdnsHosts.add(addr.toLowerCase());
             const isPrivateIp = /^(?:0\\.|10\\.|127\\.|192\\.168\\.|169\\.254\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|192\\.0\\.0\\.|198\\.1[89]\\.|::$|::1$|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|::ffff:(?:0\\.|10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)|::ffff:(?:0{1,4}:0{0,4}$|7f[0-9a-f]{2}:|0?a[0-9a-f]{2}:|a9fe:|ac1[0-9a-f]:|c0a8:|64[4-7][0-9a-f]:)|64:ff9b::(?:0\\.|10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.))/i.test(addr);
             if (isPrivateIp) {
               webrtcLeakedIps.push(addr);
@@ -1768,6 +1837,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
               }
             }
           }
+          webrtcCandidateBreakdown = 'udp:' + candUdp + ',tcp:' + candTcp + ',mdns:' + uniqueMdnsHosts.size
+            + (candSrflx > 0 ? (',srflx:' + candSrflx) : '')
+            + (candRelay > 0 ? (',relay:' + candRelay) : '');
           if (webrtcPublicBypassIps.length > 0 || (webrtcSrflxIps.length > 0 && webrtcLeakedIps.length > 0)) {
             webrtcSrflxStatus = 'leaked';
           } else if (webrtcSrflxIps.length > 0) {
@@ -1791,7 +1863,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             ? ('代理旁路公网 IP 泄漏: ' + webrtcPublicBypassIps.join(', ') + ' ≠ ' + __expected.expectedPublicIp)
             : (webrtcBadPorts.length
               ? ('UDP 临时端口越界 (' + __expected.os + '): ' + webrtcBadPorts.join(', '))
-              : ('0 内网/旁路 IP 泄漏 · 端口合规 (ICE 候选=' + webrtcCandsCount + ' · srflx=' + webrtcSrflxStatus + ')' + (webrtcMacPortAdvisory ? (' · ' + webrtcMacPortAdvisory) : ''))))
+              : ('0 内网/旁路 IP 泄漏 · 端口合规 (ICE 候选=' + webrtcCandsCount + (webrtcCandidateBreakdown ? (' [' + webrtcCandidateBreakdown + ']') : '') + ' · srflx=' + webrtcSrflxStatus + ')' + (webrtcMacPortAdvisory ? (' · ' + webrtcMacPortAdvisory) : ''))))
       );
 
       // 14. WebIDL ReportingObserver & Geolocation Permission State Hygiene (strictly passive — never trigger permission doorhanger on auto-load)
@@ -1829,11 +1901,32 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           const enumNative = nativeRe.test(fnToString.call(md.enumerateDevices));
           const gumNative = nativeRe.test(fnToString.call(md.getUserMedia));
           mediaNative = enumNative && (gumNative || __expected.cameraInjected === true);
-          const enumRes = await awaitBounded(() => md.enumerateDevices(), mediaProbeTimeoutMs, null);
-          if (enumRes.timedOut) {
-            mediaDevicesTimedOut = true;
+          let enumList = null;
+          if (prewarmedEnumPromise) {
+            const preRes = await awaitBounded(prewarmedEnumPromise, mediaProbeTimeoutMs, null);
+            if (preRes.timedOut) {
+              mediaDevicesTimedOut = true;
+            } else if (preRes.value && preRes.value.ok) {
+              enumList = preRes.value.value;
+            } else {
+              // Transient cold-boot rejection during MediaParent startup: retry once within remaining budget
+              const retryRes = await awaitBounded(() => md.enumerateDevices(), Math.min(1200, mediaProbeTimeoutMs), null);
+              if (retryRes.timedOut) {
+                mediaDevicesTimedOut = true;
+              } else {
+                enumList = retryRes.value;
+              }
+            }
           } else {
-            for (const d of (enumRes.value || [])) {
+            const enumRes = await awaitBounded(() => md.enumerateDevices(), mediaProbeTimeoutMs, null);
+            if (enumRes.timedOut) {
+              mediaDevicesTimedOut = true;
+            } else {
+              enumList = enumRes.value;
+            }
+          }
+          if (!mediaDevicesTimedOut) {
+            for (const d of (enumList || [])) {
               if (d.kind === 'videoinput') camDevsCount++;
               if (d.kind === 'audioinput') micDevsCount++;
               if (d.label && String(d.label).trim() !== '') unpermittedMediaLabelLeak = true;
@@ -2402,6 +2495,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             webglVendor: trimFpStr(glVendor, 120),
             webglRenderer: trimFpStr(glRenderer, 160),
             canvasHash: trimFpStr(canvasHash, 32),
+            canvasWebVerified,
+            canvasWebRandomized,
             audioSampleRate: typeof sampleRate === 'number' && Number.isFinite(sampleRate) ? sampleRate : null,
             screen: (Number.isFinite(screen?.width) && Number.isFinite(screen?.height))
               ? (screen.width + 'x' + screen.height)
@@ -2412,6 +2507,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             voicesCount: Array.isArray(voices) ? voices.length : 0,
             webrtcSrflxStatus,
             webrtcCandidatesCount: webrtcCandsCount,
+            webrtcCandidateBreakdown: trimFpStr(webrtcCandidateBreakdown, 64),
             mediaDevicesTimedOut,
             permissionsTimedOut
           };
@@ -3159,6 +3255,62 @@ export function getInternalAppWrapperRoot(profileId, fallbackDir) {
     return fallbackDir;
 }
 
+const SAFE_MACOS_BUNDLE_ID_RE = /^com\.camoufox\.[a-zA-Z0-9._-]+$/;
+const SAFE_BCP47_TAG_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
+
+/**
+ * Pin per-bundle macOS `AppleLanguages` (and `AppleLocale`) in `~/Library/Preferences/<bundleId>.plist`
+ * so `AVSpeechSynthesisVoice(language: nil)` inside Camoufox's `OSXSpeechSynthesizerService`
+ * resolves to the profile's target locale (e.g. `en-US` Samantha / `id-ID` Damayanti) rather than
+ * the host Mac's global system locale (e.g. `zh-CN` Tingting). This allows keeping all 184 authentic
+ * macOS SpeechSynthesis voices intact without deleting host-locale compact voices or triggering
+ * duplicate `default=true` voices.
+ */
+export async function syncMacosProfileBundleLocaleDefaults(bundleId, { primaryLang = null, languages = null } = {}) {
+    if (process.platform !== 'darwin') return false;
+    const cleanBundleId = String(bundleId || '').trim();
+    if (!SAFE_MACOS_BUNDLE_ID_RE.test(cleanBundleId)) return false;
+
+    const rawList = [];
+    if (typeof primaryLang === 'string' && primaryLang.trim()) rawList.push(primaryLang.trim());
+    if (Array.isArray(languages)) {
+        for (const l of languages) {
+            if (typeof l === 'string' && l.trim()) rawList.push(l.trim());
+        }
+    }
+    rawList.push('en-US');
+
+    const normalizedLangs = [];
+    const seen = new Set();
+    for (const raw of rawList) {
+        const tag = raw.replace(/_/g, '-');
+        if (!SAFE_BCP47_TAG_RE.test(tag)) continue;
+        const lower = tag.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        normalizedLangs.push(tag);
+        if (normalizedLangs.length >= 6) break;
+    }
+    if (normalizedLangs.length === 0) normalizedLangs.push('en-US');
+
+    try {
+        await execFileAsync(
+            '/usr/bin/defaults',
+            ['write', cleanBundleId, 'AppleLanguages', '-array', ...normalizedLangs],
+            { timeout: 3000 }
+        );
+        const primaryAppleLocale = normalizedLangs[0].replace(/-/g, '_');
+        await execFileAsync(
+            '/usr/bin/defaults',
+            ['write', cleanBundleId, 'AppleLocale', '-string', primaryAppleLocale],
+            { timeout: 3000 }
+        ).catch(() => {});
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Create/reuse a per-profile macOS `.app` wrapper on `/Users/Shared/CamoufoxStudio/apps/<id>/`
  * (internal APFS volume, outside `$HOME`) so:
@@ -3166,13 +3318,13 @@ export function getInternalAppWrapperRoot(profileId, fallbackDir) {
  * - APFS `cp -cR` keeps every file (`omni.ja`, `browser/omni.ja`, `XUL`) inside `-sbAppPath` AND
  *   outside `$HOME`, so Firefox Seatbelt `ContentSandboxLevel=3` NEVER crashes tabs!
  */
-export async function ensureProfileDockExecutable(runtimeRoot, browser, profile) {
+export async function ensureProfileDockExecutable(runtimeRoot, browser, profile, localeOptions = {}) {
     if (process.platform !== 'darwin' || !browser?.executable) {
-        return { executable: browser?.executable, appPath: null, icnsPath: null };
+        return { executable: browser?.executable, appPath: null, icnsPath: null, bundleId: null, appleLanguagesIsolated: false };
     }
     const appMatch = browser.executable.match(/^(.+\.app)\/Contents\/MacOS\/([^/]+)$/);
     if (!appMatch || (browser.kind !== 'firefox' && browser.kind !== 'camoufox')) {
-        return { executable: browser.executable, appPath: null, icnsPath: null };
+        return { executable: browser.executable, appPath: null, icnsPath: null, bundleId: null, appleLanguagesIsolated: false };
     }
     const srcApp = appMatch[1];
     const execName = appMatch[2];
@@ -3199,7 +3351,7 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
 
     const wrapperRoot = getInternalAppWrapperRoot(profile?.id, runtimeRoot);
     if (!wrapperRoot || wrapperRoot === runtimeRoot) {
-        return { executable: browser.executable, appPath: srcApp, icnsPath: null };
+        return { executable: browser.executable, appPath: srcApp, icnsPath: null, bundleId: null, appleLanguagesIsolated: false };
     }
     const dstApp = path.join(wrapperRoot, `Browser-${serial}.app`);
     const dstExec = path.join(dstApp, 'Contents', 'MacOS', execName);
@@ -3238,7 +3390,8 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
                 existing.srcMtimeMs === desiredMeta.srcMtimeMs
             ) {
                 copyVersionJsonIfPresent();
-                return { executable: dstExec, appPath: dstApp, icnsPath: fs.existsSync(dstIcns) ? dstIcns : null };
+                const appleLanguagesIsolated = await syncMacosProfileBundleLocaleDefaults(bundleId, localeOptions);
+                return { executable: dstExec, appPath: dstApp, icnsPath: fs.existsSync(dstIcns) ? dstIcns : null, bundleId, appleLanguagesIsolated };
             }
         }
     } catch {
@@ -3268,13 +3421,14 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
         if (fs.existsSync(dstExec)) {
             copyVersionJsonIfPresent();
             fs.writeFileSync(metaPath, JSON.stringify(desiredMeta, null, 2) + '\n', { mode: 0o600 });
-            return { executable: dstExec, appPath: dstApp, icnsPath: fs.existsSync(dstIcns) ? dstIcns : null };
+            const appleLanguagesIsolated = await syncMacosProfileBundleLocaleDefaults(bundleId, localeOptions);
+            return { executable: dstExec, appPath: dstApp, icnsPath: fs.existsSync(dstIcns) ? dstIcns : null, bundleId, appleLanguagesIsolated };
         }
     } catch (err) {
         console.warn(`[browser-branding] Failed to build /Users/Shared profile wrapper for ${dstApp}: ${err?.message || err}`);
     }
 
-    return { executable: browser.executable, appPath: srcApp, icnsPath: null };
+    return { executable: browser.executable, appPath: srcApp, icnsPath: null, bundleId: null, appleLanguagesIsolated: false };
 }
 
 // ---------------------------------------------------------------------------

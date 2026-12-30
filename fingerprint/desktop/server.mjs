@@ -3249,6 +3249,8 @@ function buildProxyPrefsObject(effective, { ipv4Only = false } = {}) {
         p['media.peerconnection.ice.proxy_only_if_behind_proxy'] = true;
         p['media.peerconnection.ice.obfuscate_host_addresses'] = true;
         p['media.peerconnection.ice.no_host'] = false;
+        p['media.peerconnection.ice.link_local'] = false;
+        p['media.peerconnection.ice.loopback'] = false;
         p['media.peerconnection.ice.tcp'] = true;
         if (effective.kind === 'socks5' || effective.kind === 'socks4') {
             p['network.proxy.share_proxy_settings'] = false;
@@ -6522,6 +6524,7 @@ const MACOS_CANONICAL_DEFAULT_VOICES = Object.freeze({
     'pt-pt': 'joana',
     'ru-ru': 'milena',
     'nl-nl': 'xander',
+    'nl-be': 'ellen',
     'pl-pl': 'zosia',
     'tr-tr': 'yelda',
     'vi-vn': 'linh',
@@ -6531,11 +6534,57 @@ const MACOS_CANONICAL_DEFAULT_VOICES = Object.freeze({
     'ar-ae': 'majed',
     'ar-eg': 'majed',
     'hi-in': 'lekha',
-    'id-id': 'damayanti'
+    'id-id': 'damayanti',
+    'ms-my': 'amira',
+    'sv-se': 'alva',
+    'he-il': 'carmit',
+    'bg-bg': 'daria',
+    'te-in': 'geeta',
+    'ro-ro': 'ioana',
+    'hr-hr': 'lana',
+    'sk-sk': 'laura',
+    'uk-ua': 'lesya',
+    'el-gr': 'melina',
+    'ca-es': 'montse',
+    'nb-no': 'nora',
+    'bn-in': 'piya',
+    'da-dk': 'sara',
+    'fi-fi': 'satu',
+    'kn-in': 'soumya',
+    'sl-si': 'tina',
+    'hu-hu': 'tunde',
+    'ta-in': 'vani',
+    'cs-cz': 'zuzana'
+});
+
+const MACOS_FAMILY_CANONICAL_DEFAULT_VOICES = Object.freeze({
+    en: 'samantha',
+    es: 'monica',
+    fr: 'thomas',
+    pt: 'luciana',
+    nl: 'xander',
+    zh: 'tingting',
+    ar: 'majed',
+    de: 'anna',
+    it: 'alice',
+    ja: 'kyoko',
+    ko: 'yuna',
+    ru: 'milena',
+    pl: 'zosia',
+    tr: 'yelda',
+    vi: 'linh',
+    th: 'kanya',
+    hi: 'lekha',
+    id: 'damayanti',
+    ms: 'amira'
 });
 
 const MACOS_VOICE_NAME_ALIASES = Object.freeze({
-    majed: ['majed', 'maged']
+    majed: ['majed', 'maged'],
+    montse: ['montse', 'montserrat'],
+    tunde: ['tunde', 'mariska'],
+    piya: ['piya', 'paya'],
+    soumya: ['soumya', 'alpana']
 });
 
 function matchesCanonicalVoiceName(voiceName, canonicalKey) {
@@ -6591,47 +6640,61 @@ function ensureSingleDefaultSpeechVoice(rawVoices, geoLocale, { targetOs = 'wind
     }));
 }
 
-function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
+function sanitizeMacOsSpeechVoices(rawVoices, geoLocale, { hostProcessLocaleIsolated = false } = {}) {
     if (!Array.isArray(rawVoices) || rawVoices.length === 0) return rawVoices;
     const targetPrimary = String(geoLocale?.primaryLang || 'en-US').trim().replace(/_/g, '-').toLowerCase();
     const targetPrimaryFamily = targetPrimary.split('-')[0] || 'en';
     const hostHints = getHostMacLocaleHints();
 
-    // Camoufox's macOS OSXSpeechSynthesizer promotes any voice matching the live host macOS
-    // default voice (e.g. Tingting on a zh_CN Mac) to default=true even when CAMOU_CONFIG
-    // sets isDefault:false. Filter out host-locale Apple compact/default voices whenever the
-    // host locale differs from the profile's target primary locale so strictly one target-locale
-    // voice ever reports default=true.
-    const filtered = rawVoices.filter((v) => {
-        if (!v || typeof v !== 'object') return false;
-        if (process.platform !== 'darwin') return true;
-        const vLang = String(v.lang || '').trim().replace(/_/g, '-').toLowerCase();
-        const vFamily = vLang.split('-')[0];
-        const vName = normalizeVoiceNameKey(v.name);
-        const vUri = String(v.voiceUri || v.voiceURI || '').trim().toLowerCase();
-        const isAppleSystemDefaultCandidate =
-            vUri.includes('com.apple.voice.compact.') ||
-            vUri.includes('com.apple.speech.synthesis.voice.');
-        if (!isAppleSystemDefaultCandidate) return true;
+    // Camoufox 159's `nsSynthVoiceRegistry::SetDefaultVoice()` does not check `IsVoiceListSpoofed()`,
+    // so on macOS `OSXSpeechSynthesizerService` calls `AVSpeechSynthesisVoice(language: nil)` and
+    // promotes the process-default voice URI to `default=true` if present in `CAMOU_CONFIG.voices`.
+    // - When `hostProcessLocaleIsolated` is true (per-profile `.app` bundle wrote `AppleLanguages`
+    //   matching the target profile locale via `syncMacosProfileBundleLocaleDefaults`), `AVSpeechSynthesisVoice`
+    //   resolves to the profile's own target language rather than the host Mac's language, so ALL 184
+    //   stock macOS voices (including `Tingting`/`Meijia`/`Sinji`) stay intact with zero host-locale leak!
+    // - Only when running un-isolated on macOS without a per-profile bundle ID do we fall back to
+    //   dropping the exact host-default compact voice (never sibling regions like zh-TW/zh-HK).
+    const filtered = hostProcessLocaleIsolated
+        ? rawVoices.filter((v) => Boolean(v && typeof v === 'object'))
+        : rawVoices.filter((v) => {
+            if (!v || typeof v !== 'object') return false;
+            if (process.platform !== 'darwin') return true;
+            const vLang = String(v.lang || '').trim().replace(/_/g, '-').toLowerCase();
+            const vFamily = vLang.split('-')[0];
+            const vName = normalizeVoiceNameKey(v.name);
+            const vUri = String(v.voiceUri || v.voiceURI || '').trim().toLowerCase();
+            const isAppleSystemDefaultCandidate =
+                vUri.includes('com.apple.voice.compact.') ||
+                vUri.includes('com.apple.speech.synthesis.voice.');
+            if (!isAppleSystemDefaultCandidate) return true;
 
-        const matchesHostExact = Boolean(vLang && hostHints.exactLocales.has(vLang));
-        const matchesHostFamily = Boolean(vFamily && hostHints.primaryFamilies.has(vFamily));
-        const matchesTargetExact = vLang === targetPrimary;
-        const matchesTargetFamily = vFamily === targetPrimaryFamily;
+            const matchesHostExact = Boolean(vLang && hostHints.exactLocales.has(vLang));
+            const matchesHostFamily = Boolean(vFamily && hostHints.primaryFamilies.has(vFamily));
+            const matchesTargetExact = vLang === targetPrimary;
+            const matchesTargetFamily = vFamily === targetPrimaryFamily;
 
-        if (matchesHostExact && !matchesTargetExact) return false;
-        if (matchesHostFamily && !matchesTargetFamily) return false;
-        // Belt-and-suspenders: if host locale family matches a canonical macOS default voice name
-        // whose locale differs from target primary locale, drop it.
-        if (vLang && matchesCanonicalVoiceName(vName, MACOS_CANONICAL_DEFAULT_VOICES[vLang]) && matchesHostFamily && !matchesTargetExact) {
-            return false;
-        }
-        return true;
-    });
+            if (matchesHostExact && !matchesTargetExact) return false;
+            // Only drop canonical host-default voice when exact host locale matches (or host has no region subtag)
+            const hostHasExactRegion = [...hostHints.exactLocales].some((t) => t.includes('-'));
+            if (!hostHasExactRegion && matchesHostFamily && !matchesTargetFamily) return false;
+            if (
+                vLang &&
+                matchesHostExact &&
+                !matchesTargetExact &&
+                matchesCanonicalVoiceName(vName, MACOS_CANONICAL_DEFAULT_VOICES[vLang])
+            ) {
+                return false;
+            }
+            return true;
+        });
 
     const list = filtered.length > 0 ? filtered : rawVoices;
+    const isAppleCompactVoice = (v) =>
+        String(v?.voiceUri || v?.voiceURI || '').toLowerCase().includes('com.apple.voice.compact.');
     const preferredVoiceName = MACOS_CANONICAL_DEFAULT_VOICES[targetPrimary]
-        || (targetPrimaryFamily === 'ar' ? 'majed' : null);
+        || MACOS_FAMILY_CANONICAL_DEFAULT_VOICES[targetPrimaryFamily]
+        || null;
     let defaultIdx = -1;
     if (preferredVoiceName) {
         defaultIdx = list.findIndex((v) => {
@@ -6642,12 +6705,22 @@ function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
     }
     if (defaultIdx < 0) {
         defaultIdx = list.findIndex(
+            (v) => isAppleCompactVoice(v) && String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex(
             (v) => v?.isDefault && String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
         );
     }
     if (defaultIdx < 0) {
         defaultIdx = list.findIndex(
             (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex(
+            (v) => isAppleCompactVoice(v) && String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase().split('-')[0] === targetPrimaryFamily
         );
     }
     if (defaultIdx < 0) {
@@ -6907,7 +6980,8 @@ async function buildCamoufoxLaunchBundle({
     profileTmpDir = null,
     display = null,
     cloudMode = CLOUD_MODE,
-    isPinnedRelay = false
+    isPinnedRelay = false,
+    hostProcessLocaleIsolated = false
 }) {
     const headless = parseHeadlessMode(requestedMode);
     if (headless === undefined) throw new TypeError('Unknown Camoufox display mode');
@@ -7274,8 +7348,9 @@ async function buildCamoufoxLaunchBundle({
         ? JSON.stringify(profile.overrides, Object.keys(profile.overrides).sort())
         : '';
     const bundleCoreCacheKey = JSON.stringify([
-        'v19',
+        'v20',
         process.platform,
+        Boolean(hostProcessLocaleIsolated),
         String(profile?.id || ''),
         String(executablePath || ''),
         overridesCacheDigest,
@@ -7510,7 +7585,9 @@ async function buildCamoufoxLaunchBundle({
                 });
             }
             if (preset.os === 'macos') {
-                parsedCfg.voices = sanitizeMacOsSpeechVoices(parsedCfg.voices, geoLocale);
+                parsedCfg.voices = sanitizeMacOsSpeechVoices(parsedCfg.voices, geoLocale, {
+                    hostProcessLocaleIsolated: Boolean(hostProcessLocaleIsolated)
+                });
             } else {
                 parsedCfg.voices = normalizeNonMacSpeechVoices(parsedCfg.voices);
             }
@@ -7528,8 +7605,9 @@ async function buildCamoufoxLaunchBundle({
                 const storageInfo = ensureProfileStorage(stableProfileId, getCanonicalProfilesDirectory());
                 const staticCatalogPath = path.join(storageInfo.profileDir, 'camou-static-catalog.json');
                 const cacheKey = JSON.stringify([
-                    'v6',
+                    'v7',
                     process.platform,
+                    Boolean(hostProcessLocaleIsolated),
                     preset.presetId,
                     preset.os,
                     geoLocale.country || '',
@@ -7565,7 +7643,9 @@ async function buildCamoufoxLaunchBundle({
                         parsedCfg['voices:speechd'] = loadedCatalog.voicesSpeechd;
                         delete parsedCfg.voices;
                     } else if (preset.os === 'macos') {
-                        parsedCfg.voices = sanitizeMacOsSpeechVoices(loadedCatalog.voices, geoLocale);
+                        parsedCfg.voices = sanitizeMacOsSpeechVoices(loadedCatalog.voices, geoLocale, {
+                            hostProcessLocaleIsolated: Boolean(hostProcessLocaleIsolated)
+                        });
                     } else {
                         parsedCfg.voices = normalizeNonMacSpeechVoices(loadedCatalog.voices);
                     }
@@ -8060,6 +8140,8 @@ const SELF_AUDIT_FP_SUMMARY_KEYS = Object.freeze([
     'webglVendor',
     'webglRenderer',
     'canvasHash',
+    'canvasWebVerified',
+    'canvasWebRandomized',
     'audioSampleRate',
     'screen',
     'dpr',
@@ -8068,9 +8150,90 @@ const SELF_AUDIT_FP_SUMMARY_KEYS = Object.freeze([
     'voicesCount',
     'webrtcSrflxStatus',
     'webrtcCandidatesCount',
+    'webrtcCandidateBreakdown',
     'mediaDevicesTimedOut',
     'permissionsTimedOut'
 ]);
+
+const SELF_AUDIT_WEB_CANVAS_PROBE_URL = 'http://canvas-probe.camoufox.invalid/';
+
+function buildWebCanvasProbeHtml() {
+    return `<!doctype html><html><head><meta charset="utf-8"></head><body><div id="p"></div><script>
+try {
+  const c = document.createElement('canvas');
+  c.width = 240; c.height = 60;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#f60'; ctx.fillRect(100, 2, 62, 20);
+  ctx.fillStyle = '#1a73e8'; ctx.font = '15px sans-serif';
+  ctx.fillText('Camoufox Studio 🦊 123.45', 4, 18);
+  const u1 = c.toDataURL('image/png');
+  const u2 = c.toDataURL('image/png');
+  const d = ctx.getImageData(0, 0, 240, 60).data;
+  let hi = 0x811c9dc5, lo = 0xcbf29ce4, pxSum = 0, bgNonZero = 0;
+  const bgRowOffset = 58 * 240 * 4;
+  for (let x = 0; x < 32; x++) {
+    const off = bgRowOffset + x * 4;
+    if (d[off] || d[off + 1] || d[off + 2] || d[off + 3]) bgNonZero++;
+  }
+  for (let i = 0; i < d.length; i++) {
+    pxSum += d[i];
+    hi = Math.imul(hi ^ d[i], 0x01000193) >>> 0;
+    if (i & 1) lo = Math.imul(lo ^ d[i], 0x01000193) >>> 0;
+  }
+  document.getElementById('p').dataset.res = JSON.stringify({
+    sameTwoReads: u1 === u2,
+    bgNonZero,
+    pxSum,
+    hash: hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0')
+  });
+} catch (e) {
+  document.getElementById('p').dataset.res = JSON.stringify({ error: String(e) });
+}
+</script></body></html>`;
+}
+
+/**
+ * Run a fast (~80ms), zero-network, zero-SSRF top-level `http://canvas-probe.camoufox.invalid/`
+ * Canvas 2D probe on Tab 1 BEFORE navigating to `file://.../start.html`, then immediately unroute
+ * the virtual URL. Because Gecko FPP exempts `file://` documents from `CanvasRandomization`, this
+ * closes the `file://` self-audit blind spot without opening loopback ports or leaving route hooks.
+ */
+async function runTopLevelWebCanvasProbeOnTab(page, { timeoutMs = 2500 } = {}) {
+    if (!page || typeof page.route !== 'function' || typeof page.goto !== 'function' || typeof page.evaluate !== 'function') {
+        return null;
+    }
+    const probeHtml = buildWebCanvasProbeHtml();
+    const handler = async (route) => {
+        await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: probeHtml
+        });
+    };
+    await page.route(SELF_AUDIT_WEB_CANVAS_PROBE_URL, handler);
+    try {
+        await page.goto(SELF_AUDIT_WEB_CANVAS_PROBE_URL, {
+            waitUntil: 'domcontentloaded',
+            timeout: timeoutMs
+        });
+        const raw = await page.evaluate(() => document.getElementById('p')?.dataset?.res || '');
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed.hash !== 'string' || !/^[0-9a-f]{16}$/i.test(parsed.hash)) {
+            return null;
+        }
+        return {
+            hash: parsed.hash.toLowerCase(),
+            sameTwoReads: Boolean(parsed.sameTwoReads),
+            bgNonZero: Number.isFinite(Number(parsed.bgNonZero)) ? Number(parsed.bgNonZero) : 0,
+            pxSum: Number.isFinite(Number(parsed.pxSum)) ? Number(parsed.pxSum) : 0
+        };
+    } catch {
+        return null;
+    } finally {
+        await page.unroute(SELF_AUDIT_WEB_CANVAS_PROBE_URL, handler).catch(() => {});
+    }
+}
 
 function sanitizeSelfAuditFpSummary(rawSummary) {
     if (!rawSummary || typeof rawSummary !== 'object' || Array.isArray(rawSummary)) {
@@ -8092,7 +8255,12 @@ function sanitizeSelfAuditFpSummary(rawSummary) {
             populated += 1;
             continue;
         }
-        if (key === 'mediaDevicesTimedOut' || key === 'permissionsTimedOut') {
+        if (
+            key === 'mediaDevicesTimedOut' ||
+            key === 'permissionsTimedOut' ||
+            key === 'canvasWebVerified' ||
+            key === 'canvasWebRandomized'
+        ) {
             out[key] = Boolean(val);
             populated += 1;
             continue;
@@ -11404,8 +11572,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         return engine;
     })();
     const dockTask = (browser.kind === 'firefox' || browser.kind === 'camoufox')
-        ? ensureProfileDockExecutable(runtimeRoot, browser, profile)
-        : Promise.resolve({ executable: browser.executable, appPath: null, icnsPath: null });
+        ? ensureProfileDockExecutable(runtimeRoot, browser, profile, {
+            primaryLang: geoLocale.primaryLang,
+            languages: geoLocale.languages
+        })
+        : Promise.resolve({ executable: browser.executable, appPath: null, icnsPath: null, bundleId: null, appleLanguagesIsolated: false });
     const warmBundleTask = browser.kind === 'camoufox'
         ? buildCamoufoxLaunchBundle({
             profile,
@@ -11421,7 +11592,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             profileTmpDir,
             display: options.display,
             cloudMode: effectiveCloudMode,
-            isPinnedRelay: usePinnedRelayForProfile
+            isPinnedRelay: usePinnedRelayForProfile,
+            hostProcessLocaleIsolated: process.platform === 'darwin' && !effectiveCloudMode
         }).catch(() => null)
         : Promise.resolve(null);
 
@@ -11485,7 +11657,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     }
     const branded = brandedSettled.status === 'fulfilled' && brandedSettled.value
         ? brandedSettled.value
-        : { executable: browser.executable, appPath: null, icnsPath: null };
+        : { executable: browser.executable, appPath: null, icnsPath: null, bundleId: null, appleLanguagesIsolated: false };
     let sessionRegistered = false;
     let ownedProfileLease = null;
     const releaseOwnedProfileLease = () => {
@@ -11549,7 +11721,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             profileTmpDir,
             display: options.display,
             cloudMode: effectiveCloudMode,
-            isPinnedRelay: usePinnedRelayForProfile
+            isPinnedRelay: usePinnedRelayForProfile,
+            hostProcessLocaleIsolated: Boolean(branded.appleLanguagesIsolated)
         });
 
         // Clamp persisted xulstore.json window bounds directly against launchBundle's resolved
@@ -12290,7 +12463,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             if (frame !== p.mainFrame()) return;
                             const navUrl = frame.url() || '';
                             tabTracker.onPageNavigated(p, navUrl);
-                            if (!navUrl || navUrl.startsWith('about:') || navUrl.startsWith('file:')) return;
+                            if (!navUrl || navUrl.startsWith('about:') || navUrl.startsWith('file:') || navUrl.startsWith(SELF_AUDIT_WEB_CANVAS_PROBE_URL)) return;
                             const u = new URL(navUrl);
                             trafficRecorder?.setStep?.(`browse:${u.hostname}`);
                             trafficRecorder?.recordTriggerAction?.('page.navigate', `${u.hostname}${u.pathname}`, {}, frame);
@@ -12373,7 +12546,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     try { return String(startTab.url() || '').trim(); } catch { return ''; }
                 })();
                 if (curStartTabUrl !== startPageUrl) {
-                    await startTab.goto(startPageUrl, { waitUntil: 'domcontentloaded' }).catch((err) => {
+                    let startNavUrl = startPageUrl;
+                    if (browser.kind === 'camoufox') {
+                        const webCanvasProbe = await runTopLevelWebCanvasProbeOnTab(startTab).catch(() => null);
+                        if (webCanvasProbe && typeof webCanvasProbe.hash === 'string') {
+                            startNavUrl = `${startPageUrl}#webCanvas=${encodeURIComponent(JSON.stringify(webCanvasProbe))}`;
+                        }
+                    }
+                    await startTab.goto(startNavUrl, { waitUntil: 'domcontentloaded' }).catch((err) => {
                         console.warn(`[Camoufox Studio] start.html navigation error: ${err?.message || err}`);
                     });
                 }
@@ -18707,6 +18887,8 @@ const VAULT_PROXY_HARDENING_PREFS = Object.freeze({
     'media.peerconnection.ice.proxy_only_if_behind_proxy': true,
     'media.peerconnection.ice.obfuscate_host_addresses': true,
     'media.peerconnection.ice.no_host': false,
+    'media.peerconnection.ice.link_local': false,
+    'media.peerconnection.ice.loopback': false,
     'media.peerconnection.ice.tcp': true
 });
 const VAULT_LOCAL_PATH_KEYS = new Set([
@@ -29480,6 +29662,9 @@ export const __serverTestHooks = {
     normalizeNonMacSpeechVoices,
     ensureSingleDefaultSpeechVoice,
     normalizeVoiceNameKey,
+    buildWebCanvasProbeHtml,
+    runTopLevelWebCanvasProbeOnTab,
+    SELF_AUDIT_WEB_CANVAS_PROBE_URL,
     getHostAppleSiliconInfo,
     getHostAppleSiliconGeneration,
     resolveHostWebgpuBlacklistPolicy,
