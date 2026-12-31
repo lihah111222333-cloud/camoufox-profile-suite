@@ -5,6 +5,7 @@
 import { useI18n } from "../i18n";
 import { useState } from "react";
 import type { Me, Project, Shell } from "../api";
+import type { CloudProfileRow } from "../profileList";
 import { useTheme } from "../theme";
 
 export type View = "profiles" | "accounts" | "cloudConsole" | "suiteLab" | "apiCli" | "sharedWithMe" | "proxies" | "extensions" | "bookmarks" | "assistants" | "trash" | "users";
@@ -111,6 +112,7 @@ function StudioMark() {
 
 export function Sidebar({
   projects,
+  cloudByProject,
   active,
   shell,
   me,
@@ -127,6 +129,7 @@ export function Sidebar({
   onAdminLock,
 }: {
   projects: Project[];
+  cloudByProject?: ReadonlyMap<string, readonly CloudProfileRow[]>;
   active: Project | null;
   shell: Shell;
   me: Me | null;
@@ -257,7 +260,12 @@ export function Sidebar({
                       </svg>
                       <span className="ellipsis">{p.name}</span>
                     </span>
-                    <span className="count">{p.profile_count}</span>
+                    <span className="count">
+                      {p.profile_count}
+                      {p.origin === "local" && cloudByProject?.has(p.id) && (
+                        <span title={isZh ? "仅云端环境数" : "Additional cloud-only environments"}> +{cloudByProject.get(p.id)!.length}☁</span>
+                      )}
+                    </span>
                   </button>
                   {menu === p.id && (
                     <div className="projectMenu">

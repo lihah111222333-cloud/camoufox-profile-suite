@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type CloudSyncProfile } from "./api";
 
-type Snapshot = { scope: string; profiles: CloudSyncProfile[]; failed: boolean };
+type Snapshot = { scope: string; profiles: CloudSyncProfile[]; localProfileIds: string[]; failed: boolean };
 
 /** Keep gateway latency independent of local refreshes and discard replies from a previous login. */
 export function useAdminCloudProfiles(scope: string | null) {
@@ -20,10 +20,10 @@ export function useAdminCloudProfiles(scope: string | null) {
       if (pending || document.visibilityState === "hidden") return;
       pending = true;
       try {
-        const { profiles } = await api.cloudSyncListCloud({ adminWorkspace: true });
-        if (!disposed) setSnapshot({ scope, profiles, failed: false });
+        const { profiles, localProfileIds = [] } = await api.cloudSyncListCloud({ adminWorkspace: true });
+        if (!disposed) setSnapshot({ scope, profiles, localProfileIds, failed: false });
       } catch {
-        if (!disposed) setSnapshot({ scope, profiles: [], failed: true });
+        if (!disposed) setSnapshot({ scope, profiles: [], localProfileIds: [], failed: true });
       } finally {
         pending = false;
       }
@@ -43,6 +43,7 @@ export function useAdminCloudProfiles(scope: string | null) {
   const current = snapshot?.scope === scope ? snapshot : null;
   return {
     profiles: current?.profiles ?? [],
+    localProfileIds: current?.localProfileIds ?? [],
     loading: !!scope && !current,
     failed: !!current?.failed,
     refresh: () => refresh.current(),

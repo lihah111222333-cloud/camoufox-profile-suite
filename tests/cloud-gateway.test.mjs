@@ -182,7 +182,8 @@ test('cloud gateway enforces RBAC, no-direct-egress, secret redaction, and insta
 
         // 7. Sub-user sees redacted secrets & cannot export cookies or access admin endpoints
         const subProfilesRes = await fetch(`${base}/api/profiles`, { headers: { Cookie: subCookie } });
-        const subProfiles = (await subProfilesRes.json()).profiles;
+        const { profiles: subProfiles, viewerId } = await subProfilesRes.json();
+        assert.equal(viewerId, subData.user.id);
         const p1 = subProfiles.find((p) => p.id === 'prof-1');
         assert.ok(p1);
         assert.equal(p1.account_password, '••••••••');

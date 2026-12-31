@@ -1866,6 +1866,7 @@ test('1. Grant isolation, full unmasked email & non-credential metadata, zero se
         const wsARes = await h.api('GET', '/api/workspaces/accounts', { cookie: memberA.cookie });
         assert.equal(wsARes.status, 200, `Workspace list failed: ${wsARes.text}`);
         assert.equal(wsARes.json.ok, true);
+        assert.equal(wsARes.json.viewerId, memberA.id);
         assert.equal(wsARes.json.items.length, 2);
 
         const emailsA = wsARes.json.items.map((x) => x.email).sort();
@@ -1919,6 +1920,7 @@ test('1. Grant isolation, full unmasked email & non-credential metadata, zero se
         // memberB sees 0 accounts & cannot launch acc1
         const wsBRes = await h.api('GET', '/api/workspaces/accounts', { cookie: memberB.cookie });
         assert.equal(wsBRes.status, 200);
+        assert.equal(wsBRes.json.viewerId, memberB.id);
         assert.equal(wsBRes.json.items.length, 0);
 
         const memberBLaunchAcc1 = await h.api('POST', `/api/workspaces/accounts/${acc1.accountId}/launch`, {
@@ -1933,6 +1935,12 @@ test('1. Grant isolation, full unmasked email & non-credential metadata, zero se
             body: {}
         });
         assert.equal(memberALaunchAcc3.status, 403);
+
+        // A broken response from the store must never look like a successful empty list.
+        h.vaultStore.listWorkspaceAccountsForUser = async () => ({ items: null });
+        const broken = await h.api('GET', '/api/workspaces/accounts', { cookie: memberB.cookie });
+        assert.equal(broken.status, 502);
+        assert.equal(broken.json.code, 'invalid_workspace_list');
     } finally {
         await h.close();
     }

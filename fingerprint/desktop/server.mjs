@@ -26040,9 +26040,15 @@ if res.returncode != 0:
             if (res.status !== 200 || !res.json?.ok) {
                 throw new RpcError(res.status || 502, res.json?.error || `获取云端环境列表失败 (HTTP ${res.status})`);
             }
+            if (!Array.isArray(res.json.profiles)) {
+                throw new RpcError(502, '云端环境列表格式无效。', 'invalid_cloud_profile_list');
+            }
             return {
                 ok: true,
-                profiles: Array.isArray(res.json.profiles) ? res.json.profiles : [],
+                profiles: res.json.profiles,
+                // A project-scoped list cannot see local copies filed elsewhere.
+                // Send only IDs to the administrator UI, never to the gateway.
+                ...(home ? { localProfileIds: state.profiles.map(p => p.id) } : {}),
                 projects: Array.isArray(res.json.projects) ? res.json.projects : [],
                 proxies: Array.isArray(res.json.proxies) ? res.json.proxies : []
             };

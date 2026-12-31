@@ -2506,6 +2506,7 @@ export interface CloudSyncProfile {
 export interface CloudSyncListResult {
   ok: boolean;
   profiles: CloudSyncProfile[];
+  localProfileIds?: string[];
   projects: { id: string; name: string }[];
   proxies: { id: string; label: string }[];
 }

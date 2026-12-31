@@ -13,7 +13,7 @@ import { LocalProfileDisplay } from "./components/LocalProfileDisplay";
 import { canManage, deletionPrompt, latestLocalRefresh, localCommitNotice, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
 import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
-import { adminCloudScope, cloudOnlyProfiles, filterProfiles, isProfileActive, type CloudProfileRow } from "./profileList";
+import { adminCloudScope, cloudOnlyProfiles, filterProfiles, groupCloudProfiles, isProfileActive, type CloudProfileRow } from "./profileList";
 import { useAdminCloudProfiles } from "./useAdminCloudProfiles";
 import { Sidebar, type View } from "./components/Sidebar";
 import { IconButton } from "./components/Icon";
@@ -609,8 +609,7 @@ export function App() {
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
   const ready = shell !== null && !adminGateLocked && !inUserWorkspace && (local || shell.signed_in);
-  // Sidebar projects belong to this machine. Only the unscoped environment list spans the gateway.
-  const cloud = useAdminCloudProfiles(ready && view === "profiles" && !active ? adminCloudScope(shell) : null);
+  const cloud = useAdminCloudProfiles(ready && view === "profiles" && active?.origin !== "team" ? adminCloudScope(shell) : null);
 
   useEffect(() => {
     if (!shell || adminGateLocked || inUserWorkspace) return;
@@ -1293,7 +1292,9 @@ export function App() {
   // Tags in use. Groups were a second, weaker version of this — one label where
   // a tag list allows several — and two ways to sort the same profiles is one
   // too many. Projects are the unit that carries access, so nothing was lost.
-  const cloudOnly = cloudOnlyProfiles(profiles, cloud.profiles);
+  const allCloudOnly = cloudOnlyProfiles(profiles, cloud.profiles, cloud.localProfileIds);
+  const cloudByProject = groupCloudProfiles(projects, cloud.profiles, allCloudOnly);
+  const cloudOnly = active ? cloudByProject.get(active.id) ?? [] : allCloudOnly;
   const listed = [...cloudOnly, ...profiles];
   const tags = Array.from(new Set(listed.flatMap((p) => p.tags))).sort();
   // Stages in use, lower-cased so "Banned" and "banned" are one filter.
@@ -1683,6 +1684,7 @@ export function App() {
       )}
       <Sidebar
         projects={projects}
+        cloudByProject={cloudByProject}
         active={active}
         shell={shell}
         me={me}
@@ -2802,7 +2804,7 @@ export function App() {
             them looking for a profile list that was never theirs. */}
         <Suspense fallback={null}>
         {view === "cloudConsole" && (
-          <CloudConsoleView isZh={isZh} />
+          <CloudConsoleView isZh={isZh} studioUsername={shell.admin_gate_user?.username} />
         )}
 
         {view === "suiteLab" && (

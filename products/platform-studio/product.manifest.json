@@ -3,7 +3,7 @@
   "id": "platform-studio",
   "displayName": "Camoufox Studio",
   "description": "Internal full-featured administrator desktop suite and knock-protected cloud gateway.",
-  "version": "1.1.100",
+  "version": "1.1.101",
   "minCoreVersion": "1.0.192",
   "targets": [
     "macos-dmg",

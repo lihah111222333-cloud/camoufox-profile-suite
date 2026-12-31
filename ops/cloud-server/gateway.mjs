@@ -5044,8 +5044,12 @@ export function createCloudGateway({
                     userId: user.id,
                     activeStreamsByAccountId
                 });
-                const items = Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
-                sendJson(res, 200, { ok: true, items });
+                const items = Array.isArray(result) ? result : result?.items;
+                if (!Array.isArray(items)) {
+                    sendJson(res, 502, { ok: false, code: 'invalid_workspace_list', error: '已分配账号列表格式无效' });
+                    return;
+                }
+                sendJson(res, 200, { ok: true, viewerId: user.id, items });
             } catch (err) {
                 sendVaultApiError(res, err);
             }
@@ -7058,7 +7062,7 @@ export function createCloudGateway({
                     allowRawSecretReveal: effectiveAllowRawSecretReveal
                 }));
             }
-            sendJson(res, 200, { ok: true, profiles: visible, directEgressDisabled: disableDirectEgress });
+            sendJson(res, 200, { ok: true, viewerId: user.id, profiles: visible, directEgressDisabled: disableDirectEgress });
             return;
         }
 

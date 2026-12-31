@@ -321,8 +321,10 @@ test('admin home and an independently signed-in sync dialog list and pull profil
     assert.equal(other.isAdmin, true);
     const home = await H.handleRpc('cloud_sync_list_cloud', { adminWorkspace: true });
     assert.deepEqual(home.profiles, [{ id: 'opsadmin' }]);
+    assert.ok(Array.isArray(home.localProfileIds));
     const dialog = await H.handleRpc('cloud_sync_list_cloud', {});
     assert.deepEqual(dialog.profiles, [{ id: 'boss' }]);
+    assert.equal(dialog.localProfileIds, undefined);
 
     const homePull = await H.handleRpc('cloud_sync_pull', {
         profileIds: ['profhome'],

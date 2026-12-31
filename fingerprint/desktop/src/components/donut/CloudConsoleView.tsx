@@ -52,6 +52,7 @@ export function CloudConsoleView({
   fullScreen = false,
   version,
   workspaceMode,
+  studioUsername,
   localBrowsing,
   onSwitchWorkspaceMode,
 }: {
@@ -59,6 +60,7 @@ export function CloudConsoleView({
   fullScreen?: boolean;
   version?: string;
   workspaceMode?: "admin" | "user";
+  studioUsername?: string;
   localBrowsing?: { labels: boolean; menu: boolean; workspaces: boolean };
   onSwitchWorkspaceMode?: (mode: "admin" | "user") => void;
 }) {
@@ -73,6 +75,7 @@ export function CloudConsoleView({
   const [showConfig, setShowConfig] = useState(false);
   const [showSyncModal, setShowSyncModal] = useState(false);
   const [frameKey, setFrameKey] = useState(1);
+  const [consoleUser, setConsoleUser] = useState<{ frame: number; username: string } | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [appUpdate, setAppUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -279,17 +282,19 @@ export function CloudConsoleView({
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== window.location.origin) return;
-      const data = ev.data as { type?: string } | null;
+      if (ev.origin !== window.location.origin || !iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
+      const data = ev.data as { type?: string; username?: string } | null;
       if (data?.type === "camoufox:cloud-auth-ready") {
+        setConsoleUser(typeof data.username === "string" ? { frame: frameKey, username: data.username } : null);
         void runUpdateCheck(true);
       } else if (data?.type === "camoufox:cloud-auth-logout") {
+        setConsoleUser(null);
         setAppUpdate(null);
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [runUpdateCheck]);
+  }, [runUpdateCheck, frameKey]);
 
   useEffect(() => {
     void refreshLocalStatus();
@@ -454,6 +459,7 @@ export function CloudConsoleView({
   };
 
   const proxyUrl = `${window.location.origin}/cloud-proxy/`;
+  const cloudUsername = probe?.ok && consoleUser?.frame === frameKey ? consoleUser.username : "";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12, height: fullScreen ? "100vh" : "calc(100vh - 96px)", minHeight: 560, padding: fullScreen ? 14 : 0, boxSizing: "border-box" }}>
@@ -849,6 +855,13 @@ export function CloudConsoleView({
         )}
       </div>
 
+      {studioUsername && cloudUsername && studioUsername !== cloudUsername && (
+        <div className="notice warnBar" role="status">
+          {isZh
+            ? `Studio 使用 ${studioUsername}，云端控制台使用 ${cloudUsername}。已分配账号仅按云端用户显示。切换时请在控制台左下角退出并重新登录。`
+            : `Studio is signed in as ${studioUsername}. Assignments use the console account ${cloudUsername}. To switch, sign out at the bottom left of the console and sign in again.`}
+        </div>
+      )}
       {/* Embedded Cloud Console (via TLS-pinned local loopback /cloud-proxy/) */}
       <div
         className="card"

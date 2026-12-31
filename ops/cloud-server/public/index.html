@@ -164,6 +164,11 @@
     .main { flex: 1; padding: 22px 26px; overflow: auto; }
     .header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
     .header-row h2 { font-size: 19px; }
+    .environment-switch { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:14px; }
+    .environment-switch button[aria-pressed="true"] { background:rgba(59,130,246,.16); border-color:#528ee8; color:#fff; }
+    .environment-switch .muted { margin-left:auto; font-size:12px; overflow-wrap:anywhere; }
+    #tab-profiles[data-list="profiles"] #vaultWorkspacesCard,
+    #tab-profiles[data-list="accounts"] :is(#lineAProfilesCard, #filterProject, #btnNewProfile) { display:none; }
     .pill {
       display: inline-flex;
       align-items: center;
@@ -674,6 +679,13 @@
             <button id="btnNewProfile" class="primary">+ 新建环境</button>
           </div>
         </div>
+        <div class="environment-switch" role="group" aria-label="环境类型">
+          <button type="button" data-list="all" aria-pressed="true">全部</button>
+          <button type="button" data-list="profiles" aria-pressed="false">普通环境 <span id="ordinaryCount">…</span></button>
+          <button type="button" data-list="accounts" aria-pressed="false">已分配账号 <span id="assignedCount">…</span></button>
+          <span class="muted">云端用户 <strong id="workspaceUser"></strong></span>
+        </div>
+        <div id="environmentStatus" role="status" class="hidden" style="margin-bottom:12px"></div>
         <div id="localSyncBar" class="card hidden" style="padding:10px 14px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;border-color:rgba(59,130,246,0.35);background:rgba(30,41,59,0.55);">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <span class="pill ok" id="localSyncBadge">⚡ 本地引擎已就绪</span>
@@ -1200,6 +1212,7 @@
         presets: [],
         profiles: [],
         vaultWorkspaces: [],
+        listErrors: null,
         users: [],
         ipBlacklist: [],
         audit: [],
@@ -1250,6 +1263,7 @@
       let alertTimer = null;
       let profilePollTimer = null;
       let profilesRefreshInFlight = false;
+      let listGeneration = 0;
       let lastProfilesLoadedAt = 0;
       let updateOpInFlight = false;
       let healthWaitCancelled = false;
@@ -1573,6 +1587,7 @@
 
       function showLogin() {
         stopProfilePolling();
+        ++listGeneration;
         healthWaitCancelled = true;
         closeViewerOverlay({ refresh: false });
         closeModal();
@@ -1583,7 +1598,15 @@
         state.isAdmin = false;
         state.projectGrants = [];
         state.profileGrants = [];
+        state.profiles = [];
         state.vaultWorkspaces = [];
+        state.listErrors = null;
+        document.getElementById('profilesBody').replaceChildren();
+        document.getElementById('vaultWorkspacesBody').replaceChildren();
+        document.getElementById('workspaceUser').textContent = '';
+        document.getElementById('environmentStatus').className = 'hidden';
+        document.getElementById('filterProject').value = '';
+        selectEnvironmentList('all');
         state.updateStatus = null;
         state.gitCheck = null;
         state.telemetryEvents = [];
@@ -1632,10 +1655,13 @@
         document.getElementById('appView').classList.remove('hidden');
         try {
           if (window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: 'camoufox:cloud-auth-ready' }, window.location.origin);
+            window.parent.postMessage({ type: 'camoufox:cloud-auth-ready', username: state.me.username }, window.location.origin);
           }
         } catch {}
         document.getElementById('meName').textContent = state.me.username;
+        document.getElementById('workspaceUser').textContent = state.me.username;
+        document.getElementById('ordinaryCount').textContent = '…';
+        document.getElementById('assignedCount').textContent = '…';
         document.getElementById('meRole').textContent = state.me.role;
         document.querySelectorAll('.admin-only').forEach((el) => {
           el.classList.toggle('hidden', !state.isAdmin);
@@ -1724,20 +1750,63 @@
         });
       }
 
-      async function fetchVaultWorkspacesSafe() {
-        try {
-          const res = await fetch('/api/workspaces/accounts', {
-            method: 'GET',
-            headers: { 'Content-Type': 'application/json' }
-          });
-          if (!res.ok) {
-            return [];
+      function selectEnvironmentList(list) {
+        document.getElementById('tab-profiles').dataset.list = list;
+        document.querySelectorAll('.environment-switch button').forEach(button => {
+          button.setAttribute('aria-pressed', String(button.dataset.list === list));
+        });
+        renderEnvironmentStatus();
+      }
+
+      function renderEnvironmentStatus() {
+        const status = document.getElementById('environmentStatus');
+        const list = document.getElementById('tab-profiles').dataset.list;
+        const messages = [];
+        if (state.me && state.listErrors) {
+          const errors = Object.values(state.listErrors);
+          if (errors.length) messages.push(errors.join('，') + '。请点击上方“刷新”重试。');
+          if (list !== 'profiles' && !state.listErrors.items && !state.vaultWorkspaces.length) {
+            messages.push('当前云端用户没有已分配账号。账号库按用户单独授权，与普通环境的项目权限分开。');
           }
-          const data = await res.json().catch(() => ({}));
-          return Array.isArray(data?.items) ? data.items : [];
-        } catch {
+          if (list === 'profiles' && !state.listErrors.profiles && !state.profiles.length) {
+            messages.push('当前云端用户没有可见的普通环境。');
+          }
+        }
+        status.className = !messages.length ? 'hidden' : Object.keys(state.listErrors).length ? 'warn-box' : 'muted';
+        status.textContent = messages.join(' ');
+      }
+
+      async function loadEnvironmentLists() {
+        const viewer = state.me;
+        if (!viewer) return;
+        const generation = ++listGeneration;
+        const [ordinary, assigned] = await Promise.allSettled([
+          api('/api/profiles'), api('/api/workspaces/accounts')
+        ]);
+        if (generation !== listGeneration || viewer !== state.me) return;
+        // A separate console window may have changed the cloud login mid-refresh.
+        if ([ordinary, assigned].some(r => r.status === 'fulfilled' && r.value?.viewerId && r.value.viewerId !== viewer.id)) {
+          showLogin();
+          const error = document.getElementById('loginError');
+          error.textContent = '云端用户已变更，请重新登录以确认当前账号。';
+          error.classList.remove('hidden');
+          return;
+        }
+        state.listErrors = {};
+        function readList(result, key, label, counter) {
+          const rows = result.status === 'fulfilled' && result.value?.ok !== false ? result.value?.[key] : null;
+          const valid = Array.isArray(rows);
+          document.getElementById(counter).textContent = valid ? String(rows.length) : '加载失败';
+          if (valid) return rows;
+          const status = result.reason?.status;
+          state.listErrors[key] = label + '加载失败' + (status ? ' (HTTP ' + status + ')' : '');
           return [];
         }
+        state.profiles = readList(ordinary, 'profiles', '普通环境', 'ordinaryCount');
+        state.vaultWorkspaces = readList(assigned, 'items', '已分配账号', 'assignedCount');
+        lastProfilesLoadedAt = Date.now();
+        renderEnvironmentStatus();
+        renderProfiles();
       }
 
       async function loadProfilesOnly() {
@@ -1745,15 +1814,8 @@
         profilesRefreshInFlight = true;
         try {
           await ensureSharedQr().catch(() => {});
-          const [profs, vaultItems] = await Promise.all([
-            api('/api/profiles'),
-            fetchVaultWorkspacesSafe()
-          ]);
-          state.profiles = profs.profiles || [];
-          state.vaultWorkspaces = vaultItems;
-          lastProfilesLoadedAt = Date.now();
-          renderProfiles();
-          scheduleAutoProxyChecks();
+          await loadEnvironmentLists();
+          if (state.me) scheduleAutoProxyChecks();
         } finally {
           profilesRefreshInFlight = false;
         }
@@ -2763,19 +2825,17 @@
       }
 
       async function loadAll() {
-        const [projs, prox, profs, pres, vaultItems] = await Promise.all([
+        const viewer = state.me;
+        const [projs, prox, pres] = await Promise.all([
           api('/api/projects'),
           canAccessProxies() ? api('/api/proxies').catch(() => ({ proxies: [] })) : Promise.resolve({ proxies: [] }),
-          api('/api/profiles'),
           api('/api/presets').catch(() => ({ presets: [] })),
-          fetchVaultWorkspacesSafe()
+          loadEnvironmentLists()
         ]);
+        if (!viewer || viewer !== state.me) return;
         state.projects = projs.projects || [];
         state.proxies = prox.proxies || [];
-        state.profiles = profs.profiles || [];
-        state.vaultWorkspaces = vaultItems;
         state.presets = Array.isArray(pres.presets) ? pres.presets : (pres.presets?.presets || []);
-        lastProfilesLoadedAt = Date.now();
 
         if (state.isAdmin) {
           const [u, bl, a, tel, telLogs, telComp, upd, rels] = await Promise.all([
@@ -2788,6 +2848,7 @@
             api('/api/admin/update/status').catch(() => null),
             api('/api/releases/latest').catch(() => null)
           ]);
+          if (viewer !== state.me) return;
           state.users = u.users || [];
           state.ipBlacklist = Array.isArray(bl?.items) ? bl.items : [];
           state.audit = a.logs || [];
@@ -3615,7 +3676,7 @@
         const filterSel = document.getElementById('filterProject');
         const localBar = document.getElementById('localSyncBar');
         const subEl = document.getElementById('profilesSubtitle');
-        if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA);
+        if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA || !!state.listErrors?.profiles);
         if (filterSel) filterSel.classList.toggle('hidden', hideEmptyLineA);
         if (hideEmptyLineA) {
           if (!state.localSync?.localRunnerReady && localBar) {
@@ -7486,7 +7547,13 @@
         };
       });
 
-      document.getElementById('filterProject').onchange = () => renderProfiles();
+      document.querySelectorAll('.environment-switch button').forEach(button => {
+        button.onclick = () => selectEnvironmentList(button.dataset.list);
+      });
+      document.getElementById('filterProject').onchange = () => {
+        selectEnvironmentList('profiles');
+        renderProfiles();
+      };
       document.getElementById('btnRefreshProfiles').onclick = () => {
         void loadProfilesOnly().catch((e) => showAlert(e.message));
         void refreshLocalSyncStatus();
