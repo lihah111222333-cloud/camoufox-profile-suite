@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withStudioPopupConfig } from '../../fingerprint/desktop/browser-popup.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,6 +70,9 @@ function patchCamoufoxCfgIdempotent(cfgPath, snippetText) {
         next = `${existing.trimEnd()}\n\n${trimmedSnippet}\n`;
     }
 
+    // Studio's popup observer shares the packaged AutoConfig entry point, but
+    // runs independently of the camera and only on opted-in desktop launches.
+    next = withStudioPopupConfig(next);
     if (fs.existsSync(cfgPath) && fs.readFileSync(cfgPath, 'utf8') === next) {
         return false;
     }

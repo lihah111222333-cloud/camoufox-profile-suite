@@ -772,6 +772,7 @@ import {
 } from '../shared/zstd-stream-sync.mjs';
 import { authenticateCloudUpdateCredentials, createDesktopAppUpdater } from './app-updater.mjs';
 import { createDesktopTelemetry } from './telemetry.mjs';
+import { createPopupSession } from './browser-popup.mjs';
 import { createCameraTelemetry, normalizeErrCode } from './camera-telemetry.mjs';
 import {
     createProfileTelemetryObserver,
@@ -11452,6 +11453,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     profileRuntimeProxyAlerts.delete(profile.id);
     let effectiveNetworkConfig = networkConfig || null;
     let telemetryObserver = null;
+    const browserSessionId = crypto.randomUUID();
+    let popupSession = null;
     const emitProfileTelemetryEvent = (ev) => {
         if (effectiveCloudMode || !ev || typeof ev !== 'object') return;
         try {
@@ -11470,6 +11473,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         telemetryObserver = createProfileTelemetryObserver({
             profileId: profile.id,
             profileName: safeTelemetryProfileName,
+            browserSessionId,
             proxySummary: buildTelemetryProxySummary({ proxy, effectiveNetworkConfig: networkConfig }),
             emitEvent: emitProfileTelemetryEvent
         });
@@ -12033,6 +12037,16 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         }
 
         const launchedAtMs = Date.now();
+        if (browser.kind === 'camoufox' && !effectiveCloudMode) {
+            let telemetryEnabled = false;
+            try { telemetryEnabled = Boolean(telemetryObserver && getAdminTelemetry().isEnabled?.()); } catch {}
+            popupSession = createPopupSession({
+                tmpDir: profileTmpDir,
+                observer: telemetryObserver,
+                telemetryEnabled
+            });
+            nativeLogEnv = { ...nativeLogEnv, ...popupSession.env };
+        }
         let pollTimer = null;
         let flushTimer = null;
         let closingPromise = null;
@@ -12077,6 +12091,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     context: {
                         action: 'open',
                         launchMode,
+                        browserSessionId,
+                        popupObserver: popupSession?.status(),
                         profileId: profile.id,
                         profileName: safeTelemetryProfileName,
                         presetId: preset?.presetId || null,
@@ -12148,6 +12164,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         const cleanupSession = () => {
             session.closing = true;
+            const popupObserver = popupSession?.close();
             let anomalyCounts = null;
             try {
                 anomalyCounts = session.telemetryObserver?.getAnomalyCounts?.() || null;
@@ -12166,6 +12183,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         message: `[profile-session] close ${safeTelemetryProfileLabel} (${exitReason}, ${durationMs}ms)`,
                         context: {
                             action: 'close',
+                            browserSessionId,
+                            popupObserver,
+                            popupCounts: session.telemetryObserver?.getPopupCounts?.(),
                             profileId: profile.id,
                             profileName: safeTelemetryProfileName,
                             presetId: preset?.presetId || null,
@@ -13512,7 +13532,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 }
                 console.warn(`[Camoufox Studio] Playwright recorded context fallback to direct spawn: ${pwErr?.message || pwErr}`);
                 await finalizeTrafficRecorder();
-                nativeLogEnv = launchBundle.env;
+                nativeLogEnv = { ...launchBundle.env, ...popupSession?.env };
             }
         }
 
@@ -13620,6 +13640,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
         }
         if (!sessionRegistered) {
+            popupSession?.close();
             try { telemetryObserver?.detach?.(); } catch { /* ignore */ }
             try { relay?.close(); } catch { /* ignore */ }
             releaseOwnedProfileLease();

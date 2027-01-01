@@ -192,7 +192,7 @@ export function buildAppHotPatch(edition, version) {
 
     // Auto-stage every top-level runtime module (*.mjs / *.py) in fingerprint/desktop/
     // so newly added desktop modules (e.g. camera-fingerprint.mjs) are never silently omitted.
-    const requiredCoreModules = ['cloud-bridge.mjs', 'app-updater.mjs', 'telemetry.mjs', 'log-collector.mjs', 'browser-telemetry.mjs', 'netd-bridge.mjs', 'camera-fingerprint.mjs'];
+    const requiredCoreModules = ['cloud-bridge.mjs', 'app-updater.mjs', 'telemetry.mjs', 'log-collector.mjs', 'browser-telemetry.mjs', 'browser-popup.mjs', 'netd-bridge.mjs', 'camera-fingerprint.mjs'];
     for (const reqFile of requiredCoreModules) {
         const abs = path.join(desktopDir, reqFile);
         if (!fs.existsSync(abs)) {

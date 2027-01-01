@@ -21,6 +21,7 @@ const NEW_TELEMETRY_CATEGORIES = [
     'profile-session',
     'net-anomaly',
     'browser-net-error',
+    'browser-popup',
     'page-diagnostic-snapshot'
 ];
 
@@ -228,7 +229,7 @@ assert not hasattr(hud, "onChooseTranslateTab_")
     assert.equal(result.status, 0, result.stderr);
 });
 
-test('ops/cloud-server/public/index.html includes all 6 new telemetry categories, badges, and valid JS', () => {
+test('ops/cloud-server/public/index.html includes all new telemetry categories, badges, and valid JS', () => {
     const html = fs.readFileSync(CLOUD_INDEX_PATH, 'utf8');
 
     const selectMatch = html.match(/<select id="telFilterCategory"[^>]*>([\s\S]*?)<\/select>/);
@@ -257,11 +258,14 @@ test('ops/cloud-server/public/index.html includes all 6 new telemetry categories
     assert.doesNotThrow(() => new vm.Script(scriptMatch[1]), 'inline script must be syntactically valid JS');
 });
 
-test('packaging, Studio sync, and distribution scripts all wire browser-telemetry.mjs', () => {
+test('packaging, Studio sync, and distribution scripts require browser telemetry and popup modules', () => {
     const publishSrc = fs.readFileSync(PUBLISH_SCRIPT_PATH, 'utf8');
     const syncSrc = fs.readFileSync(SYNC_SCRIPT_PATH, 'utf8');
     const checkDistSrc = fs.readFileSync(CHECK_DIST_SCRIPT_PATH, 'utf8');
 
+    assert.match(publishSrc, /requiredCoreModules\s*=\s*\[[^\]]*'browser-popup\.mjs'/);
+    assert.ok(syncSrc.includes("'desktop/browser-popup.mjs'"));
+    assert.ok(checkDistSrc.includes("'fingerprint/desktop/browser-popup.mjs'"));
     assert.ok(
         publishSrc.includes("path.join(desktopDir, 'browser-telemetry.mjs')"),
         'publish-app-release.mjs must stage browser-telemetry.mjs'

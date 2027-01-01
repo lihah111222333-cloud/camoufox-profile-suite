@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { withStudioPopupConfig } from './browser-popup.mjs';
 
 const __brandingDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -3167,6 +3168,15 @@ async function buildMacosProfileWrapperPureNode({
     const rDir = path.join(cDir, 'Resources');
     const plistPath = path.join(cDir, 'Info.plist');
 
+    // OTA clients may still clone a pre-update base app. Refresh only the
+    // private wrapper, before signing, and leave stock browsers untouched.
+    const cfg = path.join(rDir, 'camoufox.cfg');
+    if (fs.existsSync(cfg) && fs.existsSync(path.join(rDir, 'defaults', 'pref', 'autoconfig.js'))) {
+        const original = fs.readFileSync(cfg, 'utf8');
+        const updated = withStudioPopupConfig(original);
+        if (updated !== original) fs.writeFileSync(cfg, updated);
+    }
+
     // 3. Optional enhancement: draw numbered badge icon if PyObjC is safely available
     const pyObjcBin = resolvePyObjcPythonSync();
     if (pyObjcBin && srcIcns && fs.existsSync('/usr/bin/iconutil')) {
@@ -3360,7 +3370,7 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile,
 
     const labelHash = crypto.createHash('sha256').update(displayLabel).digest('hex').slice(0, 16);
     const desiredMeta = {
-        brandVersion: 13,
+        brandVersion: 14,
         srcApp,
         serial,
         labelHash,

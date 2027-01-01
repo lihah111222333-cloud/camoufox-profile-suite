@@ -16,6 +16,7 @@ const requiredDesktopRuntimeModules = [
     'fingerprint/desktop/telemetry.mjs',
     'fingerprint/desktop/log-collector.mjs',
     'fingerprint/desktop/browser-telemetry.mjs',
+    'fingerprint/desktop/browser-popup.mjs',
     'fingerprint/desktop/netd-bridge.mjs',
     'fingerprint/desktop/camera-fingerprint.mjs'
 ];

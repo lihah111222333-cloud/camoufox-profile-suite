@@ -36,6 +36,7 @@ export const REQUIRED_DESKTOP_MODULES = [
     'desktop/log-collector.mjs',
     'desktop/boot-crash-reporter.mjs',
     'desktop/browser-telemetry.mjs',
+    'desktop/browser-popup.mjs',
     'desktop/netd-bridge.mjs',
     'desktop/camera-fingerprint.mjs',
     'shared/proxy-qr.mjs',

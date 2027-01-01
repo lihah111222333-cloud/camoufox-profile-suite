@@ -632,9 +632,11 @@ test('log collector persists file cursors across restarts so rotated historical 
 test('stage-resources stages full shared/ modules (proxy-qr.mjs) and verifyStagedEsmImports catches missing relative modules', async () => {
     const { verifyStagedEsmImports } = await import('../fingerprint/desktop/scripts/stage-resources.mjs');
     const stageSrc = fs.readFileSync(path.resolve('fingerprint/desktop/scripts/stage-resources.mjs'), 'utf8');
-    const winSrc = fs.readFileSync(path.resolve('fingerprint/desktop/scripts/build-windows.mjs'), 'utf8');
+    const { collectWindowsSuiteCopyPlan } = await import('../fingerprint/desktop/scripts/build-windows.mjs');
     assert.ok(stageSrc.includes("path.join(stageRoot, 'shared')"), 'stage-resources must stage full shared/ directory');
-    assert.ok(winSrc.includes("path.join(stageRoot, 'shared')"), 'build-windows must stage full shared/ directory');
+    const winShared = collectWindowsSuiteCopyPlan({ productId: 'platform-studio' }).directories
+        .find(d => d.dstRel === 'shared' && d.required && d.exists);
+    assert.equal(fs.realpathSync(winShared.src), fs.realpathSync('fingerprint/shared'));
 
     // 1. Real fingerprint tree must pass static ESM import completeness verification
     const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-esm-stage-'));
@@ -648,6 +650,11 @@ test('stage-resources stages full shared/ modules (proxy-qr.mjs) and verifyStage
         fs.cpSync(path.resolve('fingerprint/scripts'), path.join(tmpStage, 'scripts'), { recursive: true });
 
         assert.doesNotThrow(() => verifyStagedEsmImports(tmpStage));
+
+        const popupModule = path.join(tmpStage, 'desktop', 'browser-popup.mjs');
+        fs.rmSync(popupModule);
+        assert.throws(() => verifyStagedEsmImports(tmpStage), /browser-popup\.mjs/);
+        fs.copyFileSync(path.resolve('fingerprint/desktop/browser-popup.mjs'), popupModule);
 
         // 2. Removing shared/proxy-qr.mjs must fail loudly during staging (regression for Startup Error ERR_MODULE_NOT_FOUND)
         fs.rmSync(path.join(tmpStage, 'shared', 'proxy-qr.mjs'));

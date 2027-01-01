@@ -1808,6 +1808,7 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
             }
         },
         () => {
+            if (snapshot.recentPopups?.length > 5) snapshot.recentPopups = snapshot.recentPopups.slice(-5);
             if (Array.isArray(snapshot.recentNetAnomalies) && snapshot.recentNetAnomalies.length > 15) {
                 snapshot.recentNetAnomalies = snapshot.recentNetAnomalies.slice(-15);
             }
@@ -1877,6 +1878,7 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
         snapshot.recentNetAnomalies = [];
         snapshot.recentBrowserNetErrors = [];
         snapshot.recentPageErrors = [];
+        snapshot.recentPopups = [];
         snapshot.fixedOverlays = [];
         snapshot.iframes = [];
         snapshot.interactiveButtons = [];
@@ -1923,6 +1925,7 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
 export function createProfileTelemetryObserver({
     profileId = '',
     profileName = '',
+    browserSessionId = '',
     proxySummary = null,
     emitEvent = null,
     maxRecent = DEFAULT_MAX_RECENT,
@@ -1947,6 +1950,8 @@ export function createProfileTelemetryObserver({
     const recentNetAnomalies = [];
     const recentBrowserNetErrors = [];
     const recentPageErrors = [];
+    const recentPopups = [];
+    const popupCounts = { blocked: 0, requested: 0, recovered: 0, unconfirmed: 0, opened: 0 };
 
     // Counters
     const counts = {
@@ -2210,6 +2215,50 @@ export function createProfileTelemetryObserver({
         });
     }
 
+    const popupDecisions = new Set([
+        'frame', 'source_origin', 'unknown_destination', 'destination_origin', 'background', 'multiple_blocked',
+        'redirect_blocked', 'dismissed', 'policy', 'site_permission', 'first_party'
+    ]);
+    // Opened counts are passive Playwright observations. A recovered popup can
+    // also appear there. Only native confirmation proves a recovery succeeded.
+    function recordPopup(kind, sourceHost, targetHost, native = null) {
+        if (detached || !sourceHost || sourceHost === 'canvas-probe.camoufox.invalid') return;
+        const now = getNow();
+        const requested = native?.recoveryRequested === true;
+        const entry = {
+            kind, sourceHost, targetHost,
+            ts: safeIsoTimestamp(Number.isSafeInteger(native?.at) ? native.at : now),
+            ...(native ? {
+                popupId: native.id, isFrame: native.isFrame === true, recoveryRequested: requested,
+                decision: popupDecisions.has(native.decision) ? native.decision : 'unknown'
+            } : {})
+        };
+        popupCounts[kind]++;
+        if (kind === 'blocked' && requested) popupCounts.requested++;
+        pushBounded(recentPopups, entry);
+        const burst = checkBurstWindow(`popup|${kind}|${sourceHost}|${targetHost}|${entry.decision}|${requested}`, now);
+        if (!burst.shouldEmit) return;
+        const budget = consumeProfileEmitBudget(now);
+        if (!budget.allowed) return;
+        safeEmit({
+            category: 'browser-popup',
+            level: kind === 'blocked' || kind === 'unconfirmed' ? 'warn' : 'info',
+            message: `[browser-popup] ${kind} ${sourceHost} -> ${targetHost || '(unknown)'}`,
+            context: {
+                profileId: cleanProfileId, profileName: cleanProfileName, browserSessionId,
+                ...entry, previousWindowSuppressed: burst.previousWindowSuppressed,
+                profileRateSuppressed: budget.profileRateSuppressed
+            }
+        });
+    }
+
+    function recordNativePopup(row) {
+        if (!['blocked', 'recovered', 'unconfirmed'].includes(row?.kind) ||
+            !Number.isSafeInteger(row.id) || row.id < 1) return;
+        const host = value => typeof value === 'string' && /^[a-z0-9.:-]{1,253}$/i.test(value) ? value.toLowerCase() : '';
+        recordPopup(row.kind, host(row.sourceHost), host(row.targetHost), row);
+    }
+
     function attachSinglePage(page) {
         if (detached || !page || typeof page.on !== 'function') return;
         if (attachedPages.has(page)) return;
@@ -2382,6 +2431,15 @@ export function createProfileTelemetryObserver({
             }
         };
 
+        const onPopup = popup => {
+            try {
+                const source = safePageUrlInfo();
+                if (!/^https?:\/\//.test(source?.origin)) return;
+                const target = sanitizeTelemetryUrl(popup?.url?.());
+                recordPopup('opened', new URL(source.origin).hostname,
+                    /^https?:\/\//.test(target.origin) ? new URL(target.origin).hostname : '');
+            } catch { /* closing pages can disappear before the event is handled */ }
+        };
         const detachPage = () => {
             detachCallbacks.delete(detachPage);
             const off = typeof page.off === 'function'
@@ -2393,6 +2451,7 @@ export function createProfileTelemetryObserver({
             try { off('pageerror', onPageError); } catch {}
             try { off('console', onConsole); } catch {}
             try { off('crash', onCrash); } catch {}
+            try { off('popup', onPopup); } catch {}
             try { off('close', detachPage); } catch {}
         };
 
@@ -2401,6 +2460,7 @@ export function createProfileTelemetryObserver({
         page.on('pageerror', onPageError);
         page.on('console', onConsole);
         page.on('crash', onCrash);
+        page.on('popup', onPopup);
         if (typeof page.once === 'function') {
             page.once('close', detachPage);
         } else {
@@ -2643,6 +2703,7 @@ export function createProfileTelemetryObserver({
             source: safeSource,
             profileId: cleanProfileId,
             profileName: cleanProfileName,
+            browserSessionId,
             proxy: currentProxySummary,
             summary,
             page: dom.page,
@@ -2653,6 +2714,7 @@ export function createProfileTelemetryObserver({
             recentNetAnomalies: recentNetAnomalies.slice(),
             recentBrowserNetErrors: recentBrowserNetErrors.slice(),
             recentPageErrors: recentPageErrors.slice(),
+            recentPopups: recentPopups.slice(),
             recentNetdLines: safeRecentNetdLines,
             vpnEffective: safeVpnEffective,
             selfAudit: safeSelfAudit,
@@ -2699,12 +2761,15 @@ export function createProfileTelemetryObserver({
         return {
             recentNetAnomalies: recentNetAnomalies.slice(),
             recentBrowserNetErrors: recentBrowserNetErrors.slice(),
-            recentPageErrors: recentPageErrors.slice()
+            recentPageErrors: recentPageErrors.slice(),
+            recentPopups: recentPopups.slice()
         };
     }
 
     return {
         recordNetAnomaly,
+        recordNativePopup,
+        getPopupCounts: () => ({ ...popupCounts }),
         attachPwContext,
         captureActivePageDiagnostic,
         detach,
