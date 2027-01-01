@@ -44,6 +44,7 @@ function resolveCanonicalTransportPath() {
 const mod = await import(pathToFileURL(resolveCanonicalTransportPath()).href);
 
 export const {
+    EDGE_LOOPBACK_CANDIDATES,
     EDGE_DEFAULT_BASE,
     EDGE_DEFAULT_TOKEN_FILE,
     EdgeApiError,

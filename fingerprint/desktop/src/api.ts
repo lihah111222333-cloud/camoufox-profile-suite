@@ -873,6 +873,7 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
     name === "check_proxy" ||
     name === "diagnose_proxy" ||
     name === "check_ip_reputation" ||
+    name === "accounts_set_proxy" ||
     name === "import_accounts_batch" ||
     name === "suite_run_coherence" ||
     name === "suite_audit_profile" ||
@@ -1836,8 +1837,10 @@ export const api = {
     filter?: string;
     forceRefresh?: boolean;
   }): Promise<AccountManagerListResult> => cmd<AccountManagerListResult>("accounts_list", params ?? {}),
-  accountsProfileProxy: (email: string): Promise<{ ok: boolean; error?: string; proxy?: { kind: string; host: string; port: number; username?: string; password?: string } }> =>
-    cmd("accounts_profile_proxy", { email }),
+  accountsProfileProxy: (email: string): Promise<AccountProfileProxyResult> =>
+    cmd<AccountProfileProxyResult>("accounts_profile_proxy", { email }),
+  accountsSetProxy: (params: AccountSetProxyRequest): Promise<AccountSetProxyResult> =>
+    cmd<AccountSetProxyResult>("accounts_set_proxy", params as unknown as Record<string, unknown>),
   accountsRefresh: (email?: string): Promise<AccountManagerRefreshResult> =>
     cmd<AccountManagerRefreshResult>("accounts_refresh", email ? { email } : {}),
   accountsSecretReveal: (
@@ -2649,6 +2652,8 @@ export interface AccountPendingUploadInfo {
   updatedAt: string | null;
 }
 
+export type AccountExitKind = "phone_tunnel" | "custom_proxy" | "unbound";
+
 export interface AccountExitInfo {
   sn: string | null;
   ip: string | null;
@@ -2656,6 +2661,9 @@ export interface AccountExitInfo {
   city: string | null;
   country: string | null;
   tunnelLost: boolean;
+  kind?: AccountExitKind;
+  isPhoneTunnel?: boolean;
+  isCustomProxy?: boolean;
 }
 
 export interface AccountManagerItem {
@@ -2955,4 +2963,90 @@ export interface AccountGrantsAssignRequest {
   allowProxyGeoMismatch?: boolean;
   expiresAt?: string | null;
   note?: string | null;
+}
+
+export interface AccountProfileProxyInfo {
+  kind: string;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  manual?: boolean;
+  isPhoneTunnel?: boolean;
+  allowDynamicIp?: boolean;
+  label?: string;
+  rotateUrl?: string;
+  rotate_url?: string;
+  checkerUrl?: string;
+  checker_url?: string;
+  exitSn?: string;
+  source?: string | null;
+  region?: string | null;
+}
+
+export interface AccountProfileProxyResult {
+  ok: boolean;
+  error?: string;
+  source?: string | null;
+  proxy?: AccountProfileProxyInfo;
+}
+
+export interface AccountSetProxyRequest {
+  email: string;
+  source?: "manual" | "saved" | "tunnel";
+  mode?: "set_manual" | "clear_manual" | string;
+  proxy?: {
+    kind: string;
+    host: string;
+    port: number;
+    username?: string;
+    password?: string;
+    label?: string;
+    allowDynamicIp?: boolean;
+    rotateUrl?: string | null;
+    checkerUrl?: string | null;
+    rotate_url?: string | null;
+    checker_url?: string | null;
+  };
+  proxyLine?: string;
+  label?: string;
+  rotateUrl?: string | null;
+  checkerUrl?: string | null;
+  allowDynamicIp?: boolean;
+  tunnelSn?: string;
+  requireReachable?: boolean;
+  keepExistingPassword?: boolean;
+  skipProbe?: boolean;
+  forceProbe?: boolean;
+  probed?: {
+    ip?: string | null;
+    country?: string | null;
+    city?: string | null;
+    region?: string | null;
+    org?: string | null;
+    timezone?: string | null;
+  } | null;
+  note?: string;
+}
+
+export interface AccountSetProxyResult {
+  ok: boolean;
+  email: string;
+  mode?: "local" | "server" | string;
+  vaultDeviceUpdated?: boolean;
+  localProfileUpdated?: boolean;
+  exit: AccountExitInfo;
+  proxy: {
+    kind: string;
+    host: string;
+    port: number;
+    username?: string;
+    hasPassword?: boolean;
+    manual?: boolean;
+    isPhoneTunnel?: boolean;
+    allowDynamicIp?: boolean;
+    label?: string | null;
+    rotateUrl?: string | null;
+    checkerUrl?: string | null;
+  };
 }

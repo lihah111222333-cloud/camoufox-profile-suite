@@ -22401,13 +22401,33 @@ function resolveBridgePluginCandidates(pluginId, { repoRoot = REPO_ROOT, desktop
     if (!SAFE_EXTENSION_ID_RE.test(String(pluginId || '').trim().toLowerCase())) return [];
     const id = String(pluginId).trim().toLowerCase();
     const effectiveDesktopDir = desktopDir || (repoRoot === REPO_ROOT ? __dirname : path.join(repoRoot, 'desktop'));
-    const candidates = [
-        path.join(repoRoot, 'extensions', id, 'bridge-plugin.mjs'),
-        path.resolve(effectiveDesktopDir, '..', '..', 'extensions', id, 'bridge-plugin.mjs'),
-        path.resolve(effectiveDesktopDir, '..', 'extensions', id, 'bridge-plugin.mjs'),
-        path.resolve(effectiveDesktopDir, '..', 'shared', 'extensions', id, 'bridge-plugin.mjs'),
-        path.resolve(effectiveDesktopDir, '..', '..', 'shared', 'extensions', id, 'bridge-plugin.mjs')
-    ];
+    const isSourceRepo = Boolean(repoRoot && (() => {
+        try {
+            return fs.existsSync(path.join(repoRoot, 'fingerprint'));
+        } catch {
+            return false;
+        }
+    })());
+    // In a packaged .app suite (no `fingerprint/` subrepo dir), OTA hot-patches extract updated
+    // bridge plugins under `shared/extensions/<id>/bridge-plugin.mjs` while DMG-staged bundles
+    // retain their baseline `extensions/<id>/bridge-plugin.mjs`, so `shared/extensions/` must win.
+    // In the source git repo (`fingerprint/` exists), `<repoRoot>/extensions/<id>/bridge-plugin.mjs` wins.
+    const candidates = isSourceRepo
+        ? [
+            path.join(repoRoot, 'extensions', id, 'bridge-plugin.mjs'),
+            path.resolve(effectiveDesktopDir, '..', '..', 'extensions', id, 'bridge-plugin.mjs'),
+            path.resolve(effectiveDesktopDir, '..', 'shared', 'extensions', id, 'bridge-plugin.mjs'),
+            path.resolve(effectiveDesktopDir, '..', '..', 'shared', 'extensions', id, 'bridge-plugin.mjs'),
+            path.resolve(effectiveDesktopDir, '..', 'extensions', id, 'bridge-plugin.mjs')
+        ]
+        : [
+            ...(repoRoot ? [path.join(repoRoot, 'shared', 'extensions', id, 'bridge-plugin.mjs')] : []),
+            path.resolve(effectiveDesktopDir, '..', 'shared', 'extensions', id, 'bridge-plugin.mjs'),
+            path.resolve(effectiveDesktopDir, '..', '..', 'shared', 'extensions', id, 'bridge-plugin.mjs'),
+            ...(repoRoot ? [path.join(repoRoot, 'extensions', id, 'bridge-plugin.mjs')] : []),
+            path.resolve(effectiveDesktopDir, '..', 'extensions', id, 'bridge-plugin.mjs'),
+            path.resolve(effectiveDesktopDir, '..', '..', 'extensions', id, 'bridge-plugin.mjs')
+        ];
     return [...new Set(candidates)];
 }
 
@@ -22473,6 +22493,8 @@ async function bootstrapBridgePlugins({
         packLocalDeviceForUpload,
         readOfflineDirtyMarker,
         redactLogLine,
+        probeExitThroughProxy,
+        parseSingleProxyLine,
         ...(extraDeps && typeof extraDeps === 'object' ? extraDeps : {})
     });
 

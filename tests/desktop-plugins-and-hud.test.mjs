@@ -543,6 +543,66 @@ test('server.mjs bootstrapBridgePlugins: resilient to missing plugin files, resp
         optedInClientBoot.registry.getHudActions({ isClientEdition: true }).map((a) => a.id),
         ['qr_to_sms']
     );
+
+    // 6. Packaged suite OTA priority: shared/extensions/<id>/bridge-plugin.mjs overrides stale DMG extensions/<id>/bridge-plugin.mjs
+    const packagedSuiteRoot = fs.mkdtempSync(path.join(tmpRoot, 'packaged-suite-'));
+    try {
+        const dmgExtFile = path.join(packagedSuiteRoot, 'extensions', 'account-vault', 'bridge-plugin.mjs');
+        const otaExtFile = path.join(packagedSuiteRoot, 'shared', 'extensions', 'account-vault', 'bridge-plugin.mjs');
+        const packagedDesktopDir = path.join(packagedSuiteRoot, 'desktop');
+        fs.mkdirSync(path.dirname(dmgExtFile), { recursive: true });
+        fs.mkdirSync(packagedDesktopDir, { recursive: true });
+        fs.writeFileSync(
+            dmgExtFile,
+            'export default { id: "account-vault", source: "dmg", register(_ctx, reg) { reg.register("test.ext_origin", async () => "dmg"); } };\n',
+            'utf8'
+        );
+
+        // Fresh DMG before OTA hot-patch falls back to suite/extensions/<id>/bridge-plugin.mjs
+        const dmgLoaded = await H.loadBridgePluginById('account-vault', {
+            repoRoot: packagedSuiteRoot,
+            desktopDir: packagedDesktopDir
+        });
+        assert.equal(dmgLoaded.found, true);
+        assert.equal(dmgLoaded.path, dmgExtFile);
+        assert.equal(dmgLoaded.plugin?.source, 'dmg');
+
+        // After OTA hot-patch installs shared/extensions/<id>/bridge-plugin.mjs, OTA copy wins
+        fs.mkdirSync(path.dirname(otaExtFile), { recursive: true });
+        fs.writeFileSync(
+            otaExtFile,
+            'export default { id: "account-vault", source: "ota", register(_ctx, reg) { reg.register("test.ext_origin", async () => "ota"); } };\n',
+            'utf8'
+        );
+        const packagedCandidates = H.resolveBridgePluginCandidates('account-vault', {
+            repoRoot: packagedSuiteRoot,
+            desktopDir: packagedDesktopDir
+        });
+        assert.ok(
+            packagedCandidates.indexOf(otaExtFile) >= 0 && packagedCandidates.indexOf(otaExtFile) < packagedCandidates.indexOf(dmgExtFile),
+            `packaged suite must check shared/extensions before extensions (got: ${packagedCandidates.join(', ')})`
+        );
+        const otaLoaded = await H.loadBridgePluginById('account-vault', {
+            repoRoot: packagedSuiteRoot,
+            desktopDir: packagedDesktopDir
+        });
+        assert.equal(otaLoaded.found, true);
+        assert.equal(otaLoaded.path, otaExtFile);
+        assert.equal(otaLoaded.plugin?.source, 'ota');
+    } finally {
+        fs.rmSync(packagedSuiteRoot, { recursive: true, force: true });
+    }
+
+    // 7. Source repo layout (where fingerprint/ exists) still prioritizes repoRoot/extensions/<id>/bridge-plugin.mjs
+    const sourceCandidates = H.resolveBridgePluginCandidates('account-vault', {
+        repoRoot: REPO_ROOT,
+        desktopDir: path.join(REPO_ROOT, 'fingerprint', 'desktop')
+    });
+    assert.equal(
+        sourceCandidates[0],
+        path.join(REPO_ROOT, 'extensions', 'account-vault', 'bridge-plugin.mjs'),
+        'source git repo must prioritize <repoRoot>/extensions/<id>/bridge-plugin.mjs'
+    );
 });
 
 test('server.mjs isolated processes enforce CAMOUFOX_DISABLED_EXTENSIONS and client-edition profile.verifyAccount blocking', async () => {

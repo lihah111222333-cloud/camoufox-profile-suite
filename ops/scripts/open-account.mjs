@@ -9,7 +9,9 @@
 // 用法: V_EMAIL=xxx node open-account.mjs        （建号隧道默认从账本取；V_SN 可覆盖）
 // 退出: touch /tmp/hold_quit_<profileId> 或 Ctrl+C —— 由本进程自己保存登录态再关浏览器
 //       NATIVE_PROFILE_ID=<原生 profile id> 可指定要认领的那个原生 profile
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
@@ -38,41 +40,48 @@ function parseVaultEnvMeta() {
 }
 
 function buildAuthoritativeVaultMeta(ctxAccount, ctxBundle, envMeta, ctxExpectedIdentitySha256) {
-  const pick = (...vals) => {
+  const pickRaw = (...vals) => {
     for (const v of vals) {
       if (v !== undefined && v !== null && String(v).trim()) return String(v).trim();
     }
     return '';
   };
-  const exitSn = pick(
+  const cleanExitVal = (raw) => (raw === '-' ? '' : raw);
+  const rawExitSn = pickRaw(
     envMeta?.exit_sn, envMeta?.exitSn, envMeta?.exit?.sn,
     ctxAccount?.exit_sn, ctxAccount?.exitSn, ctxAccount?.exit?.sn
   );
-  const exitIp = pick(
+  const rawExitIp = pickRaw(
     envMeta?.exit_ip, envMeta?.exitIp, envMeta?.exit?.ip,
     ctxAccount?.exit_ip, ctxAccount?.exitIp, ctxAccount?.exit?.ip
   );
-  const exitOrg = pick(
+  const rawExitOrg = pickRaw(
     envMeta?.exit_org, envMeta?.exitOrg, envMeta?.exit?.org,
     ctxAccount?.exit_org, ctxAccount?.exitOrg, ctxAccount?.exit?.org
   );
-  const exitCity = pick(
+  const rawExitCity = pickRaw(
     envMeta?.exit_city, envMeta?.exitCity, envMeta?.exit?.city,
     ctxAccount?.exit_city, ctxAccount?.exitCity, ctxAccount?.exit?.city
   );
-  const exitRegion = pick(
+  const rawExitRegion = pickRaw(
     envMeta?.exit_region, envMeta?.exitRegion, envMeta?.exit?.region,
     ctxAccount?.exit_region, ctxAccount?.exitRegion, ctxAccount?.exit?.region
   );
-  const exitCountry = pick(
+  const rawExitCountry = pickRaw(
     envMeta?.exit_country, envMeta?.exitCountry, envMeta?.exit?.country,
     ctxAccount?.exit_country, ctxAccount?.exitCountry, ctxAccount?.exit?.country
   );
-  const primaryDeviceId = pick(
+  const exitSn = cleanExitVal(rawExitSn);
+  const exitIp = cleanExitVal(rawExitIp);
+  const exitOrg = cleanExitVal(rawExitOrg);
+  const exitCity = cleanExitVal(rawExitCity);
+  const exitRegion = cleanExitVal(rawExitRegion);
+  const exitCountry = cleanExitVal(rawExitCountry);
+  const primaryDeviceId = pickRaw(
     envMeta?.primary_device_id, envMeta?.primaryDeviceId, envMeta?.device?.primaryNativeProfileId,
     ctxAccount?.primary_device_id, ctxAccount?.primaryDeviceId, ctxAccount?.device?.primaryNativeProfileId
   );
-  const identitySha256 = pick(
+  const identitySha256 = pickRaw(
     ctxExpectedIdentitySha256,
     ctxBundle?.identitySha256,
     envMeta?.identitySha256,
@@ -80,7 +89,7 @@ function buildAuthoritativeVaultMeta(ctxAccount, ctxBundle, envMeta, ctxExpected
     ctxAccount?.identitySha256,
     ctxAccount?.identity_sha256
   );
-  const hasExit = Boolean(exitSn || exitIp || exitOrg || exitCity || exitCountry);
+  const hasExit = Boolean(rawExitSn || rawExitIp || rawExitOrg || rawExitCity || rawExitCountry);
   return {
     hasExit,
     exit: exitSn,
@@ -89,9 +98,198 @@ function buildAuthoritativeVaultMeta(ctxAccount, ctxBundle, envMeta, ctxExpected
     exitCity,
     exitRegion,
     exitCountry,
+    clearedExitIp: rawExitIp === '-',
+    clearedExitOrg: rawExitOrg === '-',
+    clearedExitCity: rawExitCity === '-',
+    clearedExitCountry: rawExitCountry === '-',
     primaryDeviceId,
     identitySha256: identitySha256 || null,
   };
+}
+
+function writeJsonAtomic0600(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    fs.renameSync(tmp, filePath);
+    try { fs.chmodSync(filePath, 0o600); } catch { /* ignore */ }
+  } finally {
+    if (fs.existsSync(tmp)) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+function normalizeManualProxyKind(rawKind) {
+  const k = String(rawKind || 'socks5').trim().toLowerCase();
+  if (k === 'socks5h' || k === 'socks') return 'socks5';
+  return k;
+}
+
+function parsePersistedManualProxy(px) {
+  if (!px || typeof px !== 'object') return null;
+  let kind = '';
+  let host = '';
+  let port = 0;
+  let urlUser = '';
+  let urlPass = '';
+  if (px.server) {
+    const m = /^([a-z0-9+.-]+):\/\/(?:([^@/]*?)@)?(\[[^\]]+\]|[^:/\s]+)(?::(\d+))?/i.exec(String(px.server).trim());
+    if (!m) return null;
+    kind = normalizeManualProxyKind(m[1] || 'socks5');
+    host = String(m[3] || '').replace(/^\[|\]$/g, '').trim();
+    port = Number(m[4] || (kind === 'https' ? 443 : kind === 'http' ? 80 : 1080));
+    if (m[2]) {
+      const colon = m[2].indexOf(':');
+      if (colon >= 0) {
+        try { urlUser = decodeURIComponent(m[2].slice(0, colon)); } catch { urlUser = m[2].slice(0, colon); }
+        try { urlPass = decodeURIComponent(m[2].slice(colon + 1)); } catch { urlPass = m[2].slice(colon + 1); }
+      } else {
+        try { urlUser = decodeURIComponent(m[2]); } catch { urlUser = m[2]; }
+      }
+    }
+  } else if (px.host && px.port) {
+    kind = normalizeManualProxyKind(px.kind || px.type || 'socks5');
+    host = String(px.host).replace(/^\[|\]$/g, '').trim();
+    port = Number(px.port);
+  } else {
+    return null;
+  }
+  if (!['socks5', 'http', 'https'].includes(kind)) return null;
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const username = String(px.username ?? urlUser ?? '');
+  const password = String(px.password ?? urlPass ?? '');
+  const isManual = Boolean(
+    px.manual === true
+    || ((px.server || (px.host && px.port)) && !/scanner\+([A-Z0-9]+)/i.test(username))
+  );
+  if (!isManual) return null;
+  const hostPort = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+  return {
+    kind,
+    host,
+    port,
+    server: `${kind}://${hostPort}`,
+    username,
+    password,
+    manual: true,
+    allowDynamicIp: Boolean(px.allowDynamicIp),
+    label: px.label ? String(px.label) : '',
+    exitSn: px.exitSn ? String(px.exitSn) : '',
+    rotateUrl: String(px.rotateUrl ?? px.rotate_url ?? px.ipRotationUrl ?? '').trim(),
+    checkerUrl: String(px.checkerUrl ?? px.checker_url ?? px.ipCheckUrl ?? '').trim(),
+  };
+}
+
+function resolveConfiguredManualProxy(profilesDir, candidateIds) {
+  if (!profilesDir) return null;
+  for (const rawId of candidateIds) {
+    const id = String(rawId || '').trim();
+    if (!id || id.includes('/') || id.includes('\\') || id === '.' || id === '..') continue;
+    const dir = path.join(profilesDir, id);
+    const profilePath = path.join(dir, 'profile.json');
+    const manualPath = path.join(dir, '.manual-proxy.json');
+    let fromProfile = null;
+    let fromManualFile = null;
+    if (fs.existsSync(profilePath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+        fromProfile = parsePersistedManualProxy(meta?.proxy);
+      } catch { /* ignore */ }
+    }
+    if (fs.existsSync(manualPath)) {
+      try {
+        const doc = JSON.parse(fs.readFileSync(manualPath, 'utf8'));
+        fromManualFile = parsePersistedManualProxy(doc?.proxy || doc);
+      } catch { /* ignore */ }
+    }
+    if (fromProfile && fromManualFile && fromProfile.host === fromManualFile.host && fromProfile.port === fromManualFile.port) {
+      return {
+        deviceId: id,
+        source: 'profile.json+.manual-proxy.json',
+        proxy: {
+          ...fromManualFile,
+          ...fromProfile,
+          manual: true,
+          allowDynamicIp: Boolean(fromProfile.allowDynamicIp || fromManualFile.allowDynamicIp),
+          label: fromProfile.label || fromManualFile.label || '',
+          exitSn: fromProfile.exitSn || fromManualFile.exitSn || '',
+          rotateUrl: fromProfile.rotateUrl || fromManualFile.rotateUrl || '',
+          checkerUrl: fromProfile.checkerUrl || fromManualFile.checkerUrl || '',
+        },
+      };
+    }
+    if (fromProfile) return { deviceId: id, source: 'profile.json', proxy: fromProfile };
+    if (fromManualFile) return { deviceId: id, source: '.manual-proxy.json', proxy: fromManualFile };
+  }
+  return null;
+}
+
+async function probeManualProxyExitIp(manualProxy) {
+  const curlScheme = manualProxy.kind === 'socks5' ? 'socks5h' : manualProxy.kind;
+  const hostPort = manualProxy.host.includes(':') ? `[${manualProxy.host}]:${manualProxy.port}` : `${manualProxy.host}:${manualProxy.port}`;
+  const curlProxyUrl = `${curlScheme}://${hostPort}`;
+  const baseArgs = ['-s', '--max-time', '12', '-x', curlProxyUrl];
+  if (manualProxy.username || manualProxy.password) {
+    baseArgs.push('-U', `${manualProxy.username}:${manualProxy.password}`);
+  }
+  const probeUrls = [
+    ...(manualProxy.checkerUrl && /^https?:\/\//i.test(manualProxy.checkerUrl) ? [manualProxy.checkerUrl] : []),
+    'https://api.ipify.org',
+    'https://api4.ipify.org',
+    'http://ip-api.com/line/?fields=query',
+  ];
+  const seen = new Set();
+  for (const probeUrl of probeUrls) {
+    if (seen.has(probeUrl)) continue;
+    seen.add(probeUrl);
+    const raw = (await curl([...baseArgs, probeUrl])).trim();
+    if (!raw) continue;
+    if (isIP(raw) !== 0) return raw;
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw);
+        const candidate = String(parsed?.ip || parsed?.query || parsed?.origin || '').trim();
+        if (candidate && isIP(candidate) !== 0) return candidate;
+      } catch { /* ignore */ }
+    }
+    const firstLine = raw.split(/\r?\n/)[0]?.trim() || '';
+    if (firstLine && isIP(firstLine) !== 0) return firstLine;
+  }
+  return '';
+}
+
+function preserveManualProxyOnProfileJson(profilesDir, nativeProfileId, manualProxy) {
+  if (!profilesDir || !nativeProfileId || !manualProxy) return;
+  const pJson = path.join(profilesDir, nativeProfileId, 'profile.json');
+  if (!fs.existsSync(pJson)) return;
+  try {
+    const meta = JSON.parse(fs.readFileSync(pJson, 'utf8'));
+    if (!meta || typeof meta !== 'object') return;
+    const nextPx = {
+      ...(meta.proxy && typeof meta.proxy === 'object' ? meta.proxy : {}),
+      server: manualProxy.server,
+      ...(manualProxy.username ? { username: manualProxy.username } : {}),
+      ...(manualProxy.password ? { password: manualProxy.password } : {}),
+      manual: true,
+      ...(manualProxy.allowDynamicIp ? { allowDynamicIp: true } : {}),
+      ...(manualProxy.label ? { label: manualProxy.label } : {}),
+      ...(manualProxy.exitSn ? { exitSn: manualProxy.exitSn } : {}),
+      ...(manualProxy.rotateUrl ? { rotateUrl: manualProxy.rotateUrl } : {}),
+      ...(manualProxy.checkerUrl ? { checkerUrl: manualProxy.checkerUrl } : {}),
+    };
+    if (!manualProxy.username) delete nextPx.username;
+    if (!manualProxy.password) delete nextPx.password;
+    if (!manualProxy.allowDynamicIp) delete nextPx.allowDynamicIp;
+    if (!manualProxy.label) delete nextPx.label;
+    if (!manualProxy.exitSn) delete nextPx.exitSn;
+    if (!manualProxy.rotateUrl) delete nextPx.rotateUrl;
+    if (!manualProxy.checkerUrl) delete nextPx.checkerUrl;
+    meta.proxy = nextPx;
+    writeJsonAtomic0600(pJson, meta);
+  } catch { /* best-effort metadata preservation */ }
 }
 
 function appendLedgerRow(row) {
@@ -211,164 +409,375 @@ try {
       const localLedger = ledgerRow(EMAIL);
       // Vault SSOT 优先：只要 Vault（CAMOUFOX_VAULT_ACCOUNT_JSON 或 ctx.account）提供了出口元数据，优先以 Vault 为准
       const ledger = { ...localLedger };
+      const vaultSwitchedExit = Boolean(vaultMeta.exit && localLedger.exit && vaultMeta.exit !== localLedger.exit);
       if (vaultMeta.exit) ledger.exit = vaultMeta.exit;
-      if (vaultMeta.exitIp) ledger.exitIp = vaultMeta.exitIp;
-      if (vaultMeta.exitOrg) ledger.exitOrg = vaultMeta.exitOrg;
-      if (vaultMeta.exitCity) ledger.exitCity = vaultMeta.exitCity;
-      if (vaultMeta.exitRegion) ledger.exitRegion = vaultMeta.exitRegion;
-      if (vaultMeta.exitCountry) ledger.exitCountry = vaultMeta.exitCountry;
+      if (vaultMeta.exitIp || vaultMeta.clearedExitIp || vaultSwitchedExit) ledger.exitIp = vaultMeta.exitIp || '';
+      if (vaultMeta.exitOrg || vaultMeta.clearedExitOrg || vaultSwitchedExit) ledger.exitOrg = vaultMeta.exitOrg || '';
+      if (vaultMeta.exitCity || vaultMeta.clearedExitCity || vaultSwitchedExit) ledger.exitCity = vaultMeta.exitCity || '';
+      if (vaultMeta.exitRegion || vaultSwitchedExit) ledger.exitRegion = vaultMeta.exitRegion || '';
+      if (vaultMeta.exitCountry || vaultMeta.clearedExitCountry || vaultSwitchedExit) ledger.exitCountry = vaultMeta.exitCountry || '';
       if (vaultMeta.hasExit) {
         log('出口元数据已采用 Vault 权威记录: ' + (ledger.exit || '-') + ' / ' + (ledger.exitIp || '-'));
       }
 
       const existingProfiles = AP.listNativeProfiles(profileId, { profilesDir });
       log('profile ' + profileId + ' | 名下已有原生 profile ' + existingProfiles.length + ' 个');
-      // 出口来源优先级：人工显式传的 V_SN > Vault/账本里最新的出口（含换绑记录）> profile 元数据里的注册隧道
-      const userSn = process.env.V_SN || '';
-      const resolved = resolveSignupSn(profileId, profilesDir);
-      if (resolved) log('注册时的隧道（来自 profile 元数据）: ' + resolved.sn + '（记录于 ' + resolved.created + '）');
-      const wantSn = userSn || ledger.exit || (resolved ? resolved.sn : '');
-      if (!wantSn) log('⚠ 没有找到建号隧道记录，且未指定 V_SN');
-      if (userSn && ledger.exit && userSn !== ledger.exit) log('⚠ 你传的 V_SN=' + userSn + ' 和账本里的出口（' + ledger.exit + '）不一致，按你传的走');
-      else if (!ledger.exit && resolved) log('账本里没有出口记录，用 profile 元数据里的注册隧道 ' + resolved.sn);
-      else if (resolved && ledger.exit && ledger.exit !== resolved.sn) log('账本里的出口 ' + ledger.exit + ' 和注册时的隧道 ' + resolved.sn + ' 不同（换绑过），按账本走');
-      process.env.V_SN = wantSn;
 
-      // HARD_IP_GUARD：没有建号隧道 == 不允许换 IP 打开。
-      // 2026-12-11 的教训：同一个号先后用了三条不同隧道（换 IP、换 ASN），
-      // Google 从"要求恢复邮箱"升级到"要手机验证码"，账号直接废掉。
-      // 所以默认行为改成：打不开建号隧道就报错退出，绝不静默换 IP。
-      const resolvedSn = process.env.V_SN || '';
-      if (!resolved && !resolvedSn) {
-        log('拒绝打开：找不到建号隧道记录，且未指定 V_SN。');
-        log('若确实要用别的出口（会换 IP，风险自负），加 V_ALLOW_IP_CHANGE=1 再跑。');
-        if (process.env.V_ALLOW_IP_CHANGE !== '1') { exitCode = 2; return; }
-      }
+      const explicitNativeId = process.env.NATIVE_PROFILE_ID
+        || vaultMeta.primaryDeviceId
+        || (ctx?.serverMode ? ctx?.deviceId : null)
+        || null;
+      const withLogin = existingProfiles.filter((x) => (x.loginCookies || 0) > 0 || (x.goodLoginCookies || 0) > 0);
+      const withState = existingProfiles.filter((x) => x.stateBytes > 100);
+      const preferredExistingId = (withLogin[0] || withState[0] || existingProfiles[0])?.id || null;
+      const candidateProfileIds = [
+        ...new Set([
+          explicitNativeId,
+          preferredExistingId,
+          ...existingProfiles.map((x) => x.id),
+          ctx?.deviceId,
+          profileId,
+        ].filter(Boolean)),
+      ];
 
-      // TUNNEL_RETRY：边缘偶发 502/空返回，取隧道要重试几次，别一失败就判"没有可用出口"
-      let entry = '';
-      let rawTunnels = '';
-      for (let i = 1; i <= 5; i += 1) {
-        rawTunnels = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
-        if (rawTunnels && rawTunnels.includes('"items"')) break;
-        log('取隧道第 ' + i + ' 次失败，3 秒后重试');
-        await new Promise((r) => setTimeout(r, 3000));
-      }
-      if (process.env.V_SN) {
-        const raw = rawTunnels;
-        try { const it = JSON.parse(raw).items || []; const t = it.find((x) => x.sn === process.env.V_SN); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
-      }
-      // 用之前先判出口：隧道必须一致；同城市内 IP/运营商可漂移并放行；城市或国家变化仍拒绝（可用 V_ALLOW_IP_CHANGE=1 显式放行）
-      let curIp = '';
-      if (process.env.V_SN) {
-        curIp = (await curl(['-s', '--max-time', '12', '-x', entry || '', 'https://api.ipify.org'])).trim();
-        if (entry) log('隧道当前出口: ' + (curIp || 'FAIL'));
-      }
-      let verdict = await AP.judgeExit(ledger, { sn: process.env.V_SN || '', ip: curIp }, log);
-      if (verdict.verdict === 'same') {
-        log('出口判定：与建号一致');
-      } else if (verdict.verdict === 'drift') {
-        let switched = false;
-        if (verdict.carrierChanged) {
-          log('同城换运营商/ASN，按新策略放行：' + verdict.reason);
-          const shouldSwitch = await promptSwitchSameCityTunnel();
-          if (shouldSwitch && switchToSameCityTunnel()) {
-            rawTunnels = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
-            entry = tunnelEntryForSn(rawTunnels, process.env.V_SN || '');
-            curIp = entry ? (await curl(['-s', '--max-time', '12', '-x', entry, 'https://api.ipify.org'])).trim() : '';
-            verdict = await AP.judgeExit(ledgerRow(EMAIL), { sn: process.env.V_SN || '', ip: curIp }, log);
-            if (verdict.verdict !== 'same' && verdict.verdict !== 'drift') {
-              log('拒绝打开：切换同城隧道后出口校验失败：' + verdict.reason);
-              exitCode = 3;
-              return;
-            }
-            switched = true;
-            log('出口判定：已切换到同城其他隧道 ' + process.env.V_SN + '（' + curIp + '）');
-          } else if (!shouldSwitch) {
-            log('继续使用当前隧道 ' + process.env.V_SN + '（' + curIp + '）');
-          }
+      const userSn = String(process.env.V_SN || '').trim();
+      const manualResolved = !userSn ? resolveConfiguredManualProxy(profilesDir, candidateProfileIds) : null;
+      const manualProxy = manualResolved?.proxy || null;
+      let browserProxyToUse = null;
+      let skipBrowserEntryProbe = false;
+
+      if (manualProxy) {
+        // 手动自定义代理模式：100% 物理隔离旧 phone-edge 手机隧道，绝不请求 18083、绝不回退任何手机隧道或本地直连
+        const manualSn = ledger.exit || manualProxy.exitSn || manualProxy.label || 'manual';
+        log('检测到手动配置代理 [' + manualSn + '] → ' + manualProxy.server + '（来源: ' + manualResolved.deviceId + '/' + manualResolved.source + '），跳过 phone-edge 手机隧道');
+        const curIp = await probeManualProxyExitIp(manualProxy);
+        if (!curIp) {
+          log('拒绝打开：手动配置的代理当前不可达，绝不回退手机隧道或直连');
+          exitCode = 1;
+          return;
         }
-        if (switched) {
-          // 新的同名同城出口已由 rebind-exit 记入 exit-rebind，不再追加当前旧出口的 drift。
-        } else {
-        const driftTs = new Date().toISOString();
-        appendLedgerRow({ email: EMAIL, event: 'exit-drift', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org, exitCity: verdict.city, exitRegion: verdict.region, prevIp: verdict.prevIp });
-        if (ctx?.vaultClient || isVaultServerMode()) {
-          await pushOrEnqueueIngest({
+        log('手动代理当前实际出口 IP: ' + curIp);
+
+        const verdict = await AP.judgeExit(ledger, { sn: manualSn, ip: curIp }, log);
+        if (verdict.verdict === 'same') {
+          log('手动代理出口判定：与记录一致');
+        } else if (verdict.verdict === 'drift') {
+          // 手动代理绝不调用 promptSwitchSameCityTunnel / rebind-exit.mjs 切换手机隧道
+          log('手动代理同城漂移放行：' + verdict.reason);
+          const driftTs = new Date().toISOString();
+          appendLedgerRow({
             email: EMAIL,
-            acctId: profileId,
-            accountPatch: {
-              lastEvent: 'exit-drift',
-              exitSn: process.env.V_SN,
-              exitIp: curIp,
-              exitOrg: verdict.org || '',
-              exitCity: verdict.city || '',
-              exitCountry: verdict.country || '',
-              lastCheckedAt: driftTs,
-            },
-            event: {
-              eventType: 'exit-drift',
-              occurredAt: driftTs,
-              payload: {
-                exit: process.env.V_SN,
-                exitIp: curIp,
-                exitOrg: verdict.org || '',
-                exitCity: verdict.city || '',
-                exitRegion: verdict.region || '',
-                prevIp: verdict.prevIp || '',
-              },
-            },
-          }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
-            log('Vault 同步 exit-drift 失败: ' + String(e?.message || e).slice(0, 120));
+            event: 'exit-drift',
+            exit: manualSn,
+            exitIp: curIp,
+            exitOrg: verdict.org || '',
+            exitCity: verdict.city || '',
+            exitRegion: verdict.region || '',
+            exitCountry: verdict.country || '',
+            manual: true,
+            prevIp: verdict.prevIp || '',
           });
-        }
-        }
-      } else {
-        if (process.env.V_ALLOW_IP_CHANGE !== '1') {
-          log('拒绝打开：' + verdict.reason + '（确认要换出口就加 V_ALLOW_IP_CHANGE=1）');
+          if (ctx?.vaultClient || isVaultServerMode()) {
+            await pushOrEnqueueIngest({
+              email: EMAIL,
+              acctId: profileId,
+              accountPatch: {
+                lastEvent: 'exit-drift',
+                exitSn: manualSn,
+                exitIp: curIp,
+                exitOrg: verdict.org || (ledger.exitOrg ? '-' : ''),
+                exitCity: verdict.city || (ledger.exitCity ? '-' : ''),
+                exitCountry: verdict.country || (ledger.exitCountry ? '-' : ''),
+                lastCheckedAt: driftTs,
+              },
+              event: {
+                eventType: 'exit-drift',
+                occurredAt: driftTs,
+                payload: {
+                  exit: manualSn,
+                  exitIp: curIp,
+                  exitOrg: verdict.org || '',
+                  exitCity: verdict.city || '',
+                  exitRegion: verdict.region || '',
+                  exitCountry: verdict.country || '',
+                  manual: true,
+                  prevIp: verdict.prevIp || '',
+                },
+              },
+            }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
+              log('Vault 同步 exit-drift 失败: ' + String(e?.message || e).slice(0, 120));
+            });
+          }
+        } else if (manualProxy.allowDynamicIp === true || process.env.V_ALLOW_IP_CHANGE === '1') {
+          const fallbackGeo = (verdict.org || verdict.city || verdict.country)
+            ? verdict
+            : ((await AP.exitMeta(curIp).catch(() => null)) || {});
+          const resolvedOrg = String(verdict.org || fallbackGeo.org || '');
+          const resolvedCity = String(verdict.city || fallbackGeo.city || '');
+          const resolvedRegion = String(verdict.region || fallbackGeo.region || '');
+          const resolvedCountry = String(verdict.country || fallbackGeo.country || '');
+          log('⚠ ' + verdict.reason + '，按 ' + (manualProxy.allowDynamicIp ? 'allowDynamicIp=true（允许动态代理跨城市漂移）' : 'V_ALLOW_IP_CHANGE=1') + ' 放行');
+          const overrideTs = new Date().toISOString();
+          appendLedgerRow({
+            email: EMAIL,
+            event: 'exit-override',
+            exit: manualSn,
+            exitIp: curIp,
+            exitOrg: resolvedOrg,
+            exitCity: resolvedCity,
+            exitRegion: resolvedRegion,
+            exitCountry: resolvedCountry,
+            manual: true,
+            allowDynamicIp: Boolean(manualProxy.allowDynamicIp),
+            reason: verdict.reason || '',
+          });
+          if (ctx?.vaultClient || isVaultServerMode()) {
+            await pushOrEnqueueIngest({
+              email: EMAIL,
+              acctId: profileId,
+              accountPatch: {
+                lastEvent: 'exit-override',
+                exitSn: manualSn,
+                exitIp: curIp,
+                exitOrg: resolvedOrg || (ledger.exitOrg ? '-' : ''),
+                exitCity: resolvedCity || (ledger.exitCity ? '-' : ''),
+                exitCountry: resolvedCountry || (ledger.exitCountry ? '-' : ''),
+                lastCheckedAt: overrideTs,
+              },
+              event: {
+                eventType: 'exit-override',
+                occurredAt: overrideTs,
+                payload: {
+                  exit: manualSn,
+                  exitIp: curIp,
+                  exitOrg: resolvedOrg,
+                  exitCity: resolvedCity,
+                  exitRegion: resolvedRegion,
+                  exitCountry: resolvedCountry,
+                  manual: true,
+                  allowDynamicIp: Boolean(manualProxy.allowDynamicIp),
+                  reason: verdict.reason || '',
+                },
+              },
+            }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
+              log('Vault 同步 exit-override 失败: ' + String(e?.message || e).slice(0, 120));
+            });
+          }
+        } else if (ledger.manual === true && !ledger.exitIp && ledger.exit === manualSn) {
+          // 离线保存的手动代理首次上线连通：写入首次探测到的出口 IP/地域作为后续同城校验基准
+          const initGeo = (await AP.exitMeta(curIp).catch(() => null)) || {};
+          const initTs = new Date().toISOString();
+          log('手动代理离线保存后首次连通，记录基准出口 IP: ' + curIp + (initGeo.city ? ' (' + initGeo.city + ')' : ''));
+          appendLedgerRow({
+            email: EMAIL,
+            event: 'exit-drift',
+            exit: manualSn,
+            exitIp: curIp,
+            exitOrg: String(initGeo.org || ''),
+            exitCity: String(initGeo.city || ''),
+            exitRegion: String(initGeo.region || ''),
+            exitCountry: String(initGeo.country || ''),
+            manual: true,
+            prevIp: '',
+          });
+          if (ctx?.vaultClient || isVaultServerMode()) {
+            await pushOrEnqueueIngest({
+              email: EMAIL,
+              acctId: profileId,
+              accountPatch: {
+                lastEvent: 'exit-drift',
+                exitSn: manualSn,
+                exitIp: curIp,
+                ...(initGeo.org ? { exitOrg: String(initGeo.org) } : {}),
+                ...(initGeo.city ? { exitCity: String(initGeo.city) } : {}),
+                ...(initGeo.country ? { exitCountry: String(initGeo.country) } : {}),
+                lastCheckedAt: initTs,
+              },
+              event: {
+                eventType: 'exit-drift',
+                occurredAt: initTs,
+                payload: {
+                  exit: manualSn,
+                  exitIp: curIp,
+                  exitOrg: String(initGeo.org || ''),
+                  exitCity: String(initGeo.city || ''),
+                  exitRegion: String(initGeo.region || ''),
+                  exitCountry: String(initGeo.country || ''),
+                  manual: true,
+                  prevIp: '',
+                },
+              },
+            }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
+              log('Vault 同步手动代理基准出口失败: ' + String(e?.message || e).slice(0, 120));
+            });
+          }
+        } else {
+          log(
+            '拒绝打开：' + verdict.reason
+            + '（如需允许动态住宅代理跨城市漂移，请在「修改代理」弹窗开启「允许动态住宅 IP 跨城市漂移」，或设置 V_ALLOW_IP_CHANGE=1）'
+          );
           exitCode = 3;
           return;
         }
-        log('⚠ ' + verdict.reason + '，按 V_ALLOW_IP_CHANGE=1 放行');
-        const overrideTs = new Date().toISOString();
-        appendLedgerRow({ email: EMAIL, event: 'exit-override', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org || '', exitCity: verdict.city || '', reason: verdict.reason });
-        if (ctx?.vaultClient || isVaultServerMode()) {
-          await pushOrEnqueueIngest({
-            email: EMAIL,
-            acctId: profileId,
-            accountPatch: {
-              lastEvent: 'exit-override',
-              exitSn: process.env.V_SN,
-              exitIp: curIp,
-              exitOrg: verdict.org || '',
-              exitCity: verdict.city || '',
-              exitCountry: verdict.country || '',
-              lastCheckedAt: overrideTs,
-            },
-            event: {
-              eventType: 'exit-override',
-              occurredAt: overrideTs,
-              payload: {
-                exit: process.env.V_SN,
+
+        browserProxyToUse = {
+          server: manualProxy.server,
+          ...(manualProxy.username ? { username: manualProxy.username } : {}),
+          ...(manualProxy.password ? { password: manualProxy.password } : {}),
+        };
+        skipBrowserEntryProbe = true;
+      } else {
+        // 出口来源优先级：人工显式传的 V_SN > Vault/账本里最新的出口（含换绑记录）> profile 元数据里的注册隧道
+        const resolved = resolveSignupSn(profileId, profilesDir);
+        if (resolved) log('注册时的隧道（来自 profile 元数据）: ' + resolved.sn + '（记录于 ' + resolved.created + '）');
+        const wantSn = userSn || ledger.exit || (resolved ? resolved.sn : '');
+        if (!wantSn) log('⚠ 没有找到建号隧道记录，且未指定 V_SN');
+        if (userSn && ledger.exit && userSn !== ledger.exit) log('⚠ 你传的 V_SN=' + userSn + ' 和账本里的出口（' + ledger.exit + '）不一致，按你传的走');
+        else if (!ledger.exit && resolved) log('账本里没有出口记录，用 profile 元数据里的注册隧道 ' + resolved.sn);
+        else if (resolved && ledger.exit && ledger.exit !== resolved.sn) log('账本里的出口 ' + ledger.exit + ' 和注册时的隧道 ' + resolved.sn + ' 不同（换绑过），按账本走');
+        process.env.V_SN = wantSn;
+
+        // HARD_IP_GUARD：没有建号隧道 == 不允许换 IP 打开。
+        // 2026-12-11 的教训：同一个号先后用了三条不同隧道（换 IP、换 ASN），
+        // Google 从"要求恢复邮箱"升级到"要手机验证码"，账号直接废掉。
+        // 所以默认行为改成：打不开建号隧道就报错退出，绝不静默换 IP。
+        const resolvedSn = process.env.V_SN || '';
+        if (!resolved && !resolvedSn) {
+          log('拒绝打开：找不到建号隧道记录，且未指定 V_SN。');
+          log('若确实要用别的出口（会换 IP，风险自负），加 V_ALLOW_IP_CHANGE=1 再跑。');
+          if (process.env.V_ALLOW_IP_CHANGE !== '1') { exitCode = 2; return; }
+        }
+
+        // TUNNEL_RETRY：边缘偶发 502/空返回，取隧道要重试几次，别一失败就判"没有可用出口"
+        let entry = '';
+        let rawTunnels = '';
+        for (let i = 1; i <= 5; i += 1) {
+          rawTunnels = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
+          if (rawTunnels && rawTunnels.includes('"items"')) break;
+          log('取隧道第 ' + i + ' 次失败，3 秒后重试');
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+        if (process.env.V_SN) {
+          const raw = rawTunnels;
+          try { const it = JSON.parse(raw).items || []; const t = it.find((x) => x.sn === process.env.V_SN); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
+        }
+        // 用之前先判出口：隧道必须一致；同城市内 IP/运营商可漂移并放行；城市或国家变化仍拒绝（可用 V_ALLOW_IP_CHANGE=1 显式放行）
+        let curIp = '';
+        if (process.env.V_SN) {
+          curIp = (await curl(['-s', '--max-time', '12', '-x', entry || '', 'https://api.ipify.org'])).trim();
+          if (entry) log('隧道当前出口: ' + (curIp || 'FAIL'));
+        }
+        let verdict = await AP.judgeExit(ledger, { sn: process.env.V_SN || '', ip: curIp }, log);
+        if (verdict.verdict === 'same') {
+          log('出口判定：与建号一致');
+        } else if (verdict.verdict === 'drift') {
+          let switched = false;
+          if (verdict.carrierChanged) {
+            log('同城换运营商/ASN，按新策略放行：' + verdict.reason);
+            const shouldSwitch = await promptSwitchSameCityTunnel();
+            if (shouldSwitch && switchToSameCityTunnel()) {
+              rawTunnels = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
+              entry = tunnelEntryForSn(rawTunnels, process.env.V_SN || '');
+              curIp = entry ? (await curl(['-s', '--max-time', '12', '-x', entry, 'https://api.ipify.org'])).trim() : '';
+              verdict = await AP.judgeExit(ledgerRow(EMAIL), { sn: process.env.V_SN || '', ip: curIp }, log);
+              if (verdict.verdict !== 'same' && verdict.verdict !== 'drift') {
+                log('拒绝打开：切换同城隧道后出口校验失败：' + verdict.reason);
+                exitCode = 3;
+                return;
+              }
+              switched = true;
+              log('出口判定：已切换到同城其他隧道 ' + process.env.V_SN + '（' + curIp + '）');
+            } else if (!shouldSwitch) {
+              log('继续使用当前隧道 ' + process.env.V_SN + '（' + curIp + '）');
+            }
+          }
+          if (switched) {
+            // 新的同名同城出口已由 rebind-exit 记入 exit-rebind，不再追加当前旧出口的 drift。
+          } else {
+            const driftTs = new Date().toISOString();
+            appendLedgerRow({ email: EMAIL, event: 'exit-drift', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org, exitCity: verdict.city, exitRegion: verdict.region, prevIp: verdict.prevIp });
+            if (ctx?.vaultClient || isVaultServerMode()) {
+              await pushOrEnqueueIngest({
+                email: EMAIL,
+                acctId: profileId,
+                accountPatch: {
+                  lastEvent: 'exit-drift',
+                  exitSn: process.env.V_SN,
+                  exitIp: curIp,
+                  exitOrg: verdict.org || '',
+                  exitCity: verdict.city || '',
+                  exitCountry: verdict.country || '',
+                  lastCheckedAt: driftTs,
+                },
+                event: {
+                  eventType: 'exit-drift',
+                  occurredAt: driftTs,
+                  payload: {
+                    exit: process.env.V_SN,
+                    exitIp: curIp,
+                    exitOrg: verdict.org || '',
+                    exitCity: verdict.city || '',
+                    exitRegion: verdict.region || '',
+                    prevIp: verdict.prevIp || '',
+                  },
+                },
+              }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
+                log('Vault 同步 exit-drift 失败: ' + String(e?.message || e).slice(0, 120));
+              });
+            }
+          }
+        } else {
+          if (process.env.V_ALLOW_IP_CHANGE !== '1') {
+            log('拒绝打开：' + verdict.reason + '（确认要换出口就加 V_ALLOW_IP_CHANGE=1）');
+            exitCode = 3;
+            return;
+          }
+          log('⚠ ' + verdict.reason + '，按 V_ALLOW_IP_CHANGE=1 放行');
+          const overrideTs = new Date().toISOString();
+          appendLedgerRow({ email: EMAIL, event: 'exit-override', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org || '', exitCity: verdict.city || '', reason: verdict.reason });
+          if (ctx?.vaultClient || isVaultServerMode()) {
+            await pushOrEnqueueIngest({
+              email: EMAIL,
+              acctId: profileId,
+              accountPatch: {
+                lastEvent: 'exit-override',
+                exitSn: process.env.V_SN,
                 exitIp: curIp,
                 exitOrg: verdict.org || '',
                 exitCity: verdict.city || '',
-                reason: verdict.reason || '',
+                exitCountry: verdict.country || '',
+                lastCheckedAt: overrideTs,
               },
-            },
-          }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
-            log('Vault 同步 exit-override 失败: ' + String(e?.message || e).slice(0, 120));
-          });
+              event: {
+                eventType: 'exit-override',
+                occurredAt: overrideTs,
+                payload: {
+                  exit: process.env.V_SN,
+                  exitIp: curIp,
+                  exitOrg: verdict.org || '',
+                  exitCity: verdict.city || '',
+                  reason: verdict.reason || '',
+                },
+              },
+            }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
+              log('Vault 同步 exit-override 失败: ' + String(e?.message || e).slice(0, 120));
+            });
+          }
         }
+        if (!entry) {
+          const raw2 = rawTunnels;
+          try { const it = JSON.parse(raw2).items || []; const t = it.find((x) => x.status === 'running' && x.device_online === true && x.scanner_entry); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
+          if (entry) log('原隧道不可用，改用其他在线出口');
+        }
+        if (!entry) { log('没有可用出口'); exitCode = 1; return; }
+        browserProxyToUse = entry.replace('socks5h://', 'socks5://');
       }
-      if (!entry) {
-        const raw2 = rawTunnels;
-        try { const it = JSON.parse(raw2).items || []; const t = it.find((x) => x.status === 'running' && x.device_online === true && x.scanner_entry); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
-        if (entry) log('原隧道不可用，改用其他在线出口');
-      }
-      if (!entry) { log('没有可用出口'); exitCode = 1; return; }
 
-      const targetNativeId = process.env.NATIVE_PROFILE_ID || vaultMeta.primaryDeviceId || ctx?.deviceId || null;
+      const targetNativeId = explicitNativeId;
+      const effectiveTargetForIdentity = targetNativeId || preferredExistingId || profileId;
+      const authoritativeIdentitySha = (ctx?.serverMode || envMeta || effectiveTargetForIdentity === ctx?.deviceId)
+        ? vaultMeta.identitySha256
+        : null;
       const hasExistingProfile = Boolean(
         (targetNativeId && fs.existsSync(path.join(profilesDir, targetNativeId, 'profile.json')))
         || existingProfiles.length > 0
@@ -377,7 +786,7 @@ try {
       const P = hasExistingProfile
         ? {
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-            ...(vaultMeta.identitySha256 ? { expectedIdentitySha256: vaultMeta.identitySha256 } : {}),
+            ...(authoritativeIdentitySha ? { expectedIdentitySha256: authoritativeIdentitySha } : {}),
           }
         : {
             os: 'windows',
@@ -385,7 +794,7 @@ try {
             humanize: false,
             window: [1360, 900],
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-            ...(vaultMeta.identitySha256 ? { expectedIdentitySha256: vaultMeta.identitySha256 } : {}),
+            ...(authoritativeIdentitySha ? { expectedIdentitySha256: authoritativeIdentitySha } : {}),
           };
 
       let b = null;
@@ -407,14 +816,18 @@ try {
         // 登录态由框架按 profile 自动加载，这里不再手工注入导出的 cookie。
         const r = await AP.openAccountBrowser({
           email: EMAIL,
-          proxy: entry.replace('socks5h://', 'socks5://'),
+          proxy: browserProxyToUse,
           options: P,
           log,
           nativeProfileId: targetNativeId,
           profilesDir,
+          skipProbe: skipBrowserEntryProbe,
         });
         b = r.session;
         nativeIdForGood = r.nativeProfileId;
+        if (manualProxy && nativeIdForGood) {
+          preserveManualProxyOnProfileJson(profilesDir, nativeIdForGood, manualProxy);
+        }
         log('profile ' + r.profileId + ' | 原生 ' + r.nativeProfileId + ' | ' + (r.reused ? '复用（指纹与登录态都保留）' : '新建'));
         p = await b.getPage();
         await p.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
@@ -503,6 +916,13 @@ try {
             await AP.saveLoginState(b, { page: p, profilesDir }).catch(() => null);
             if (nativeIdForGood) AP.trackGoodStorageState(nativeIdForGood, { profilesDir });
             await b.stop();
+          }
+          if (manualProxy && (nativeIdForGood || targetNativeId || preferredExistingId)) {
+            preserveManualProxyOnProfileJson(
+              profilesDir,
+              nativeIdForGood || targetNativeId || preferredExistingId,
+              manualProxy
+            );
           }
           log('登录态已保存');
         } catch (e) {

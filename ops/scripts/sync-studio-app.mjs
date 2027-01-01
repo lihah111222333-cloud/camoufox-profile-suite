@@ -21,13 +21,17 @@ const APP_SUITE_ROOT = process.env.CAMOUFOX_STUDIO_APP_SUITE
 const SYNC_DIRS = [
     { dir: 'desktop', extRe: /\.mjs$/i },
     { dir: 'shared', extRe: /\.mjs$/i },
+    { dir: 'shared/contracts', extRe: /\.mjs$/i },
     { dir: 'src/camoufox', extRe: /\.(m?js)$/i },
+    { dir: 'src/transport', extRe: /\.(m?js)$/i },
     { dir: 'src/utils', extRe: /\.(m?js)$/i }
 ];
 const SYNC_EXTRA_FILES = [
     'desktop/package.json',
     'desktop/browser-hud.py',
     'desktop/scripts/package-extensions.mjs',
+    'extensions/account-vault/bridge-plugin.mjs',
+    'extensions/google-antigravity/bridge-plugin.mjs',
     'scripts/query-traffic-attribution.js',
     'shared/extensions/catalogue.json'
 ];
@@ -229,9 +233,19 @@ function copyStudioFiles(files) {
     for (const rel of files) {
         const src = path.join(REPO_ROOT, rel);
         const dst = path.join(APP_SUITE_ROOT, rel);
-        if (syncFileAtomic(src, dst, rel.endsWith('.py') ? 0o755 : null)) {
+        const mode = rel.endsWith('.py') ? 0o755 : null;
+        if (syncFileAtomic(src, dst, mode)) {
             copied += 1;
             console.log(`Synced: ${rel}`);
+        }
+        // Keep canonical OTA `shared/extensions/<id>/...` slot in sync with DMG `extensions/<id>/...`
+        if (rel.startsWith('extensions/')) {
+            const sharedRel = `shared/${rel}`;
+            const sharedDst = path.join(APP_SUITE_ROOT, sharedRel);
+            if (syncFileAtomic(src, sharedDst, mode)) {
+                copied += 1;
+                console.log(`Synced: ${sharedRel}`);
+            }
         }
     }
     return copied;

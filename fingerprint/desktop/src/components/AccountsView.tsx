@@ -13,12 +13,20 @@ import {
   type AccountGrantItem,
   type AccountManagerItem,
   type AccountManagerListResult,
+  type AccountProfileProxyInfo,
   type AccountRemoteLeaseInfo,
+  type AccountSetProxyResult,
   type AccountSyncFlushResult,
   type AccountVaultConfigStatus,
   type CloudMemberSummary,
   type LocalProxy,
 } from "../api";
+import {
+  AccountProxyModal,
+  cleanAccountExitField,
+  resolveAccountExitKind,
+  type AccountProxySavedMeta,
+} from "./AccountProxyModal";
 import { MaskedSecretCell } from "./MaskedSecretCell";
 import { ProxyQrModal } from "./ProxyQrModal";
 
@@ -182,37 +190,54 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [qrProxy, setQrProxy] = useState<LocalProxy | null>(null);
+  const [editingProxyItem, setEditingProxyItem] = useState<AccountManagerItem | null>(null);
 
   const openExitQr = useCallback(async (item: AccountManagerItem) => {
-    const sn = item.exit?.sn;
-    if (!sn) { setNotice("该账号没有出口隧道，无法生成二维码"); return; }
+    const sn = cleanAccountExitField(item.exit?.sn);
     try {
-      let px: { kind: string; host: string; port: number; username?: string; password?: string; region?: string | null } | null = null;
+      let px: AccountProfileProxyInfo | null = null;
       try {
         const pr = await api.accountsProfileProxy(item.email);
         if (pr && pr.ok && pr.proxy && pr.proxy.host) px = pr.proxy;
-      } catch { /* fall back to edge */ }
-      if (!px) {
+      } catch { /* fall back to edge when sn exists */ }
+      if (!px && sn && resolveAccountExitKind(item.exit) === "phone_tunnel") {
         const res = await Promise.race([
           api.edgeTunnelEgress(2000),
           new Promise<never>((_, rej) => setTimeout(() => rej(new Error("phone-edge 无响应")), 8000)),
         ]);
         const hit = (res.egress || []).find((e) => e && e.sn === sn);
-        if (hit && hit.host) px = { kind: hit.kind || "socks5", host: hit.host, port: Number(hit.port || 0), username: hit.username, password: hit.password, region: hit.region };
+        if (hit && hit.host) {
+          px = {
+            kind: hit.kind || "socks5",
+            host: hit.host,
+            port: Number(hit.port || 0),
+            username: hit.username,
+            password: hit.password,
+            region: hit.region,
+          };
+        }
       }
-      if (!px || !px.host) { setNotice("未找到出口隧道 " + sn + " 的代理信息（本地档案没有 proxy，phone-edge 也未连接）"); return; }
+      if (!px || !px.host) {
+        setNotice(
+          sn
+            ? `未找到出口 ${sn} 的代理信息（本地档案没有 proxy，phone-edge 也未连接）`
+            : "该账号尚未配置出口代理，无法生成二维码",
+        );
+        return;
+      }
+      const qrName = px.label || sn || cleanAccountExitField(item.exit?.ip) || `${px.host}:${px.port}`;
       setQrProxy({
-        id: "tunnel-" + sn,
-        name: sn,
+        id: `acct-proxy-${item.acctId || item.email}`,
+        name: qrName,
         kind: px.kind || "socks5",
         host: px.host,
         port: Number(px.port || 0),
         username: px.username || null,
         password: px.password || null,
-        last_country: px.region || null,
-        last_ip: item.exit.ip || null,
-        rotate_url: null,
-        checker_url: null,
+        last_country: cleanAccountExitField(item.exit?.country) || px.region || null,
+        last_ip: cleanAccountExitField(item.exit?.ip) || null,
+        rotate_url: px.rotateUrl || px.rotate_url || null,
+        checker_url: px.checkerUrl || px.checker_url || null,
       });
     } catch (e) {
       setNotice("获取出口代理失败：" + String((e as { message?: string })?.message || e).slice(0, 160));
@@ -323,6 +348,63 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     }
   }, [farmPathDraft]);
 
+  const handleProxySaved = useCallback(
+    async (res: AccountSetProxyResult, meta?: AccountProxySavedMeta) => {
+      setEditingProxyItem(null);
+      setError(null);
+      const nextSn = cleanAccountExitField(res.exit?.sn) || null;
+      const nextIp = cleanAccountExitField(res.exit?.ip) || null;
+      const nextOrg = cleanAccountExitField(res.exit?.org) || null;
+      const nextCity = cleanAccountExitField(res.exit?.city) || null;
+      const nextCountry = cleanAccountExitField(res.exit?.country) || null;
+      const nextKind =
+        res.exit?.kind ?? (res.proxy.manual === false ? "phone_tunnel" : "custom_proxy");
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((entry) =>
+                entry.email === res.email
+                  ? {
+                      ...entry,
+                      exit: {
+                        sn: nextSn,
+                        ip: nextIp,
+                        org: nextOrg,
+                        city: nextCity,
+                        country: nextCountry,
+                        tunnelLost: false,
+                        kind: nextKind,
+                        isPhoneTunnel: nextKind === "phone_tunnel",
+                        isCustomProxy: nextKind === "custom_proxy",
+                      },
+                    }
+                  : entry,
+              ),
+            }
+          : prev,
+      );
+      const endpointDesc = `${res.proxy.kind}://${res.proxy.host}:${res.proxy.port}`;
+      const geoBits = [nextIp, nextCountry, nextCity].filter(Boolean).join(" · ");
+      const libraryTail = meta?.libraryError
+        ? `（注意：同步写入本地代理库失败：${meta.libraryError}）`
+        : meta?.savedToLibrary
+          ? "（已同步加入本地「代理」库）"
+          : "";
+      if (res.proxy.manual === false) {
+        setNotice(
+          `已将 ${res.email} 的出口切换为手机隧道 ${nextSn || endpointDesc}${geoBits ? `（${geoBits}）` : ""}`,
+        );
+      } else {
+        setNotice(
+          `已更新 ${res.email} 的出口代理为 ${res.proxy.label ? `${res.proxy.label} (${endpointDesc})` : endpointDesc}${geoBits ? ` · ${geoBits}` : ""}，后续启动不再使用旧手机隧道${libraryTail}`,
+        );
+      }
+      await fetchAll(true);
+    },
+    [fetchAll],
+  );
+
   useEffect(() => {
     void fetchAll(false);
     void fetchVaultConfig(false);
@@ -409,6 +491,18 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       if (filter === "tunnel_lost" && !item.exit.tunnelLost) return false;
       if (!q) return true;
       const sourceNote = getSourcePayloadString(item, "note").toLowerCase();
+      const exitSn = cleanAccountExitField(item.exit.sn).toLowerCase();
+      const exitIp = cleanAccountExitField(item.exit.ip).toLowerCase();
+      const exitOrg = cleanAccountExitField(item.exit.org).toLowerCase();
+      const exitCity = cleanAccountExitField(item.exit.city).toLowerCase();
+      const exitCountry = cleanAccountExitField(item.exit.country).toLowerCase();
+      const exitKind = resolveAccountExitKind(item.exit);
+      const exitKindSearchTokens =
+        exitKind === "phone_tunnel"
+          ? "手机代理 手机隧道 phone_tunnel"
+          : exitKind === "custom_proxy"
+            ? "自定义代理 手动代理 custom_proxy"
+            : "未绑定出口 unbound";
       return (
         item.email.includes(q) ||
         item.acctId.includes(q) ||
@@ -418,10 +512,12 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         String(item.platformType || "").toLowerCase().includes(q) ||
         sourceNote.includes(q) ||
         String(item.device.primaryNativeProfileId || "").toLowerCase().includes(q) ||
-        String(item.exit.sn || "").toLowerCase().includes(q) ||
-        String(item.exit.ip || "").toLowerCase().includes(q) ||
-        String(item.exit.org || "").toLowerCase().includes(q) ||
-        String(item.exit.city || "").toLowerCase().includes(q) ||
+        exitSn.includes(q) ||
+        exitIp.includes(q) ||
+        exitOrg.includes(q) ||
+        exitCity.includes(q) ||
+        exitCountry.includes(q) ||
+        exitKindSearchTokens.includes(q) ||
         String(item.recoveryPhone || "").toLowerCase().includes(q) ||
         String(item.stage || "").toLowerCase().includes(q)
       );
@@ -833,9 +929,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         item.sourceOperator || "",
         item.device.primaryNativeProfileId || "",
         item.stage || "",
-        item.exit.country || "",
-        item.exit.city || "",
-        item.exit.sn || "",
+        cleanAccountExitField(item.exit.country),
+        cleanAccountExitField(item.exit.city),
+        cleanAccountExitField(item.exit.sn),
       ]
         .join(" ")
         .toLowerCase();
@@ -1159,7 +1255,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索邮箱 / 来源 / 地推员 / 备注 / 设备 ID / 隧道 SN / IP / 手机号…"
+            placeholder="搜索邮箱 / 来源 / 设备 ID / 手机代理 / 自定义代理 / SN / IP / 手机号…"
             style={{
               width: 360,
               maxWidth: "100%",
@@ -1889,6 +1985,25 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                 const isBusy = busyEmails.has(item.email);
                 const canCopyFull = canExportFullCredentials(item);
                 const isRunningAny = Boolean(activeJobId) || isActiveExternal;
+                const isProxyEditLocked =
+                  isRunningAny || item.remoteLease?.status === "active" || Boolean(data?.offline) || isBusy;
+                const exitSnClean = cleanAccountExitField(item.exit.sn);
+                const exitIpClean = cleanAccountExitField(item.exit.ip);
+                const exitOrgClean = cleanAccountExitField(item.exit.org);
+                const exitCityClean = cleanAccountExitField(item.exit.city);
+                const exitCountryClean = cleanAccountExitField(item.exit.country);
+                const exitKind = resolveAccountExitKind(item.exit);
+                const isExitBound = Boolean(exitSnClean || exitIpClean || exitKind !== "unbound");
+                const proxyEditTooltip =
+                  isRunningAny || item.remoteLease?.status === "active"
+                    ? "运行中请先停止浏览器并保存登录态后再修改代理"
+                    : data?.offline
+                      ? "离线只读模式下无法修改代理"
+                      : exitKind === "phone_tunnel"
+                        ? "当前为手机反向隧道代理；点击可改为自定义 IP 代理（覆盖并停用手机隧道）或切换其他手机隧道"
+                        : exitKind === "custom_proxy"
+                          ? "当前为自定义 IP 代理（已停用手机隧道）；点击可修改代理或切回手机出口隧道"
+                          : "为该账号设置自定义出口 IP 代理";
                 const logJobId = job?.jobId || (isActiveExternal && item.device.primaryNativeProfileId ? `external:${item.device.primaryNativeProfileId}` : null);
 
                 return (
@@ -2226,33 +2341,106 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                     </td>
 
                     {/* Exit tunnel */}
-                    <td style={{ padding: "8px 10px", minWidth: 170 }}>
-                      {item.exit.sn || item.exit.ip ? (
+                    <td style={{ padding: "8px 10px", minWidth: 205 }}>
+                      {isExitBound ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={{ fontFamily: "var(--mono)", fontWeight: 500 }}>
-                              {item.exit.sn || "—"}
-                            </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            {exitSnClean && (
+                              <span style={{ fontFamily: "var(--mono)", fontWeight: 500 }}>
+                                {exitSnClean}
+                              </span>
+                            )}
+                            {exitKind === "phone_tunnel" && (
+                              <span
+                                title="当前使用手机反向隧道代理（设备 SN）"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  lineHeight: 1.35,
+                                  color: "#38bdf8",
+                                  background: "rgba(56, 189, 248, 0.14)",
+                                  border: "1px solid rgba(56, 189, 248, 0.45)",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                手机代理
+                              </span>
+                            )}
+                            {exitKind === "custom_proxy" && (
+                              <span
+                                title="当前使用手动配置的自定义代理，已停用手机隧道"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  lineHeight: 1.35,
+                                  color: "var(--ok)",
+                                  background: "rgba(76, 175, 125, 0.14)",
+                                  border: "1px solid rgba(76, 175, 125, 0.45)",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                自定义代理
+                              </span>
+                            )}
                             {item.exit.tunnelLost && (
                               <span style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>
                                 失联
                               </span>
                             )}
-                            <button type="button" className="ghost" style={{ padding: "2px 7px", fontSize: 11 }} onClick={() => void openExitQr(item)} title="手机扫码连接该出口代理">二维码</button>
+                            <button
+                              type="button"
+                              className="ghost"
+                              style={{ padding: "2px 7px", fontSize: 11 }}
+                              onClick={() => void openExitQr(item)}
+                              title="手机扫码连接该出口代理"
+                            >
+                              二维码
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost"
+                              style={{ padding: "2px 7px", fontSize: 11 }}
+                              disabled={isProxyEditLocked}
+                              onClick={() => setEditingProxyItem(item)}
+                              title={proxyEditTooltip}
+                            >
+                              修改代理
+                            </button>
                           </div>
-                          {item.exit.ip && (
+                          {exitIpClean && (
                             <div style={{ fontSize: 11, fontFamily: "var(--mono)", color: "var(--text-dim)" }}>
-                              {item.exit.ip}
+                              {exitIpClean}
+                              {exitCountryClean ? ` · ${exitCountryClean}` : ""}
                             </div>
                           )}
-                          {(item.exit.org || item.exit.city) && (
+                          {(exitOrgClean || exitCityClean) && (
                             <div style={{ fontSize: 11, color: "var(--text-faint)" }}>
-                              {[item.exit.org, item.exit.city].filter(Boolean).join(" · ")}
+                              {[exitOrgClean, exitCityClean].filter(Boolean).join(" · ")}
                             </div>
                           )}
                         </div>
                       ) : (
-                        <span style={{ color: "var(--text-faint)" }}>未绑定出口</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ color: "var(--text-faint)" }}>未绑定出口</span>
+                          <button
+                            type="button"
+                            className="ghost"
+                            style={{ padding: "2px 7px", fontSize: 11 }}
+                            disabled={isProxyEditLocked}
+                            onClick={() => setEditingProxyItem(item)}
+                            title={proxyEditTooltip}
+                          >
+                            设置代理
+                          </button>
+                        </div>
                       )}
                     </td>
 
@@ -2377,6 +2565,16 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                           title={item.used ? "取消该账号的已使用标记" : "将该账号标记为已使用"}
                         >
                           {markingEmails.has(item.email) ? "处理中…" : item.used ? "取消已使用" : "标记已使用"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          style={{ padding: "4px 8px", fontSize: 11 }}
+                          disabled={isProxyEditLocked}
+                          onClick={() => setEditingProxyItem(item)}
+                          title={proxyEditTooltip}
+                        >
+                          代理
                         </button>
                         <button
                           type="button"
@@ -3024,7 +3222,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                             <span style={{ fontSize: 10, color: "var(--ok)", fontWeight: 600 }}>已分配</span>
                           )}
                           <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-faint)" }}>
-                            {[it.stage, it.device.primaryNativeProfileId, it.exit.country].filter(Boolean).join(" · ")}
+                            {[it.stage, it.device.primaryNativeProfileId, cleanAccountExitField(it.exit.country)]
+                              .filter(Boolean)
+                              .join(" · ")}
                           </span>
                         </label>
                       );
@@ -3347,6 +3547,13 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         </div>
       )}
       {qrProxy && <ProxyQrModal proxy={qrProxy} onClose={() => setQrProxy(null)} />}
+      {editingProxyItem && (
+        <AccountProxyModal
+          item={editingProxyItem}
+          onClose={() => setEditingProxyItem(null)}
+          onSaved={(res, meta) => void handleProxySaved(res, meta)}
+        />
+      )}
     </div>
   );
 }

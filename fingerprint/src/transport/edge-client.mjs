@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // phone-edge（NexusEdge/netd）客户端桥：把 127.0.0.1:18080 透传出来的后台接口包成可复用的一组方法。
 //
-// 链路：本机 127.0.0.1:18080 --(netd: knock + 客户端证书 + CONNECT 隧道)--> edge :8443 --> nginx :8088 --> phone-api
-// 这个模块只做 HTTP，不参与敲门；敲门/证书由 phone-edge 服务（netd）负责。因此它的唯一前提是
-// `curl http://127.0.0.1:18080/healthz` 返回 ok。
+// 链路：Mac 工作站 127.0.0.1:18083 (com.pojia.edge-fwd) / tp5 sidecar :18081 / 原生 netd :18080
+//       --(netd: knock + 客户端证书 + CONNECT 隧道)--> edge :8443 --> nginx :8088 --> phone-api
+// 这个模块只做 HTTP，不参与敲门；敲门/证书由 phone-edge 服务（netd）负责。
 //
 // 认证：POST /api/v1/frontend/auth/login {username,password} → {token,expires_at,user}；
 // token 固定 24h、不自动续期，401 必须重登。这里做文件级 token 缓存，避免脚本每次登录
@@ -12,7 +12,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const EDGE_DEFAULT_BASE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18080';
+export const EDGE_LOOPBACK_CANDIDATES = Object.freeze([
+    'http://127.0.0.1:18083',
+    'http://127.0.0.1:18081',
+    'http://127.0.0.1:18080'
+]);
+export const EDGE_DEFAULT_BASE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 export const EDGE_DEFAULT_TOKEN_FILE =
     process.env.PHONE_EDGE_TOKEN_FILE || path.join(process.env.TMPDIR || '/tmp', 'phone-edge.token');
 
@@ -63,7 +68,14 @@ async function readJson(response) {
  * @param {{baseUrl?: string, username?: string, password?: string, shellKey?: string, tokenFile?: string, fetchImpl?: Function, timeoutMs?: number}} options
  */
 export function createEdgeClient(options = {}) {
-    const baseUrl = trimBase(options.baseUrl);
+    const explicitOptionBase = options.baseUrl && String(options.baseUrl).trim()
+        ? String(options.baseUrl).trim()
+        : '';
+    const explicitEnvBase = process.env.PHONE_EDGE_BASE && String(process.env.PHONE_EDGE_BASE).trim()
+        ? String(process.env.PHONE_EDGE_BASE).trim()
+        : '';
+    const hasExplicitBase = Boolean(explicitOptionBase || explicitEnvBase);
+    let resolvedBaseUrl = trimBase(explicitOptionBase || explicitEnvBase || EDGE_LOOPBACK_CANDIDATES[0]);
     const tokenFile = options.tokenFile || EDGE_DEFAULT_TOKEN_FILE;
     const fetchImpl = options.fetchImpl || globalThis.fetch;
     const timeoutMs = Number(options.timeoutMs) || 30000;
@@ -73,6 +85,14 @@ export function createEdgeClient(options = {}) {
         shellKey: options.shellKey || process.env.PHONE_SHELL_KEY || ''
     };
     let token = '';
+
+    function getCandidateBases() {
+        if (hasExplicitBase) return [resolvedBaseUrl];
+        return [
+            resolvedBaseUrl,
+            ...EDGE_LOOPBACK_CANDIDATES.filter((candidate) => candidate !== resolvedBaseUrl)
+        ];
+    }
 
     function loadCachedToken() {
         if (token) return token;
@@ -94,7 +114,6 @@ export function createEdgeClient(options = {}) {
     }
 
     async function rawRequest(pathname, { method = 'GET', body, headers = {}, auth = true, signalless = false } = {}) {
-        const url = `${baseUrl}${pathname}`;
         const finalHeaders = { Accept: 'application/json', ...headers };
         if (body !== undefined && !finalHeaders['Content-Type']) {
             finalHeaders['Content-Type'] = 'application/json';
@@ -103,20 +122,43 @@ export function createEdgeClient(options = {}) {
             const current = loadCachedToken();
             if (current) finalHeaders.Authorization = `Bearer ${current}`;
         }
-        const controller = signalless || typeof AbortSignal === 'undefined' ? null : AbortSignal.timeout(timeoutMs);
-        let response;
-        try {
-            response = await fetchImpl(url, {
-                method,
-                headers: finalHeaders,
-                body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
-                ...(controller ? { signal: controller } : {})
-            });
-        } catch (err) {
-            throw new EdgeApiError(`phone-edge 不可达（${url}）：${String(err?.message || err).split('\n')[0]}`, {
+        const serializedBody = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body);
+        const basesToTry = getCandidateBases();
+        let response = null;
+        let lastErr = null;
+        let lastUrl = `${resolvedBaseUrl}${pathname}`;
+
+        for (const candidateBase of basesToTry) {
+            const url = `${candidateBase}${pathname}`;
+            lastUrl = url;
+            const controller = signalless || typeof AbortSignal === 'undefined' ? null : AbortSignal.timeout(timeoutMs);
+            try {
+                response = await fetchImpl(url, {
+                    method,
+                    headers: finalHeaders,
+                    body: serializedBody,
+                    ...(controller ? { signal: controller } : {})
+                });
+                resolvedBaseUrl = candidateBase;
+                break;
+            } catch (err) {
+                lastErr = err;
+            }
+        }
+
+        if (!response) {
+            const errDetail = String(lastErr?.message || lastErr || 'fetch failed').split('\n')[0];
+            if (!hasExplicitBase && basesToTry.length > 1) {
+                throw new EdgeApiError(
+                    `phone-edge 不可达（127.0.0.1:18083 / 18081 / 18080 均连接失败，路径 ${pathname}）：${errDetail}`,
+                    { code: 'edge_unreachable' }
+                );
+            }
+            throw new EdgeApiError(`phone-edge 不可达（${lastUrl}）：${errDetail}`, {
                 code: 'edge_unreachable'
             });
         }
+
         const payload = await readJson(response);
         const edgeError = String(
             (response.headers && response.headers.get && response.headers.get('X-Edge-Error')) ||
@@ -142,17 +184,31 @@ export function createEdgeClient(options = {}) {
     }
 
     async function health() {
-        const url = `${baseUrl}/healthz`;
-        try {
-            const response = await fetchImpl(url, {
-                method: 'GET',
-                ...(typeof AbortSignal === 'undefined' ? {} : { signal: AbortSignal.timeout(8000) })
-            });
-            const text = (await response.text().catch(() => '')).trim();
-            return { ok: response.ok && /ok/i.test(text), status: response.status, body: text.slice(0, 80) };
-        } catch (err) {
-            return { ok: false, status: 0, body: '', error: String(err?.message || err).split('\n')[0] };
+        const basesToTry = getCandidateBases();
+        let lastErr = null;
+        for (const candidateBase of basesToTry) {
+            const url = `${candidateBase}/healthz`;
+            try {
+                const response = await fetchImpl(url, {
+                    method: 'GET',
+                    ...(typeof AbortSignal === 'undefined' ? {} : { signal: AbortSignal.timeout(8000) })
+                });
+                resolvedBaseUrl = candidateBase;
+                const text = (await response.text().catch(() => '')).trim();
+                return { ok: response.ok && /ok/i.test(text), status: response.status, body: text.slice(0, 80) };
+            } catch (err) {
+                lastErr = err;
+            }
         }
+        const errDetail = String(lastErr?.message || lastErr || 'fetch failed').split('\n')[0];
+        return {
+            ok: false,
+            status: 0,
+            body: '',
+            error: !hasExplicitBase && basesToTry.length > 1
+                ? `127.0.0.1:18083 / 18081 / 18080 均不可达: ${errDetail}`
+                : errDetail
+        };
     }
 
     async function login(override = {}) {
@@ -312,7 +368,9 @@ export function createEdgeClient(options = {}) {
     }
 
     return {
-        baseUrl,
+        get baseUrl() {
+            return resolvedBaseUrl;
+        },
         tokenFile,
         health,
         login,

@@ -395,7 +395,10 @@ export function scanProfilesDirectory(profilesDir) {
             loginCookieCount,
             goodCookieCount,
             title: String(meta?.title || ''),
-            proxyUsername: String(meta?.proxy?.username || '')
+            proxyUsername: String(meta?.proxy?.username || ''),
+            proxyServer: String(meta?.proxy?.server || ''),
+            proxyManual: Boolean(meta?.proxy?.manual),
+            hasManualProxyFile: fs.existsSync(path.join(fullDir, '.manual-proxy.json'))
         };
         byDirName.set(name, entry);
 
@@ -541,6 +544,143 @@ function earliestIso(a, b) {
 function parseSignupSnFromProxyUsername(username) {
     const m = /scanner\+([A-Z0-9]+)/i.exec(String(username || ''));
     return m ? m[1] : null;
+}
+
+function cleanExitFieldValue(val) {
+    if (val === null || val === undefined) return '';
+    const s = String(val).trim();
+    return (!s || s === '-') ? '' : s;
+}
+
+/**
+ * Classify an account's current exit binding into:
+ *   - 'phone_tunnel' (mobile reverse tunnel / scanner+<SN> / relay.cnetios.cc / device SN)
+ *   - 'custom_proxy' (manual/custom static or residential proxy)
+ *   - 'unbound'      (no exit bound)
+ */
+export function classifyAccountExitKind({
+    exitSn,
+    exitIp,
+    proxyManual,
+    proxyServer,
+    proxyUsername,
+    hasManualFile,
+    ledgerManual
+} = {}) {
+    const cleanSn = cleanExitFieldValue(exitSn);
+    const cleanIp = cleanExitFieldValue(exitIp);
+    const cleanServer = String(proxyServer || '').trim();
+    const cleanUsername = String(proxyUsername || '').trim();
+
+    if (
+        !cleanSn &&
+        !cleanIp &&
+        !hasManualFile &&
+        !cleanServer &&
+        !cleanUsername &&
+        proxyManual !== true &&
+        ledgerManual !== true
+    ) {
+        return 'unbound';
+    }
+    if (hasManualFile || proxyManual === true || ledgerManual === true) {
+        return 'custom_proxy';
+    }
+    if (
+        /scanner\+([A-Z0-9]+)/i.test(cleanUsername) ||
+        /scanner\+([A-Z0-9]+)/i.test(cleanSn) ||
+        /cnetios\.cc/i.test(cleanServer) ||
+        /cnetios\.cc/i.test(cleanSn)
+    ) {
+        return 'phone_tunnel';
+    }
+    if (cleanServer) {
+        return 'custom_proxy';
+    }
+    if (
+        /^(?:socks5?h?|https?|custom|manual|proxy)[-:]/i.test(cleanSn) ||
+        cleanSn.includes(':') ||
+        cleanSn.includes('.')
+    ) {
+        return 'custom_proxy';
+    }
+    if (/^[A-Z0-9]{8,20}$/.test(cleanSn)) {
+        return 'phone_tunnel';
+    }
+    if (cleanSn) {
+        return 'custom_proxy';
+    }
+    if (cleanIp) {
+        return 'phone_tunnel';
+    }
+    return 'unbound';
+}
+
+function inspectLocalProfileExitSignals(profilesDir, candidateIds, rawExitSn = null) {
+    const result = {
+        hasManualFile: false,
+        proxyManual: false,
+        proxyServer: '',
+        proxyUsername: ''
+    };
+    if (!profilesDir) return result;
+    const cleanRawSn = cleanExitFieldValue(rawExitSn);
+    let matchedProxy = null;
+    for (const rawId of candidateIds) {
+        const id = String(rawId || '').trim();
+        if (!id || id.includes('/') || id.includes('\\') || id === '.' || id === '..') continue;
+        const dir = path.join(profilesDir, id);
+        const manualPath = path.join(dir, '.manual-proxy.json');
+        if (!result.hasManualFile && fs.existsSync(manualPath)) {
+            try {
+                const mDoc = JSON.parse(fs.readFileSync(manualPath, 'utf8'));
+                const mSn = cleanExitFieldValue(mDoc?.exit?.sn || mDoc?.proxy?.exitSn);
+                if (!cleanRawSn || !mSn || mSn === cleanRawSn) {
+                    result.hasManualFile = true;
+                }
+            } catch {
+                result.hasManualFile = true;
+            }
+        }
+        if (!matchedProxy) {
+            const profilePath = path.join(dir, 'profile.json');
+            if (fs.existsSync(profilePath)) {
+                try {
+                    const meta = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+                    const px = meta?.proxy;
+                    if (px && typeof px === 'object') {
+                        const pUser = String(px.username || '');
+                        const pScannerSn = parseSignupSnFromProxyUsername(pUser);
+                        const pExitSn = cleanExitFieldValue(px.exitSn);
+                        const snConflict = Boolean(
+                            cleanRawSn &&
+                            ((pExitSn && pExitSn !== cleanRawSn) ||
+                                (!pExitSn && pScannerSn && pScannerSn.toUpperCase() !== cleanRawSn.toUpperCase()))
+                        );
+                        if (!snConflict) {
+                            matchedProxy = {
+                                proxyManual: Boolean(px.manual),
+                                proxyServer: String(
+                                    px.server ||
+                                    (px.host && px.port ? `${px.kind || 'socks5'}://${px.host}:${px.port}` : '') ||
+                                    ''
+                                ),
+                                proxyUsername: pUser
+                            };
+                        }
+                    }
+                } catch {
+                    /* ignore malformed profile.json */
+                }
+            }
+        }
+    }
+    if (matchedProxy) {
+        result.proxyManual = matchedProxy.proxyManual;
+        result.proxyServer = matchedProxy.proxyServer;
+        result.proxyUsername = matchedProxy.proxyUsername;
+    }
+    return result;
 }
 
 function redactStoreErrorText(msg) {
@@ -833,6 +973,7 @@ export function createAccountManagerStore({
                     exitOrg: null,
                     exitCity: null,
                     exitCountry: null,
+                    manualExit: null,
                     eligibility: null,
                     validationRequired: false,
                     projectId: null,
@@ -867,10 +1008,30 @@ export function createAccountManagerStore({
             if (typeof row.gmailOk === 'boolean') rec.gmailOk = row.gmailOk;
             rec.nativeProfile = pickNonEmptyString(row.nativeProfile || row.native_profile, rec.nativeProfile);
             rec.exit = pickNonEmptyString(row.exit, rec.exit);
-            rec.exitIp = pickNonEmptyString(row.exitIp || row.exit_ip, rec.exitIp);
-            rec.exitOrg = pickNonEmptyString(row.exitOrg || row.exit_org, rec.exitOrg);
-            rec.exitCity = pickNonEmptyString(row.exitCity || row.exit_city, rec.exitCity);
-            rec.exitCountry = pickNonEmptyString(row.exitCountry || row.exit_country, rec.exitCountry);
+            if (typeof row.manual === 'boolean') {
+                rec.manualExit = row.manual;
+            } else if (row.event === 'exit-rebind') {
+                rec.manualExit = false;
+            }
+            if (row.event === 'exit-rebind' && row.manual === true) {
+                if (Object.prototype.hasOwnProperty.call(row, 'exitIp') || Object.prototype.hasOwnProperty.call(row, 'exit_ip')) {
+                    rec.exitIp = pickNonEmptyString(row.exitIp ?? row.exit_ip, null);
+                }
+                if (Object.prototype.hasOwnProperty.call(row, 'exitOrg') || Object.prototype.hasOwnProperty.call(row, 'exit_org')) {
+                    rec.exitOrg = pickNonEmptyString(row.exitOrg ?? row.exit_org, null);
+                }
+                if (Object.prototype.hasOwnProperty.call(row, 'exitCity') || Object.prototype.hasOwnProperty.call(row, 'exit_city')) {
+                    rec.exitCity = pickNonEmptyString(row.exitCity ?? row.exit_city, null);
+                }
+                if (Object.prototype.hasOwnProperty.call(row, 'exitCountry') || Object.prototype.hasOwnProperty.call(row, 'exit_country')) {
+                    rec.exitCountry = pickNonEmptyString(row.exitCountry ?? row.exit_country, null);
+                }
+            } else {
+                rec.exitIp = pickNonEmptyString(row.exitIp || row.exit_ip, rec.exitIp);
+                rec.exitOrg = pickNonEmptyString(row.exitOrg || row.exit_org, rec.exitOrg);
+                rec.exitCity = pickNonEmptyString(row.exitCity || row.exit_city, rec.exitCity);
+                rec.exitCountry = pickNonEmptyString(row.exitCountry || row.exit_country, rec.exitCountry);
+            }
             rec.eligibility = pickNonEmptyString(row.eligibility, rec.eligibility);
             if (typeof row.validationRequired === 'boolean') rec.validationRequired = row.validationRequired;
             if (typeof row.validation_required === 'boolean') rec.validationRequired = row.validation_required;
@@ -978,6 +1139,26 @@ export function createAccountManagerStore({
             }
 
             const exitSn = ledger?.exit || tok?.exit || cred?.exit || profileFallbackSn || null;
+            const exitIp = ledger?.exitIp || null;
+            const primaryEntry = device.primaryNativeProfileId
+                ? (scan.byDirName.get(device.primaryNativeProfileId) || null)
+                : null;
+            const acctDirEntry = scan.byDirName.get(acctId) || null;
+            const activeProfileEntry = primaryEntry || acctDirEntry || matchedProfiles[0] || null;
+            const hasManualFile = Boolean(
+                primaryEntry?.hasManualProxyFile ||
+                acctDirEntry?.hasManualProxyFile ||
+                matchedProfiles.some((p) => p.hasManualProxyFile)
+            );
+            const exitKind = classifyAccountExitKind({
+                exitSn,
+                exitIp,
+                proxyManual: Boolean(activeProfileEntry?.proxyManual),
+                proxyServer: activeProfileEntry?.proxyServer || '',
+                proxyUsername: activeProfileEntry?.proxyUsername || '',
+                hasManualFile,
+                ledgerManual: ledger?.manualExit ?? null
+            });
             const tunnelLost = tunnelLostSet.has(email);
             const hasPassword = Boolean(cred?.hasPassword);
             const has2fa = Boolean(cred?.has2fa);
@@ -1040,11 +1221,14 @@ export function createAccountManagerStore({
                 device,
                 exit: {
                     sn: exitSn,
-                    ip: ledger?.exitIp || null,
+                    ip: exitIp,
                     org: ledger?.exitOrg || null,
                     city: ledger?.exitCity || null,
                     country: ledger?.exitCountry || null,
-                    tunnelLost
+                    tunnelLost,
+                    kind: exitKind,
+                    isPhoneTunnel: exitKind === 'phone_tunnel',
+                    isCustomProxy: exitKind === 'custom_proxy'
                 },
                 risk,
                 cooldownUntil,
@@ -1145,22 +1329,30 @@ export function createAccountManagerStore({
 
         const q = String(query || '').trim().toLowerCase();
         if (q) {
-            items = items.filter((x) =>
-                x.email.includes(q) ||
-                x.acctId.includes(q) ||
-                String(x.productId || 'platform-studio').toLowerCase().includes(q) ||
-                String(x.tenantId || 'default').toLowerCase().includes(q) ||
-                String(x.sourceOperator || '').toLowerCase().includes(q) ||
-                String(x.platformType || '').toLowerCase().includes(q) ||
-                String(x.sourcePayload?.note || '').toLowerCase().includes(q) ||
-                String(x.device?.primaryNativeProfileId || '').toLowerCase().includes(q) ||
-                String(x.exit?.sn || '').toLowerCase().includes(q) ||
-                String(x.exit?.ip || '').toLowerCase().includes(q) ||
-                String(x.exit?.org || '').toLowerCase().includes(q) ||
-                String(x.exit?.city || '').toLowerCase().includes(q) ||
-                String(x.recoveryPhone || '').toLowerCase().includes(q) ||
-                String(x.stage || '').toLowerCase().includes(q)
-            );
+            items = items.filter((x) => {
+                const exitKindKeywords = x.exit?.kind === 'phone_tunnel'
+                    ? ['手机代理', '手机隧道', 'phone_tunnel']
+                    : x.exit?.kind === 'custom_proxy'
+                        ? ['自定义代理', '手动代理', 'custom_proxy']
+                        : [];
+                return (
+                    x.email.includes(q) ||
+                    x.acctId.includes(q) ||
+                    String(x.productId || 'platform-studio').toLowerCase().includes(q) ||
+                    String(x.tenantId || 'default').toLowerCase().includes(q) ||
+                    String(x.sourceOperator || '').toLowerCase().includes(q) ||
+                    String(x.platformType || '').toLowerCase().includes(q) ||
+                    String(x.sourcePayload?.note || '').toLowerCase().includes(q) ||
+                    String(x.device?.primaryNativeProfileId || '').toLowerCase().includes(q) ||
+                    String(x.exit?.sn || '').toLowerCase().includes(q) ||
+                    String(x.exit?.ip || '').toLowerCase().includes(q) ||
+                    String(x.exit?.org || '').toLowerCase().includes(q) ||
+                    String(x.exit?.city || '').toLowerCase().includes(q) ||
+                    exitKindKeywords.some((kw) => kw.includes(q)) ||
+                    String(x.recoveryPhone || '').toLowerCase().includes(q) ||
+                    String(x.stage || '').toLowerCase().includes(q)
+                );
+            });
         }
 
         const f = String(filter || 'all').trim().toLowerCase();
@@ -1237,6 +1429,16 @@ export function createAccountManagerStore({
                 raw?.sourceOperator || raw?.source_operator || sourcePayload?.operatorId || sourcePayload?.promoUsername
             ) || null;
 
+            const rawExitSn = raw?.exit?.sn || null;
+            const rawExitIp = raw?.exit?.ip || null;
+            const localExitSignals = inspectLocalProfileExitSignals(profilesDir, [devId, acctId], rawExitSn);
+            const exitKind = classifyAccountExitKind({
+                exitSn: rawExitSn,
+                exitIp: rawExitIp,
+                ...localExitSignals,
+                ledgerManual: typeof raw?.exit?.manual === 'boolean' ? raw.exit.manual : null
+            });
+
             return {
                 id: raw?.id || null,
                 email,
@@ -1278,12 +1480,15 @@ export function createAccountManagerStore({
                     activeJobId: raw?.device?.activeJobId || null
                 },
                 exit: {
-                    sn: raw?.exit?.sn || null,
-                    ip: raw?.exit?.ip || null,
+                    sn: rawExitSn,
+                    ip: rawExitIp,
                     org: raw?.exit?.org || null,
                     city: raw?.exit?.city || null,
                     country: raw?.exit?.country || null,
-                    tunnelLost: Boolean(raw?.exit?.tunnelLost)
+                    tunnelLost: Boolean(raw?.exit?.tunnelLost),
+                    kind: exitKind,
+                    isPhoneTunnel: exitKind === 'phone_tunnel',
+                    isCustomProxy: exitKind === 'custom_proxy'
                 },
                 risk: raw?.risk || null,
                 cooldownUntil,
