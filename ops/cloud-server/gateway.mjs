@@ -319,6 +319,166 @@ const REVEAL_SECRET_FIELDS = ['account_password', 'account_totp'];
 const EDIT_FINGERPRINT_FIELDS = ['persona_id', 'overrides', 'fp_seed', 'timezone', 'languages', 'start_urls', 'blocklists'];
 const EDIT_PROXY_FIELDS = ['proxy_id'];
 
+const PROFILE_SECRET_MASK = '••••••••';
+const PROFILE_REVEAL_SUPPORTED_FIELDS = new Set(['password', 'totp_code', 'totp_secret', 'otpauth_uri']);
+const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const TOTP_INVALID_FORMAT_ERROR = '2FA 密钥格式无效，请输入有效的 Base32 种子或 otpauth:// 链接';
+const TOTP_CORRUPT_SAVED_ERROR = '该环境保存的 2FA 密钥格式无效，请重新编辑保存';
+
+function decodeProfileBase32Seed(rawSeed) {
+    if (typeof rawSeed !== 'string') return null;
+    const stripped = rawSeed.replace(/\0/g, '').trim();
+    if (!stripped) return null;
+    const compact = stripped.replace(/[\s-]+/g, '').toUpperCase();
+    if (!/^[A-Z2-7]+=*$/.test(compact)) return null;
+    const cleanSecret = compact.replace(/=+$/, '');
+    if (!cleanSecret) return null;
+    let bits = '';
+    for (const ch of cleanSecret) {
+        const idx = TOTP_BASE32_ALPHABET.indexOf(ch);
+        if (idx < 0) return null;
+        bits += idx.toString(2).padStart(5, '0');
+    }
+    const bytes = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) {
+        bytes.push(Number.parseInt(bits.slice(i, i + 8), 2));
+    }
+    if (bytes.length === 0) return null;
+    return {
+        cleanSecret,
+        keyBuf: Buffer.from(bytes)
+    };
+}
+
+export function parseAndValidateProfileTotp(rawInput, { labelFallback = '' } = {}) {
+    if (typeof rawInput !== 'string') {
+        return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+    }
+    const trimmed = rawInput.replace(/\0/g, '').trim();
+    if (!trimmed) {
+        return {
+            ok: true,
+            empty: true,
+            normalized: '',
+            cleanSecret: '',
+            otpauthUri: '',
+            digits: 6,
+            period: 30,
+            algorithm: 'sha1',
+            keyBuf: null
+        };
+    }
+    if (/^otpauth:\/\//i.test(trimmed)) {
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(trimmed);
+        } catch {
+            return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+        }
+        if (parsedUrl.protocol.toLowerCase() !== 'otpauth:' || parsedUrl.hostname.toLowerCase() !== 'totp') {
+            return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+        }
+        const rawSecretParam = parsedUrl.searchParams.get('secret') || '';
+        const decoded = decodeProfileBase32Seed(rawSecretParam);
+        if (!decoded) {
+            return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+        }
+        let digits = 6;
+        if (parsedUrl.searchParams.has('digits')) {
+            const rawDigits = String(parsedUrl.searchParams.get('digits') || '').trim();
+            const parsedDigits = Number(rawDigits);
+            if (!/^\d+$/.test(rawDigits) || !Number.isInteger(parsedDigits) || parsedDigits < 4 || parsedDigits > 10) {
+                return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+            }
+            digits = parsedDigits;
+        }
+        let period = 30;
+        if (parsedUrl.searchParams.has('period')) {
+            const rawPeriod = String(parsedUrl.searchParams.get('period') || '').trim();
+            const parsedPeriod = Number(rawPeriod);
+            if (!/^\d+$/.test(rawPeriod) || !Number.isInteger(parsedPeriod) || parsedPeriod < 1 || parsedPeriod > 300) {
+                return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+            }
+            period = parsedPeriod;
+        }
+        let algorithm = 'sha1';
+        if (parsedUrl.searchParams.has('algorithm')) {
+            const rawAlg = String(parsedUrl.searchParams.get('algorithm') || '').trim().toUpperCase().replace(/-/g, '');
+            if (rawAlg === 'SHA1') algorithm = 'sha1';
+            else if (rawAlg === 'SHA256') algorithm = 'sha256';
+            else if (rawAlg === 'SHA512') algorithm = 'sha512';
+            else return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+        }
+        parsedUrl.searchParams.set('secret', decoded.cleanSecret);
+        const normalizedUri = /\s/.test(trimmed) ? parsedUrl.toString() : trimmed;
+        return {
+            ok: true,
+            empty: false,
+            isUri: true,
+            normalized: normalizedUri,
+            cleanSecret: decoded.cleanSecret,
+            otpauthUri: normalizedUri,
+            digits,
+            period,
+            algorithm,
+            keyBuf: decoded.keyBuf
+        };
+    }
+    const decoded = decodeProfileBase32Seed(trimmed);
+    if (!decoded) {
+        return { ok: false, error: TOTP_INVALID_FORMAT_ERROR };
+    }
+    const label = String(labelFallback || 'Account').trim() || 'Account';
+    const synthesizedUri = `otpauth://totp/${encodeURIComponent(label)}?secret=${decoded.cleanSecret}&issuer=Camoufox`;
+    return {
+        ok: true,
+        empty: false,
+        isUri: false,
+        normalized: decoded.cleanSecret,
+        cleanSecret: decoded.cleanSecret,
+        otpauthUri: synthesizedUri,
+        digits: 6,
+        period: 30,
+        algorithm: 'sha1',
+        keyBuf: decoded.keyBuf
+    };
+}
+
+export function computeRfc6238Totp(
+    keyBuf,
+    { digits = 6, period = 30, algorithm = 'sha1', nowMs = Date.now() } = {}
+) {
+    if (!Buffer.isBuffer(keyBuf) || keyBuf.length === 0) {
+        throw new Error('Invalid TOTP key buffer');
+    }
+    const safePeriod = Math.max(1, Math.trunc(Number(period) || 30));
+    const safeDigits = Math.max(4, Math.min(10, Math.trunc(Number(digits) || 6)));
+    const safeAlg = ['sha1', 'sha256', 'sha512'].includes(String(algorithm || '').toLowerCase())
+        ? String(algorithm).toLowerCase()
+        : 'sha1';
+    const epochSec = Math.floor(Number(nowMs) / 1000);
+    const counter = Math.floor(epochSec / safePeriod);
+    const totpSecondsRemaining = safePeriod - (((epochSec % safePeriod) + safePeriod) % safePeriod);
+
+    const counterBuf = Buffer.alloc(8);
+    counterBuf.writeBigUInt64BE(BigInt(counter));
+    const hmac = crypto.createHmac(safeAlg, keyBuf).update(counterBuf).digest();
+    const offset = hmac[hmac.length - 1] & 0x0f;
+    const binary =
+        ((hmac[offset] & 0x7f) << 24) |
+        ((hmac[offset + 1] & 0xff) << 16) |
+        ((hmac[offset + 2] & 0xff) << 8) |
+        (hmac[offset + 3] & 0xff);
+    const code = String(binary % (10 ** safeDigits)).padStart(safeDigits, '0');
+    return {
+        code,
+        totpSecondsRemaining,
+        period: safePeriod,
+        digits: safeDigits,
+        algorithm: safeAlg
+    };
+}
+
 function normalizePreferredOsHint(rawOs) {
     const norm = String(rawOs || '').trim().toLowerCase();
     if (norm === 'macos' || norm === 'mac' || norm === 'darwin') return 'macos';
@@ -1135,6 +1295,8 @@ function redactProfileForUser(profile, perms, activeSession, { redactProxy = tru
     const canReveal = Boolean(allowRawSecretReveal) && perms.includes('reveal_secrets');
     const copy = {
         ...profile,
+        has_password: Boolean(profile.account_password),
+        has_totp: Boolean(profile.account_totp),
         permissions: perms,
         allow_no_proxy: false,
         cloud_session: activeSession
@@ -7068,11 +7230,17 @@ export function createCloudGateway({
 
         if (pathname === '/api/profiles' && req.method === 'POST') {
             const body = await readJsonBody(req);
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+                sendJson(res, 400, { error: '无效的请求体格式' });
+                return;
+            }
             const allProfiles = await callStudioRpc('profiles', {});
             updateProfileCacheFromList(allProfiles);
             const existing = body.id ? (allProfiles || []).find((p) => p.id === body.id) : null;
             let sanitizedPayload;
             let effectivePerms;
+            let isCredentialOnlyUpdate = false;
+            let canManageCredentials = false;
 
             if (existing) {
                 const perms = cloudDb.resolveProfilePerms(user, existing);
@@ -7101,74 +7269,84 @@ export function createCloudGateway({
                         allow_no_proxy: false
                     };
                 } else {
-                if (!perms.includes('edit_profile') && !isAdminUser) {
-                    sendJson(res, 403, { error: '无权编辑此环境' });
-                    return;
-                }
-
-                // Detect forbidden field modifications explicitly before building whitelisted payload
-                const hasFingerprintPerm = isAdminUser || perms.includes('edit_fingerprint');
-                const hasProxyPerm = isAdminUser || perms.includes('edit_proxy');
-                const hasRevealPerm = isAdminUser || perms.includes('reveal_secrets');
-
-                if (!hasFingerprintPerm) {
-                    for (const f of EDIT_FINGERPRINT_FIELDS) {
-                        if (body[f] !== undefined && JSON.stringify(body[f]) !== JSON.stringify(existing[f])) {
-                            sendJson(res, 403, { error: `无权修改环境指纹或启动配置字段（${f}）` });
-                            return;
-                        }
-                    }
-                }
-                if (!hasProxyPerm && body.proxy_id !== undefined && body.proxy_id !== existing.proxy_id) {
-                    sendJson(res, 403, { error: '无权更换环境代理' });
-                    return;
-                }
-
-                // Handle project_id reassignment strictly
-                let nextProjectId = existing.project_id ?? null;
-                if (body.project_id !== undefined && body.project_id !== existing.project_id) {
-                    const targetProjId = body.project_id || null;
-                    const canMove = isAdminUser || (
-                        cloudDb.hasProjectPerm(user, targetProjId, 'create_profile')
-                        && perms.includes('delete_profile')
-                    );
-                    if (!canMove) {
-                        sendJson(res, 403, { error: '无权将环境移动到目标分组' });
+                    if (!perms.includes('edit_profile') && !isAdminUser) {
+                        sendJson(res, 403, { error: '无权编辑此环境' });
                         return;
                     }
-                    nextProjectId = targetProjId;
-                }
 
-                if (isAdminUser) {
-                    sanitizedPayload = { ...existing, ...body, id: existing.id, project_id: nextProjectId };
-                } else {
-                    if (body.project_name_new !== undefined && String(body.project_name_new).trim() !== '') {
-                        delete body.project_name_new;
+                    // Detect forbidden field modifications explicitly before building whitelisted payload
+                    const hasFingerprintPerm = isAdminUser || perms.includes('edit_fingerprint');
+                    const hasProxyPerm = isAdminUser || perms.includes('edit_proxy');
+                    const hasRevealPerm = isAdminUser || perms.includes('reveal_secrets');
+                    canManageCredentials = hasRevealPerm;
+
+                    const bodyKeys = Object.keys(body);
+                    const credOnlyAllowedKeys = new Set(['id', 'account_email', 'account_password', 'account_totp']);
+                    const touchesSecretField = body.account_password !== undefined || body.account_totp !== undefined;
+                    isCredentialOnlyUpdate = bodyKeys.length > 0 && bodyKeys.every((k) => credOnlyAllowedKeys.has(k));
+                    if (isCredentialOnlyUpdate && touchesSecretField && !hasRevealPerm) {
+                        sendJson(res, 403, { error: '无权修改此环境的账号凭据' });
+                        return;
                     }
-                    sanitizedPayload = { ...existing, id: existing.id, project_id: nextProjectId };
-                    delete sanitizedPayload.project_name_new;
-                    for (const f of EDIT_PROFILE_FIELDS) {
-                        if (body[f] !== undefined) sanitizedPayload[f] = body[f];
-                    }
-                    if (hasRevealPerm) {
-                        for (const f of REVEAL_SECRET_FIELDS) {
-                            if (body[f] !== undefined) sanitizedPayload[f] = body[f];
-                        }
-                    } else {
-                        sanitizedPayload.account_password = existing.account_password;
-                        sanitizedPayload.account_totp = existing.account_totp;
-                    }
-                    if (hasFingerprintPerm) {
+
+                    if (!hasFingerprintPerm) {
                         for (const f of EDIT_FINGERPRINT_FIELDS) {
-                            if (body[f] !== undefined) sanitizedPayload[f] = body[f];
+                            if (body[f] !== undefined && JSON.stringify(body[f]) !== JSON.stringify(existing[f])) {
+                                sendJson(res, 403, { error: `无权修改环境指纹或启动配置字段（${f}）` });
+                                return;
+                            }
                         }
                     }
-                    if (hasProxyPerm) {
-                        for (const f of EDIT_PROXY_FIELDS) {
+                    if (!hasProxyPerm && body.proxy_id !== undefined && body.proxy_id !== existing.proxy_id) {
+                        sendJson(res, 403, { error: '无权更换环境代理' });
+                        return;
+                    }
+
+                    // Handle project_id reassignment strictly
+                    let nextProjectId = existing.project_id ?? null;
+                    if (body.project_id !== undefined && body.project_id !== existing.project_id) {
+                        const targetProjId = body.project_id || null;
+                        const canMove = isAdminUser || (
+                            cloudDb.hasProjectPerm(user, targetProjId, 'create_profile')
+                            && perms.includes('delete_profile')
+                        );
+                        if (!canMove) {
+                            sendJson(res, 403, { error: '无权将环境移动到目标分组' });
+                            return;
+                        }
+                        nextProjectId = targetProjId;
+                    }
+
+                    if (isAdminUser) {
+                        sanitizedPayload = { ...existing, ...body, id: existing.id, project_id: nextProjectId };
+                    } else {
+                        if (body.project_name_new !== undefined && String(body.project_name_new).trim() !== '') {
+                            delete body.project_name_new;
+                        }
+                        sanitizedPayload = { ...existing, id: existing.id, project_id: nextProjectId };
+                        delete sanitizedPayload.project_name_new;
+                        for (const f of EDIT_PROFILE_FIELDS) {
                             if (body[f] !== undefined) sanitizedPayload[f] = body[f];
                         }
+                        if (hasRevealPerm) {
+                            for (const f of REVEAL_SECRET_FIELDS) {
+                                if (body[f] !== undefined) sanitizedPayload[f] = body[f];
+                            }
+                        } else {
+                            sanitizedPayload.account_password = existing.account_password;
+                            sanitizedPayload.account_totp = existing.account_totp;
+                        }
+                        if (hasFingerprintPerm) {
+                            for (const f of EDIT_FINGERPRINT_FIELDS) {
+                                if (body[f] !== undefined) sanitizedPayload[f] = body[f];
+                            }
+                        }
+                        if (hasProxyPerm) {
+                            for (const f of EDIT_PROXY_FIELDS) {
+                                if (body[f] !== undefined) sanitizedPayload[f] = body[f];
+                            }
+                        }
                     }
-                }
                 }
             } else {
                 const projId = body.project_id || null;
@@ -7176,6 +7354,7 @@ export function createCloudGateway({
                     sendJson(res, 403, { error: '无权在此分组下新建环境' });
                     return;
                 }
+                canManageCredentials = isAdminUser || cloudDb.hasProjectPerm(user, projId, 'reveal_secrets');
                 if (isAdminUser) {
                     sanitizedPayload = { ...body };
                 } else {
@@ -7185,7 +7364,7 @@ export function createCloudGateway({
                         ...EDIT_PROFILE_FIELDS,
                         ...EDIT_PROXY_FIELDS,
                         ...EDIT_FINGERPRINT_FIELDS,
-                        ...(cloudDb.hasProjectPerm(user, projId, 'reveal_secrets') ? REVEAL_SECRET_FIELDS : [])
+                        ...(canManageCredentials ? REVEAL_SECRET_FIELDS : [])
                     ]);
                     sanitizedPayload = {};
                     for (const key of allowedOnCreate) {
@@ -7214,46 +7393,262 @@ export function createCloudGateway({
                 }
             }
 
-            // Enforce no-direct-egress policy: proxy_id is mandatory on server and must exist & be non-wireguard
-            if (disableDirectEgress && !sanitizedPayload.proxy_id) {
-                sendJson(res, 400, { error: '服务器已禁用直连出口（无直通模式），必须为环境绑定有效代理。' });
-                return;
+            if (sanitizedPayload.account_email !== undefined) {
+                sanitizedPayload.account_email = sanitizedPayload.account_email === null
+                    ? ''
+                    : String(sanitizedPayload.account_email).replace(/\0/g, '').trim();
             }
-            if (sanitizedPayload.proxy_id) {
-                const allProxies = await callStudioRpc('proxies', {});
-                const matchedProxy = (Array.isArray(allProxies) ? allProxies : []).find((px) => px && px.id === sanitizedPayload.proxy_id);
-                if (!matchedProxy) {
-                    sendJson(res, 400, { error: '绑定的代理不存在，请刷新代理列表后重试。' });
+
+            if (existing) {
+                if (!canManageCredentials) {
+                    sanitizedPayload.account_password = existing.account_password ?? '';
+                    sanitizedPayload.account_totp = existing.account_totp ?? '';
+                } else {
+                    if (body.account_password === undefined || body.account_password === PROFILE_SECRET_MASK) {
+                        sanitizedPayload.account_password = existing.account_password ?? '';
+                    } else if (body.account_password === null || body.account_password === '') {
+                        sanitizedPayload.account_password = '';
+                    } else if (typeof body.account_password !== 'string') {
+                        sendJson(res, 400, { error: '登录密码格式无效' });
+                        return;
+                    } else {
+                        sanitizedPayload.account_password = body.account_password.replace(/\0/g, '').trim();
+                    }
+
+                    if (body.account_totp === undefined || body.account_totp === PROFILE_SECRET_MASK) {
+                        sanitizedPayload.account_totp = existing.account_totp ?? '';
+                    } else if (body.account_totp === null || body.account_totp === '') {
+                        sanitizedPayload.account_totp = '';
+                    } else {
+                        const parsedTotp = parseAndValidateProfileTotp(body.account_totp, {
+                            labelFallback: sanitizedPayload.account_email || sanitizedPayload.name || existing.id
+                        });
+                        if (!parsedTotp.ok) {
+                            sendJson(res, 400, { error: parsedTotp.error });
+                            return;
+                        }
+                        sanitizedPayload.account_totp = parsedTotp.normalized;
+                    }
+                }
+            } else if (canManageCredentials) {
+                if (
+                    body.account_password === undefined
+                    || body.account_password === null
+                    || body.account_password === ''
+                    || body.account_password === PROFILE_SECRET_MASK
+                ) {
+                    sanitizedPayload.account_password = '';
+                } else if (typeof body.account_password !== 'string') {
+                    sendJson(res, 400, { error: '登录密码格式无效' });
+                    return;
+                } else {
+                    sanitizedPayload.account_password = body.account_password.replace(/\0/g, '').trim();
+                }
+
+                if (
+                    body.account_totp === undefined
+                    || body.account_totp === null
+                    || body.account_totp === ''
+                    || body.account_totp === PROFILE_SECRET_MASK
+                ) {
+                    sanitizedPayload.account_totp = '';
+                } else {
+                    const parsedTotp = parseAndValidateProfileTotp(body.account_totp, {
+                        labelFallback: sanitizedPayload.account_email || sanitizedPayload.name || 'Account'
+                    });
+                    if (!parsedTotp.ok) {
+                        sendJson(res, 400, { error: parsedTotp.error });
+                        return;
+                    }
+                    sanitizedPayload.account_totp = parsedTotp.normalized;
+                }
+            } else {
+                delete sanitizedPayload.account_password;
+                delete sanitizedPayload.account_totp;
+            }
+
+            // Enforce no-direct-egress policy: proxy_id is mandatory on server and must exist & be non-wireguard
+            if (!isCredentialOnlyUpdate || sanitizedPayload.proxy_id) {
+                if (disableDirectEgress && !sanitizedPayload.proxy_id) {
+                    sendJson(res, 400, { error: '服务器已禁用直连出口（无直通模式），必须为环境绑定有效代理。' });
                     return;
                 }
-                if (disableDirectEgress && String(matchedProxy.kind || '').toLowerCase() === 'wireguard') {
-                    sendJson(res, 400, { error: '无直通模式下不允许绑定 wireguard 代理类型。' });
-                    return;
+                if (sanitizedPayload.proxy_id) {
+                    const allProxies = await callStudioRpc('proxies', {});
+                    const matchedProxy = (Array.isArray(allProxies) ? allProxies : []).find((px) => px && px.id === sanitizedPayload.proxy_id);
+                    if (!matchedProxy) {
+                        sendJson(res, 400, { error: '绑定的代理不存在，请刷新代理列表后重试。' });
+                        return;
+                    }
+                    if (disableDirectEgress && String(matchedProxy.kind || '').toLowerCase() === 'wireguard') {
+                        sendJson(res, 400, { error: '无直通模式下不允许绑定 wireguard 代理类型。' });
+                        return;
+                    }
                 }
             }
             sanitizedPayload.allow_no_proxy = false;
 
+            const prevPassword = existing ? String(existing.account_password || '') : '';
+            const prevTotp = existing ? String(existing.account_totp || '') : '';
+            const nextPassword = String(sanitizedPayload.account_password || '');
+            const nextTotp = String(sanitizedPayload.account_totp || '');
+            const credentialsUpdated = nextPassword !== prevPassword || nextTotp !== prevTotp;
+
             const saved = await callStudioRpc('save_profile', { profile: sanitizedPayload });
             invalidateProfileCache();
-            const returnedPerms = effectivePerms || cloudDb.resolveProfilePerms(user, saved || sanitizedPayload);
+            const mergedSaved = (saved && typeof saved === 'object')
+                ? { ...sanitizedPayload, ...saved }
+                : saved;
+            const returnedPerms = effectivePerms || cloudDb.resolveProfilePerms(user, mergedSaved || sanitizedPayload);
             const unredactedProxy = isAdminUser || canReadProxies || returnedPerms.includes('edit_proxy');
-            const redactedSaved = saved
-                ? redactProfileForUser(saved, returnedPerms, streams.getSession(saved.id), {
+            const redactedSaved = mergedSaved
+                ? redactProfileForUser(mergedSaved, returnedPerms, streams.getSession(mergedSaved.id), {
                     redactProxy: !unredactedProxy,
-                    localLease: getActiveLocalLease(saved.id),
+                    localLease: getActiveLocalLease(mergedSaved.id),
                     allowRawSecretReveal: effectiveAllowRawSecretReveal
                 })
-                : saved;
+                : mergedSaved;
 
             cloudDb.appendAudit({
                 userId: user.id,
                 username: user.username,
                 ip,
                 action: existing ? 'profile.update' : 'profile.create',
-                target: saved?.id || sanitizedPayload.id,
-                detail: { name: sanitizedPayload.name, project_id: sanitizedPayload.project_id, proxy_id: sanitizedPayload.proxy_id }
+                target: mergedSaved?.id || sanitizedPayload.id,
+                detail: {
+                    name: sanitizedPayload.name,
+                    project_id: sanitizedPayload.project_id,
+                    proxy_id: sanitizedPayload.proxy_id,
+                    ...(credentialsUpdated ? { credentialsUpdated: true } : {})
+                }
             });
             sendJson(res, existing ? 200 : 201, { ok: true, profile: redactedSaved });
+            return;
+        }
+
+        const profileRevealMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/reveal$/);
+        if (profileRevealMatch) {
+            if (req.method !== 'POST') {
+                sendJson(res, 405, { error: 'Method Not Allowed' });
+                return;
+            }
+            const profileId = decodeRouteParam(profileRevealMatch[1], '环境 ID');
+            const body = await readJsonBody(req);
+            const allProfiles = await callStudioRpc('profiles', {});
+            updateProfileCacheFromList(allProfiles);
+            const target = (Array.isArray(allProfiles) ? allProfiles : []).find((p) => p && p.id === profileId);
+            if (!target) {
+                sendJson(res, 404, { error: '环境不存在' });
+                return;
+            }
+            const perms = cloudDb.resolveProfilePerms(user, target);
+            if (!isAdminUser && !perms.includes('view')) {
+                sendJson(res, 404, { error: '环境不存在' });
+                return;
+            }
+            if (!effectiveAllowRawSecretReveal || (!isAdminUser && !perms.includes('reveal_secrets'))) {
+                sendJson(res, 403, {
+                    error: '当前授权未开放凭据查看',
+                    ...(!effectiveAllowRawSecretReveal
+                        ? { code: 'raw_secret_reveal_disabled', executionPolicy: gatewayExecutionPolicy }
+                        : { code: 'reveal_forbidden' })
+                });
+                return;
+            }
+            if (!Array.isArray(body?.fields) || body.fields.length === 0) {
+                sendJson(res, 400, { error: '请指定要查看的凭据字段' });
+                return;
+            }
+            const requestedFields = [];
+            for (const rawField of body.fields) {
+                if (typeof rawField !== 'string') {
+                    sendJson(res, 400, { error: '凭据字段格式无效' });
+                    return;
+                }
+                const cleanField = rawField.replace(/\0/g, '').trim();
+                if (!PROFILE_REVEAL_SUPPORTED_FIELDS.has(cleanField)) {
+                    sendJson(res, 400, { error: `不支持的凭据字段: ${cleanField}` });
+                    return;
+                }
+                if (!requestedFields.includes(cleanField)) {
+                    requestedFields.push(cleanField);
+                }
+            }
+
+            const fields = {};
+            let totpSecondsRemaining = null;
+
+            if (requestedFields.includes('password')) {
+                fields.password = target.account_password === PROFILE_SECRET_MASK
+                    ? ''
+                    : String(target.account_password || '');
+            }
+
+            const wantsTotpField = requestedFields.includes('totp_code')
+                || requestedFields.includes('totp_secret')
+                || requestedFields.includes('otpauth_uri');
+            if (wantsTotpField) {
+                const rawTotp = target.account_totp === PROFILE_SECRET_MASK
+                    ? ''
+                    : String(target.account_totp || '').replace(/\0/g, '').trim();
+                if (!rawTotp) {
+                    if (requestedFields.includes('totp_code')) fields.totp_code = '';
+                    if (requestedFields.includes('totp_secret')) fields.totp_secret = '';
+                    if (requestedFields.includes('otpauth_uri')) fields.otpauth_uri = '';
+                } else {
+                    const parsedTotp = parseAndValidateProfileTotp(rawTotp, {
+                        labelFallback: target.account_email || target.name || target.id
+                    });
+                    if (!parsedTotp.ok) {
+                        if (requestedFields.includes('totp_code')) {
+                            sendJson(res, 400, { error: TOTP_CORRUPT_SAVED_ERROR });
+                            return;
+                        }
+                        if (requestedFields.includes('totp_secret')) fields.totp_secret = '';
+                        if (requestedFields.includes('otpauth_uri')) fields.otpauth_uri = '';
+                    } else {
+                        const generated = computeRfc6238Totp(parsedTotp.keyBuf, {
+                            digits: parsedTotp.digits,
+                            period: parsedTotp.period,
+                            algorithm: parsedTotp.algorithm
+                        });
+                        totpSecondsRemaining = generated.totpSecondsRemaining;
+                        if (requestedFields.includes('totp_code')) {
+                            fields.totp_code = generated.code;
+                        }
+                        if (requestedFields.includes('totp_secret')) {
+                            fields.totp_secret = parsedTotp.cleanSecret;
+                        }
+                        if (requestedFields.includes('otpauth_uri')) {
+                            fields.otpauth_uri = parsedTotp.otpauthUri;
+                        }
+                    }
+                }
+            }
+
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'profile.credentials.reveal',
+                target: target.id,
+                detail: {
+                    profileId: target.id,
+                    fields: requestedFields
+                }
+            });
+
+            sendJson(
+                res,
+                200,
+                {
+                    ok: true,
+                    profileId: target.id,
+                    fields,
+                    totpSecondsRemaining
+                },
+                { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+            );
             return;
         }
 

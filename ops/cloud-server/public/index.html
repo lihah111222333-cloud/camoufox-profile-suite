@@ -200,7 +200,8 @@
     th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
     th { color: var(--muted); font-weight: 500; font-size: 12px; }
     tr:last-child td { border-bottom: none; }
-    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    #lineAProfilesCard { overflow-x: auto; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
     .muted { color: var(--muted); }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
@@ -674,8 +675,12 @@
             <span class="muted" id="profilesSubtitle" style="font-size:12px;">浏览器支持零延迟本地运行（关闭自动 Zstd 压缩同步到云端）及云端实时画面模式。</span>
           </div>
           <div class="actions">
-            <select id="filterProject" style="width:180px;"><option value="">全部分组</option></select>
-            <select id="sortProfiles" style="width:155px;" aria-label="排序方式" title="选择浏览器环境按编号排列顺序">
+            <div class="env-search-wrap" style="position:relative;display:inline-flex;align-items:center;">
+              <input id="filterEnvSearch" type="text" placeholder="搜索账号邮箱、名称、#编号、ID、分组、备注或 IP…" aria-label="搜索账号或浏览器环境" autocomplete="off" spellcheck="false" style="width:270px;padding-right:28px;" />
+              <button type="button" id="btnClearEnvSearch" class="hidden" title="清空搜索" aria-label="清空搜索" style="position:absolute;right:5px;padding:1px 6px;font-size:12px;line-height:1.2;border:none;background:transparent;color:var(--muted);">✕</button>
+            </div>
+            <select id="filterProject" style="width:160px;"><option value="">全部分组</option></select>
+            <select id="sortProfiles" style="width:170px;" aria-label="排序方式" title="选择浏览器环境按编号排列顺序">
               <option value="serial_desc">编号：从大到小</option>
               <option value="serial_asc">编号：从小到大</option>
             </select>
@@ -734,6 +739,7 @@
             <thead>
               <tr>
                 <th>名称 / 分组</th>
+                <th>凭据 (按需查看)</th>
                 <th>设备指纹</th>
                 <th>代理出口（必填）</th>
                 <th>运行状态</th>
@@ -1252,6 +1258,8 @@
       const vaultRefreshingEligibilityIds = new Set();
       const vaultRevealedSecrets = new Map();
       let vaultTotpTickTimer = null;
+      const ordinaryRevealedSecrets = new Map();
+      let ordinaryTotpTickTimer = null;
       const localBusyIds = new Set();
       const leaseReleaseInFlight = new Set();
       const proxyChecks = new Map();
@@ -1297,6 +1305,21 @@
             .map((g) => g.project_id)
         );
         return state.projects.filter((p) => allowedIds.has(p.id));
+      }
+
+      function projectHasPerm(projectId, perm) {
+        if (state.isAdmin) return true;
+        if (!projectId) return false;
+        return (state.projectGrants || []).some(
+          (g) => String(g.project_id) === String(projectId) && Array.isArray(g.perms) && g.perms.includes(perm)
+        );
+      }
+
+      function anyCreatableProjectHasRevealSecrets() {
+        if (state.isAdmin) return true;
+        return (state.projectGrants || []).some(
+          (g) => Array.isArray(g.perms) && g.perms.includes('create_profile') && g.perms.includes('reveal_secrets')
+        );
       }
 
       function hasAnyPerm(perms) {
@@ -1612,6 +1635,10 @@
         document.getElementById('workspaceUser').textContent = '';
         document.getElementById('environmentStatus').className = 'hidden';
         document.getElementById('filterProject').value = '';
+        const envSearchEl = document.getElementById('filterEnvSearch');
+        if (envSearchEl) envSearchEl.value = '';
+        const clearEnvSearchBtn = document.getElementById('btnClearEnvSearch');
+        if (clearEnvSearchBtn) clearEnvSearchBtn.classList.add('hidden');
         selectEnvironmentList('all');
         state.updateStatus = null;
         state.gitCheck = null;
@@ -1631,6 +1658,7 @@
           rotateBannerEl.classList.add('hidden');
         }
         clearVaultRevealedSecrets();
+        clearOrdinaryRevealedSecrets();
         localBusyIds.clear();
         leaseReleaseInFlight.clear();
         localSyncGen += 1;
@@ -1762,6 +1790,9 @@
           button.setAttribute('aria-pressed', String(button.dataset.list === list));
         });
         renderEnvironmentStatus();
+        if (state.me) {
+          renderProfiles();
+        }
       }
 
       function renderEnvironmentStatus() {
@@ -2923,8 +2954,192 @@
         }
       }
 
+      function clearOrdinaryRevealedSecrets() {
+        ordinaryRevealedSecrets.clear();
+        if (ordinaryTotpTickTimer) {
+          clearInterval(ordinaryTotpTickTimer);
+          ordinaryTotpTickTimer = null;
+        }
+      }
+
+      function clearOrdinaryProfileSecrets(profileId) {
+        const pid = String(profileId || '');
+        if (!pid) return;
+        for (const key of [...ordinaryRevealedSecrets.keys()]) {
+          if (key.startsWith(`${pid}::`)) {
+            ordinaryRevealedSecrets.delete(key);
+          }
+        }
+        syncOrdinaryTotpTicker();
+      }
+
+      const ORDINARY_REVEAL_SLOTS = {
+        pw: { fields: ['password'], btnLabel: '查看密码', label: '密码' },
+        totp_code: { fields: ['totp_code'], btnLabel: '动态码', label: '2FA动态码' },
+        totp_seed: { fields: ['totp_secret', 'otpauth_uri'], btnLabel: '查看种子', label: '2FA种子' }
+      };
+
+      function escapeAttrSelectorValue(raw) {
+        const s = String(raw ?? '');
+        if (typeof CSS !== 'undefined' && CSS && typeof CSS.escape === 'function') {
+          return CSS.escape(s);
+        }
+        return s.replace(/["\\]/g, '\\$&');
+      }
+
+      function syncOrdinaryTotpTicker() {
+        let hasActiveTotp = false;
+        for (const entry of ordinaryRevealedSecrets.values()) {
+          if (entry && entry.slot === 'totp_code' && entry.value && !entry.loading && !entry.expired) {
+            hasActiveTotp = true;
+            break;
+          }
+        }
+        if (!hasActiveTotp) {
+          if (ordinaryTotpTickTimer) {
+            clearInterval(ordinaryTotpTickTimer);
+            ordinaryTotpTickTimer = null;
+          }
+          return;
+        }
+        if (ordinaryTotpTickTimer) return;
+        ordinaryTotpTickTimer = setInterval(() => {
+          const now = Date.now();
+          let anyActive = false;
+          let needsRender = false;
+          const autoRefreshTargets = [];
+          for (const entry of ordinaryRevealedSecrets.values()) {
+            if (!entry || entry.slot !== 'totp_code' || !entry.value || entry.loading || entry.expired) continue;
+            const left = Math.ceil((entry.expiresAt - now) / 1000);
+            if (left <= 0) {
+              if (!entry.autoRefreshed) {
+                entry.autoRefreshed = true;
+                autoRefreshTargets.push(entry.profileId);
+              } else {
+                entry.expired = true;
+                needsRender = true;
+              }
+            } else {
+              anyActive = true;
+              const badge = document.querySelector(`[data-ordinary-totp-countdown="${escapeAttrSelectorValue(entry.profileId)}"]`);
+              if (badge) {
+                badge.textContent = `${left}s`;
+                badge.className = left <= 5 ? 'pill danger' : 'pill warn';
+              }
+            }
+          }
+          if (needsRender) {
+            renderProfiles();
+          }
+          for (const pid of autoRefreshTargets) {
+            void revealOrdinaryCredential(pid, 'totp_code', { isAutoRefresh: true });
+          }
+          if (!anyActive && autoRefreshTargets.length === 0) {
+            syncOrdinaryTotpTicker();
+          }
+        }, 1000);
+      }
+
+      async function revealOrdinaryCredential(profileId, slot, { isAutoRefresh = false } = {}) {
+        const cfg = ORDINARY_REVEAL_SLOTS[slot];
+        if (!profileId || !cfg) return;
+        const key = ordinarySecretKey(profileId, slot);
+        const existing = ordinaryRevealedSecrets.get(key);
+        if (existing?.loading) return;
+        ordinaryRevealedSecrets.set(key, {
+          profileId,
+          slot,
+          loading: true,
+          value: existing?.value || '',
+          uri: existing?.uri || '',
+          expiresAt: 0,
+          expired: false,
+          autoRefreshed: Boolean(isAutoRefresh),
+          error: ''
+        });
+        renderProfiles();
+        try {
+          const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/reveal`, {
+            method: 'POST',
+            body: { fields: cfg.fields }
+          });
+          const f = (res && typeof res.fields === 'object' && res.fields) ? res.fields : (res || {});
+          let value = '';
+          let uri = '';
+          let expiresAt = 0;
+          if (slot === 'pw') {
+            value = String(f.password ?? '');
+          } else if (slot === 'totp_code') {
+            value = String(f.totp_code ?? f.totpCode ?? '');
+            const secRaw = Number(res?.totpSecondsRemaining ?? f.totpSecondsRemaining ?? res?.secondsRemaining);
+            const sec = Number.isFinite(secRaw) && secRaw > 0
+              ? secRaw
+              : (30 - (Math.floor(Date.now() / 1000) % 30));
+            expiresAt = Date.now() + sec * 1000;
+          } else if (slot === 'totp_seed') {
+            value = String(f.totp_secret ?? f.totpSecret ?? '');
+            uri = String(f.otpauth_uri ?? f.otpauthUri ?? '');
+          }
+          if (!value && !uri) {
+            throw new Error(`该环境未保存${cfg.label}`);
+          }
+          ordinaryRevealedSecrets.set(key, {
+            profileId,
+            slot,
+            loading: false,
+            value,
+            uri,
+            expiresAt,
+            expired: false,
+            autoRefreshed: Boolean(isAutoRefresh),
+            error: ''
+          });
+        } catch (e) {
+          ordinaryRevealedSecrets.set(key, {
+            profileId,
+            slot,
+            loading: false,
+            value: '',
+            uri: '',
+            expiresAt: 0,
+            expired: false,
+            autoRefreshed: Boolean(isAutoRefresh),
+            error: e.message || `读取${cfg.label}失败`
+          });
+          showAlert(e.message || `读取${cfg.label}失败`);
+        } finally {
+          renderProfiles();
+          syncOrdinaryTotpTicker();
+        }
+      }
+
+      function hideOrdinaryCredential(profileId, slot) {
+        if (!profileId || !slot) return;
+        ordinaryRevealedSecrets.delete(ordinarySecretKey(profileId, slot));
+        syncOrdinaryTotpTicker();
+        renderProfiles();
+      }
+
+      async function copyOrdinaryCredential(profileId, slot, part = 'value', triggerBtn = null) {
+        const entry = ordinaryRevealedSecrets.get(ordinarySecretKey(profileId, slot));
+        if (!entry) return;
+        const text = part === 'uri' ? entry.uri : entry.value;
+        if (!text) return;
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
+          if (triggerBtn) {
+            const prev = triggerBtn.textContent;
+            triggerBtn.textContent = '已复制';
+            setTimeout(() => { if (triggerBtn) triggerBtn.textContent = prev; }, 1600);
+          }
+        } else {
+          showAlert('复制失败，请手动选中复制');
+        }
+      }
+
       window.addEventListener('beforeunload', () => {
         clearVaultRevealedSecrets();
+        clearOrdinaryRevealedSecrets();
       });
 
       function hasActiveProxyOverride(po) {
@@ -3450,16 +3665,144 @@
         el.innerHTML = html;
       }
 
+      function getEnvSearchTokens() {
+        const el = document.getElementById('filterEnvSearch');
+        const raw = String(el ? (el.value || '') : '').trim();
+        if (!raw) return { raw: '', tokens: [] };
+        const tokens = raw.toLowerCase().split(/\s+/).filter(Boolean);
+        return { raw, tokens };
+      }
+
+      function matchesEnvSearchTokens(tokens, fields) {
+        if (!tokens || tokens.length === 0) return true;
+        const haystack = fields
+          .filter((v) => v !== null && v !== undefined && v !== '')
+          .map((v) => String(v).toLowerCase())
+          .join('\n');
+        return tokens.every((tok) => haystack.includes(tok));
+      }
+
+      function matchesVaultWorkspaceSearch(w, tokens) {
+        if (!tokens || tokens.length === 0) return true;
+        if (!w || typeof w !== 'object') return false;
+        const po = (typeof hasActiveProxyOverride === 'function' && hasActiveProxyOverride(w.proxyOverride))
+          ? w.proxyOverride
+          : (w.proxyOverride && w.proxyOverride.enabled !== false ? w.proxyOverride : null);
+        const chkMap = (typeof proxyChecks !== 'undefined' && proxyChecks) ? proxyChecks : null;
+        const vKey = (chkMap && typeof vaultProxyCheckKey === 'function') ? vaultProxyCheckKey(w) : '';
+        const chk = (chkMap && vKey) ? chkMap.get(vKey) : null;
+        return matchesEnvSearchTokens(tokens, [
+          w.email,
+          w.acctId,
+          w.accountId,
+          w.deviceId,
+          w.grantNote,
+          w.stage,
+          w.eligibility,
+          w.projectId,
+          w.deviceModel,
+          w.os,
+          w.exitIp,
+          w.exitCountry,
+          w.exitCity,
+          w.exitRegion,
+          w.exitOrg,
+          w.exitSn,
+          po && po.host,
+          po && po.port,
+          po && po.label,
+          po && po.lastProbe && po.lastProbe.ip,
+          po && po.lastProbe && po.lastProbe.country,
+          po && po.lastProbe && po.lastProbe.city,
+          chk && chk.ip,
+          chk && chk.country
+        ]);
+      }
+
+      function matchesOrdinaryProfileSearch(p, tokens) {
+        if (!tokens || tokens.length === 0) return true;
+        if (!p || typeof p !== 'object') return false;
+        const serial = (p.serial_number !== null && p.serial_number !== undefined && p.serial_number !== '')
+          ? String(p.serial_number)
+          : '';
+        const px = (p.proxy && typeof p.proxy === 'object') ? p.proxy : null;
+        const chkMap = (typeof proxyChecks !== 'undefined' && proxyChecks) ? proxyChecks : null;
+        const chk = (chkMap && p.id) ? chkMap.get(p.id) : null;
+        const tags = Array.isArray(p.tags) ? p.tags.join(' ') : '';
+        return matchesEnvSearchTokens(tokens, [
+          p.name,
+          serial,
+          serial ? `#${serial}` : '',
+          p.account_email,
+          p.project_name,
+          p.notes,
+          p.id,
+          p.persona_id,
+          p.status,
+          tags,
+          px && px.name,
+          px && px.host,
+          px && px.port,
+          px && px.last_ip,
+          px && px.country,
+          chk && chk.ip,
+          chk && chk.country,
+          p.cloud_session && p.cloud_session.username,
+          p.local_session && p.local_session.username
+        ]);
+      }
+
       function renderVaultWorkspaces() {
         const card = document.getElementById('vaultWorkspacesCard');
         const tbody = document.getElementById('vaultWorkspacesBody');
         const countEl = document.getElementById('vaultWorkspacesCount');
         if (!card || !tbody) return;
-        const items = Array.isArray(state.vaultWorkspaces) ? state.vaultWorkspaces : [];
-        if (countEl) countEl.textContent = String(items.length);
-        if (items.length === 0) {
+        const allItems = Array.isArray(state.vaultWorkspaces) ? state.vaultWorkspaces : [];
+        const { raw: searchRaw, tokens: searchTokens } = getEnvSearchTokens();
+        const hasSearch = searchTokens.length > 0;
+        const items = hasSearch
+          ? allItems.filter((w) => matchesVaultWorkspaceSearch(w, searchTokens))
+          : allItems;
+        if (countEl) {
+          countEl.textContent = hasSearch && allItems.length > 0
+            ? `${items.length} / ${allItems.length}`
+            : String(allItems.length);
+        }
+        const assignedCountEl = document.getElementById('assignedCount');
+        if (assignedCountEl && !state.listErrors?.items && Array.isArray(state.vaultWorkspaces)) {
+          assignedCountEl.textContent = hasSearch
+            ? `${items.length}/${allItems.length}`
+            : String(allItems.length);
+        }
+        if (allItems.length === 0) {
           card.classList.add('hidden');
           setHtmlIfChanged(tbody, '');
+          return;
+        }
+        if (hasSearch && items.length === 0) {
+          const tabEl = document.getElementById('tab-profiles');
+          const activeList = (tabEl && tabEl.dataset && tabEl.dataset.list) ? tabEl.dataset.list : 'all';
+          const allOrdinary = Array.isArray(state.profiles) ? state.profiles : [];
+          const filterSel = document.getElementById('filterProject');
+          const projFilter = filterSel ? filterSel.value : '';
+          const matchedOrdinaryCount = allOrdinary.filter(
+            (p) => (!projFilter || p.project_id === projFilter) && matchesOrdinaryProfileSearch(p, searchTokens)
+          ).length;
+          const canCreate = typeof canCreateProfile === 'function' ? Boolean(canCreateProfile()) : false;
+          const lineAHiddenForVaultOnlyUser = allItems.length > 0 && allOrdinary.length === 0 && !state.isAdmin && !canCreate;
+          if (activeList === 'accounts' || (activeList === 'all' && matchedOrdinaryCount === 0 && lineAHiddenForVaultOnlyUser)) {
+            card.classList.remove('hidden');
+            const crossHint = matchedOrdinaryCount > 0
+              ? `<div style="margin-top:8px;"><button type="button" class="sm primary" data-action="switch-env-list" data-list="profiles">在「普通环境」中找到 ${esc(matchedOrdinaryCount)} 个匹配项，点击切换查看</button></div>`
+              : '';
+            setHtmlIfChanged(
+              tbody,
+              `<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">未找到匹配「${esc(searchRaw)}」的已分配账号${crossHint}</td></tr>`
+            );
+          } else {
+            card.classList.add('hidden');
+            setHtmlIfChanged(tbody, '');
+          }
           return;
         }
         card.classList.remove('hidden');
@@ -3688,12 +4031,120 @@
         });
       }
 
+      function ordinarySecretKey(profileId, slot) {
+        return `${String(profileId || '')}::${String(slot || '')}`;
+      }
+
+      function renderOrdinaryCredentialControls(p, perms) {
+        const profileId = String(p?.id || '');
+        const permSet = perms instanceof Set ? perms : new Set(Array.isArray(p?.permissions) ? p.permissions : []);
+        const hasPassword = Boolean(p?.has_password || p?.account_password);
+        const hasTotp = Boolean(p?.has_totp || p?.account_totp);
+        const canReveal = Boolean(state.isAdmin || permSet.has('reveal_secrets'));
+        const canEditCreds = Boolean(state.isAdmin || (permSet.has('edit_profile') && permSet.has('reveal_secrets')));
+        const secretsMap = (typeof ordinaryRevealedSecrets !== 'undefined' && ordinaryRevealedSecrets)
+          ? ordinaryRevealedSecrets
+          : null;
+
+        if (!hasPassword && !hasTotp) {
+          if (canEditCreds) {
+            return `<div class="vault-cred-cell"><span class="muted" style="font-size:11px;">未登记账密</span><div class="vault-cred-row"><button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}">+ 登记账密/2FA</button></div></div>`;
+          }
+          return '<span class="muted" style="font-size:12px;">暂无已存凭据</span>';
+        }
+
+        const badges = [];
+        if (hasPassword) badges.push('<span class="pill">密码</span>');
+        if (hasTotp) badges.push('<span class="pill">2FA</span>');
+        if (canEditCreds) {
+          badges.push(`<button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}" style="padding:1px 7px;font-size:11px;" title="修改或清空账号密码与 2FA">编辑凭据</button>`);
+        }
+
+        if (!canReveal) {
+          return `<div class="vault-cred-cell">
+            <div class="vault-cred-row">${badges.join('')}</div>
+            <div class="muted" style="font-size:11px;">当前授权未开放凭据查看</div>
+          </div>`;
+        }
+
+        const sections = [];
+
+        if (hasPassword) {
+          const pwEntry = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, 'pw')) : null;
+          let pwHtml = '';
+          if (pwEntry?.loading) {
+            pwHtml = '<button type="button" class="sm" disabled>读取中…</button>';
+          } else if (pwEntry?.value) {
+            pwHtml = `<div class="vault-secret-box">
+              <code class="vault-secret-val">${esc(pwEntry.value)}</code>
+              <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="pw" data-part="value">复制</button>
+              <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-slot="pw">隐藏</button>
+            </div>`;
+          } else {
+            pwHtml = `<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="pw"${pwEntry?.error ? ` title="${esc(pwEntry.error)}"` : ''}>查看密码</button>`;
+          }
+          sections.push(`<div class="vault-cred-row">${pwHtml}</div>`);
+        }
+
+        if (hasTotp) {
+          const codeEntry = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, 'totp_code')) : null;
+          let codeHtml = '';
+          if (codeEntry?.loading) {
+            codeHtml = '<button type="button" class="sm" disabled>动态码…</button>';
+          } else if (codeEntry?.value) {
+            const left = Math.max(0, Math.ceil((codeEntry.expiresAt - Date.now()) / 1000));
+            const countBadge = codeEntry.expired || left <= 0
+              ? '<span class="pill danger">已过期</span>'
+              : `<span class="pill ${left <= 5 ? 'danger' : 'warn'}" data-ordinary-totp-countdown="${esc(profileId)}">${esc(left)}s</span>`;
+            codeHtml = `<div class="vault-secret-box">
+              <code class="vault-secret-val vault-totp-code">${esc(codeEntry.value)}</code>
+              ${countBadge}
+              <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="totp_code" data-part="value">复制</button>
+              <button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="totp_code">刷新</button>
+              <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-slot="totp_code">隐藏</button>
+            </div>`;
+          } else {
+            codeHtml = `<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="totp_code"${codeEntry?.error ? ` title="${esc(codeEntry.error)}"` : ''}>动态码</button>`;
+          }
+
+          const seedEntry = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, 'totp_seed')) : null;
+          let seedHtml = '';
+          if (seedEntry?.loading) {
+            seedHtml = '<button type="button" class="sm" disabled>种子…</button>';
+          } else if (seedEntry?.value || seedEntry?.uri) {
+            seedHtml = `<div class="vault-secret-box" style="flex-direction:column;align-items:flex-start;">
+              ${seedEntry.value ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
+                <span class="muted" style="font-size:11px;">种子:</span>
+                <code class="vault-secret-val">${esc(seedEntry.value)}</code>
+                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="totp_seed" data-part="value">复制种子</button>
+              </div>` : ''}
+              ${seedEntry.uri ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
+                <span class="muted" style="font-size:11px;">URI:</span>
+                <code class="vault-secret-val vault-secret-rt">${esc(seedEntry.uri)}</code>
+                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="totp_seed" data-part="uri">复制 URI</button>
+              </div>` : ''}
+              <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-slot="totp_seed">收起</button>
+            </div>`;
+          } else {
+            seedHtml = `<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="totp_seed"${seedEntry?.error ? ` title="${esc(seedEntry.error)}"` : ''}>查看种子</button>`;
+          }
+
+          sections.push(`<div class="vault-cred-row">${codeHtml}${seedHtml}</div>`);
+        }
+
+        return `<div class="vault-cred-cell">
+          <div class="vault-cred-row">${badges.join('')}</div>
+          ${sections.join('')}
+        </div>`;
+      }
+
       function renderProfiles() {
         renderVaultWorkspaces();
+        const allOrdinary = Array.isArray(state.profiles) ? state.profiles : [];
+        const allVault = Array.isArray(state.vaultWorkspaces) ? state.vaultWorkspaces : [];
         const hideEmptyLineA =
-          Array.isArray(state.vaultWorkspaces) &&
-          state.vaultWorkspaces.length > 0 &&
-          (!Array.isArray(state.profiles) || state.profiles.length === 0) &&
+          allVault.length > 0 &&
+          allOrdinary.length === 0 &&
           !state.isAdmin &&
           !canCreateProfile();
         const lineACard = document.getElementById('lineAProfilesCard');
@@ -3701,7 +4152,35 @@
         const sortSel = document.getElementById('sortProfiles');
         const localBar = document.getElementById('localSyncBar');
         const subEl = document.getElementById('profilesSubtitle');
-        if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA || !!state.listErrors?.profiles);
+        const { raw: searchRaw, tokens: searchTokens } = getEnvSearchTokens();
+        const hasSearch = searchTokens.length > 0;
+        const clearBtn = document.getElementById('btnClearEnvSearch');
+        if (clearBtn) clearBtn.classList.toggle('hidden', !hasSearch);
+        const filter = filterSel ? filterSel.value : '';
+        const sortMode = (sortSel && (sortSel.value === 'serial_asc' || sortSel.value === 'serial_desc'))
+          ? sortSel.value
+          : (state.profileSort === 'serial_asc' ? 'serial_asc' : 'serial_desc');
+        const projectFiltered = allOrdinary.filter((p) => !filter || p.project_id === filter);
+        const matchedOrdinary = hasSearch
+          ? projectFiltered.filter((p) => matchesOrdinaryProfileSearch(p, searchTokens))
+          : projectFiltered;
+        const rows = sortCloudProfilesBySerial(
+          matchedOrdinary,
+          sortMode === 'serial_asc' ? 'asc' : 'desc'
+        );
+        const ordinaryCountEl = document.getElementById('ordinaryCount');
+        if (ordinaryCountEl && !state.listErrors?.profiles && Array.isArray(state.profiles)) {
+          ordinaryCountEl.textContent = (hasSearch || filter)
+            ? `${rows.length}/${allOrdinary.length}`
+            : String(allOrdinary.length);
+        }
+        const tabEl = document.getElementById('tab-profiles');
+        const activeList = (tabEl && tabEl.dataset && tabEl.dataset.list) ? tabEl.dataset.list : 'all';
+        const matchedVaultCount = hasSearch
+          ? allVault.filter((w) => matchesVaultWorkspaceSearch(w, searchTokens)).length
+          : allVault.length;
+        const hideNoMatchLineAInAll = hasSearch && activeList === 'all' && rows.length === 0 && matchedVaultCount > 0;
+        if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA || !!state.listErrors?.profiles || hideNoMatchLineAInAll);
         if (filterSel) filterSel.classList.toggle('hidden', hideEmptyLineA);
         if (sortSel) sortSel.classList.toggle('hidden', hideEmptyLineA);
         if (hideEmptyLineA) {
@@ -3714,17 +4193,25 @@
               : '已分配的 Account Vault 账号在云端隔离浏览器运行，支持按需查看完整凭据与自助配置代理覆盖，支持同时打开多个已分配账号。';
           }
         }
-        const filter = filterSel ? filterSel.value : '';
-        const sortMode = (sortSel && (sortSel.value === 'serial_asc' || sortSel.value === 'serial_desc'))
-          ? sortSel.value
-          : (state.profileSort === 'serial_asc' ? 'serial_asc' : 'serial_desc');
-        const rows = sortCloudProfilesBySerial(
-          state.profiles.filter((p) => !filter || p.project_id === filter),
-          sortMode === 'serial_asc' ? 'asc' : 'desc'
-        );
         const tbody = document.getElementById('profilesBody');
         if (!rows.length) {
-          setHtmlIfChanged(tbody, `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无可见的浏览器环境（请先在代理池添加代理，再新建环境或联系管理员授权）</td></tr>`);
+          if (hasSearch) {
+            const matchedAcrossAllProjects = filter
+              ? allOrdinary.filter((p) => matchesOrdinaryProfileSearch(p, searchTokens)).length
+              : 0;
+            let extraHint = '';
+            if (filter && matchedAcrossAllProjects > 0) {
+              extraHint = `<div style="margin-top:8px;"><button type="button" class="sm primary" data-action="reset-project-filter">其他分组中有 ${esc(matchedAcrossAllProjects)} 个匹配环境，点击切换为「全部分组」查看</button></div>`;
+            } else if (activeList === 'profiles' && matchedVaultCount > 0) {
+              extraHint = `<div style="margin-top:8px;"><button type="button" class="sm primary" data-action="switch-env-list" data-list="accounts">在「已分配账号」中找到 ${esc(matchedVaultCount)} 个匹配项，点击切换查看</button></div>`;
+            }
+            const emptyMsg = activeList === 'all' && allVault.length > 0 && matchedVaultCount === 0
+              ? `未找到匹配「${esc(searchRaw)}」的浏览器环境或已分配账号`
+              : `未找到匹配「${esc(searchRaw)}」的普通浏览器环境`;
+            setHtmlIfChanged(tbody, `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">${emptyMsg}${extraHint}</td></tr>`);
+          } else {
+            setHtmlIfChanged(tbody, `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">暂无可见的浏览器环境（请先在代理池添加代理，再新建环境或联系管理员授权）</td></tr>`);
+          }
           return;
         }
         const nextProfilesHtml = rows.map((p) => {
@@ -3791,6 +4278,7 @@
             ? '拉取中…'
             : (localBusyIds.has(p.id) ? '启动中…' : '⚡ 本地打开');
           const canNoteProfile = Boolean(state.isAdmin || perms.has('edit_profile') || perms.has('launch') || perms.has('view'));
+          const canEditCreds = Boolean(state.isAdmin || (perms.has('edit_profile') && perms.has('reveal_secrets')));
           const profileNoteHtml = p.notes
             ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="点击修改备注" style="padding:2px 7px;font-size:11px;max-width:100%;text-align:left;white-space:normal;word-break:break-word;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35);color:#bfdbfe;">✎ 备注: ${esc(p.notes)}</button></div>`
             : (canNoteProfile ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="点击添加备注" style="padding:1px 6px;font-size:11px;opacity:.78;">+ 添加备注</button></div>` : '');
@@ -3800,10 +4288,11 @@
               <div class="muted" style="font-size:11px;">分组: ${esc(p.project_name || '未分组')} ${p.account_email ? ' · ' + esc(p.account_email) : ''}</div>
               ${profileNoteHtml}
             </td>
+            <td>${renderOrdinaryCredentialControls(p, perms)}</td>
             <td><span class="mono">${esc(p.persona_id)}</span></td>
             <td>${proxyHtml}</td>
             <td>${statusHtml}</td>
-            <td class="actions">
+            <td><div class="actions">
               ${localReady && canLaunch && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="launch-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalLaunchBlocked ? 'disabled' : ''}>${esc(localLaunchLabel)}</button>` : ''}
               ${localReady && isRunningLocallyHere ? `<button type="button" class="danger sm" data-action="stop-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>关闭并同步</button>` : ''}
               ${localReady && pendingItem && !isRunningLocallyHere && !isLocalPushing ? `<button type="button" class="sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>⬆ 立即同步</button>` : ''}
@@ -3813,10 +4302,11 @@
               ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭云端</button>` : ''}
               ${canReleaseLease ? `<button type="button" class="sm" data-action="release-local-lease" data-id="${esc(p.id)}" ${leaseReleaseInFlight.has(p.id) ? 'disabled' : ''}>释放占用</button>` : ''}
               ${canNoteProfile ? `<button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="添加或修改环境备注（运行中也可随时备注）">备注</button>` : ''}
+              ${canEditCreds ? `<button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(p.id)}" title="登记或修改账号邮箱、密码与 2FA 密钥">账密/2FA</button>` : ''}
               ${perms.has('edit_profile') ? `<button type="button" class="sm" data-action="edit-profile" data-id="${esc(p.id)}">编辑</button>` : ''}
               ${perms.has('export_cookies') ? `<button type="button" class="sm" data-action="export-cookies" data-id="${esc(p.id)}">导出Cookie</button>` : ''}
               ${perms.has('delete_profile') ? `<button type="button" class="danger sm" data-action="delete-profile" data-id="${esc(p.id)}">删除</button>` : ''}
-            </td>
+            </div></td>
           </tr>`;
         }).join('');
         setHtmlIfChanged(tbody, nextProfilesHtml);
@@ -5361,6 +5851,7 @@
         if (!confirmed) return;
         try {
           await api(`/api/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          clearOrdinaryProfileSecrets(id);
           await loadProfilesOnly();
         } catch (e) {
           showAlert(e.message);
@@ -5419,6 +5910,274 @@
           && String(px.username || '') === pUser
           && String(px.password || '') === pPass
         ) || null;
+      }
+
+      function isBulletMaskValue(val) {
+        const s = String(val ?? '').trim();
+        return s.length > 0 && /^•+$/.test(s);
+      }
+
+      function looksLikeTotpToken(s) {
+        const v = String(s || '').trim();
+        if (!v) return false;
+        if (/^otpauth:\/\//i.test(v)) return true;
+        if (v.includes('@')) return false;
+        const compact = v.replace(/[\s-]+/g, '');
+        return compact.length >= 12 && /^[A-Za-z2-7]+=*$/.test(compact);
+      }
+
+      function parseSmartCredentialPaste(raw) {
+        const firstLine = String(raw || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+        if (!firstLine) return null;
+        if (/^otpauth:\/\//i.test(firstLine)) {
+          return { email: '', password: '', totp: firstLine };
+        }
+        let parts = null;
+        if (/\S\s*-{3,}\s*\S/.test(firstLine)) {
+          parts = firstLine.split(/\s*-{3,}\s*/).map((s) => s.trim());
+        } else if (/\S\s*--\s*\S/.test(firstLine)) {
+          parts = firstLine.split(/\s*--\s*/).map((s) => s.trim());
+        } else if (firstLine.includes('\t')) {
+          parts = firstLine.split(/\t+/).map((s) => s.trim());
+        } else if (firstLine.includes('|')) {
+          parts = firstLine.split(/\s*\|\s*/).map((s) => s.trim());
+        } else if (/[,;]/.test(firstLine)) {
+          parts = firstLine.split(/\s*[,;]\s*/).map((s) => s.trim());
+        } else if (firstLine.includes(':')) {
+          const otpTail = firstLine.match(/^([^:\s]+):([^:]+):(otpauth:\/\/.+)$/i);
+          if (otpTail) {
+            parts = [otpTail[1].trim(), otpTail[2].trim(), otpTail[3].trim()];
+          } else {
+            parts = firstLine.split(':').map((s) => s.trim());
+          }
+        } else if (/\s+/.test(firstLine)) {
+          const ws = firstLine.split(/\s+/).filter(Boolean);
+          if (ws.length >= 2 && ws[0].includes('@')) {
+            parts = ws.length === 2 ? [ws[0], ws[1]] : [ws[0], ws[1], ws.slice(2).join(' ')];
+          }
+        }
+        if (!parts || parts.length < 2) return null;
+        const cleanParts = parts.filter((s, idx) => idx < 2 || s !== '');
+        if (cleanParts.length < 2 || (!cleanParts[0] && !cleanParts[1])) return null;
+        const email = cleanParts[0] || '';
+        if (cleanParts.length === 2) {
+          if (/^otpauth:\/\//i.test(cleanParts[1])) {
+            return { email, password: '', totp: cleanParts[1] };
+          }
+          return { email, password: cleanParts[1] || '', totp: '' };
+        }
+        const password = cleanParts[1] || '';
+        let totp = cleanParts[2] || '';
+        if (cleanParts.length >= 4) {
+          const tail = cleanParts.slice(2);
+          const otpCandidate = tail.find((x) => /^otpauth:\/\//i.test(x))
+            || tail.find((x) => looksLikeTotpToken(x));
+          if (otpCandidate) totp = otpCandidate;
+        }
+        return { email, password, totp };
+      }
+
+      function openProfileCredsModal(profileId) {
+        if (!profileId) return;
+        const p = (state.profiles || []).find((x) => String(x.id) === String(profileId));
+        if (!p) return;
+        const perms = new Set(p.permissions || []);
+        const canEditCreds = Boolean(state.isAdmin || (perms.has('edit_profile') && perms.has('reveal_secrets')));
+        if (!canEditCreds) {
+          showAlert('当前账号无权登记或修改该环境的账密与 2FA 凭据。');
+          return;
+        }
+        const hasPassword = Boolean(p.has_password || p.account_password);
+        const hasTotp = Boolean(p.has_totp || p.account_totp);
+        const subtitle = [`#${p.serial_number || ''} ${p.name || p.id}`.trim(), p.project_name || ''].filter(Boolean).join(' · ');
+
+        openModal(`
+          <h3>登记 / 编辑环境凭据</h3>
+          <div class="muted mono" style="font-size:12px;margin-bottom:12px;word-break:break-all;">${esc(subtitle)}</div>
+          <div class="field" style="border:1px solid rgba(59,130,246,.38);background:rgba(59,130,246,.07);border-radius:8px;padding:10px 12px;">
+            <label for="mCredSmartPaste" style="color:#93c5fd;font-weight:500;">一键智能粘贴识别（可选）</label>
+            <input id="mCredSmartPaste" type="text" class="mono" autocomplete="off" spellcheck="false" placeholder="粘贴如：邮箱----密码----2FA（支持 ---- / Tab / | / , / : 分隔）" />
+            <div id="mCredSmartHint" class="muted" style="font-size:11px;margin-top:5px;">粘贴整行自动拆分填充下方邮箱、密码与 2FA 种子，也可直接在下方逐项填写</div>
+          </div>
+          <div class="field">
+            <label for="mCredEmail">关联账号邮箱</label>
+            <input id="mCredEmail" type="text" class="mono" autocomplete="off" spellcheck="false" value="${esc(p.account_email || '')}" placeholder="例如：example@gmail.com" />
+          </div>
+          <div class="field">
+            <label for="mCredPassword">登录密码${hasPassword ? ' <span class="pill ok" style="margin-left:6px;">已保存</span>' : ''}</label>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input id="mCredPassword" type="password" class="mono" autocomplete="new-password" spellcheck="false" value="" placeholder="${esc(hasPassword ? '已保存密码（留空保持不变）' : '输入账号登录密码（可选）')}" style="flex:1;" />
+              <button type="button" class="sm" id="mCredPwToggle" style="white-space:nowrap;">显示</button>
+            </div>
+            ${hasPassword ? '<label class="check-label" style="margin-top:6px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearPassword" /><span>清空已存密码</span></label>' : ''}
+          </div>
+          <div class="field">
+            <label for="mCredTotp">2FA 密钥（TOTP）${hasTotp ? ' <span class="pill ok" style="margin-left:6px;">已保存</span>' : ''}</label>
+            <input id="mCredTotp" type="text" class="mono" autocomplete="off" spellcheck="false" value="" placeholder="${esc(hasTotp ? '已保存 2FA（留空保持不变）' : '粘贴 Base32 种子（如 JBSW Y3DP...）或 otpauth:// 链接')}" />
+            ${hasTotp ? '<label class="check-label" style="margin-top:6px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearTotp" /><span>清空已存 2FA</span></label>' : ''}
+          </div>
+          <div id="mCredErr" class="err-box hidden"></div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="mCredSaveBtn">保存凭据</button>
+          </div>
+        `);
+
+        const smartEl = document.getElementById('mCredSmartPaste');
+        const smartHintEl = document.getElementById('mCredSmartHint');
+        const emailEl = document.getElementById('mCredEmail');
+        const passEl = document.getElementById('mCredPassword');
+        const pwToggleBtn = document.getElementById('mCredPwToggle');
+        const clearPassCb = document.getElementById('mCredClearPassword');
+        const totpEl = document.getElementById('mCredTotp');
+        const clearTotpCb = document.getElementById('mCredClearTotp');
+        const errEl = document.getElementById('mCredErr');
+        const saveBtn = document.getElementById('mCredSaveBtn');
+
+        const setCredErr = (msg) => {
+          if (!errEl) return;
+          if (!msg) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+          } else {
+            errEl.textContent = String(msg);
+            errEl.classList.remove('hidden');
+          }
+        };
+
+        if (pwToggleBtn && passEl) {
+          pwToggleBtn.onclick = () => {
+            const show = passEl.type === 'password';
+            passEl.type = show ? 'text' : 'password';
+            pwToggleBtn.textContent = show ? '隐藏' : '显示';
+          };
+        }
+
+        if (clearPassCb && passEl) {
+          clearPassCb.onchange = () => {
+            if (clearPassCb.checked) {
+              passEl.value = '';
+              passEl.disabled = true;
+              passEl.placeholder = '保存后将清空已存密码';
+            } else {
+              passEl.disabled = false;
+              passEl.placeholder = '已保存密码（留空保持不变）';
+            }
+          };
+        }
+
+        if (clearTotpCb && totpEl) {
+          clearTotpCb.onchange = () => {
+            if (clearTotpCb.checked) {
+              totpEl.value = '';
+              totpEl.disabled = true;
+              totpEl.placeholder = '保存后将清空已存 2FA';
+            } else {
+              totpEl.disabled = false;
+              totpEl.placeholder = '已保存 2FA（留空保持不变）';
+            }
+          };
+        }
+
+        if (smartEl) {
+          const applySmartPaste = () => {
+            const raw = smartEl.value.trim();
+            if (!raw) {
+              if (smartHintEl) {
+                smartHintEl.style.color = '';
+                smartHintEl.textContent = '粘贴整行自动拆分填充下方邮箱、密码与 2FA 种子，也可直接在下方逐项填写';
+              }
+              return;
+            }
+            const parsed = parseSmartCredentialPaste(raw);
+            if (!parsed) {
+              if (smartHintEl) {
+                smartHintEl.style.color = '#fde68a';
+                smartHintEl.textContent = '未检测到分隔符（支持 邮箱----密码----2FA 或 Tab / | / , / : 分隔），请检查或在下方逐项填写';
+              }
+              return;
+            }
+            const filledLabels = [];
+            if (parsed.email && emailEl) {
+              emailEl.value = parsed.email;
+              filledLabels.push('邮箱');
+            }
+            if (parsed.password && !isBulletMaskValue(parsed.password) && passEl) {
+              if (clearPassCb && clearPassCb.checked) {
+                clearPassCb.checked = false;
+                passEl.disabled = false;
+              }
+              passEl.value = parsed.password;
+              filledLabels.push('密码');
+            }
+            if (parsed.totp && !isBulletMaskValue(parsed.totp) && totpEl) {
+              if (clearTotpCb && clearTotpCb.checked) {
+                clearTotpCb.checked = false;
+                totpEl.disabled = false;
+              }
+              totpEl.value = parsed.totp;
+              filledLabels.push('2FA 密钥');
+            }
+            if (smartHintEl) {
+              smartHintEl.style.color = '#86efac';
+              smartHintEl.textContent = filledLabels.length
+                ? `✓ 已自动识别并填充：${filledLabels.join(' + ')}`
+                : '已解析粘贴内容';
+            }
+            setCredErr('');
+          };
+          smartEl.addEventListener('input', applySmartPaste);
+        }
+
+        let saving = false;
+        const submitCreds = async () => {
+          if (saving) return;
+          setCredErr('');
+          const account_email = String(emailEl ? emailEl.value : '').trim();
+          const clearPw = Boolean(clearPassCb && clearPassCb.checked);
+          const clearTotp = Boolean(clearTotpCb && clearTotpCb.checked);
+          const rawPw = String(passEl ? passEl.value : '');
+          const rawTotp = String(totpEl ? totpEl.value : '').trim();
+
+          const payload = {
+            id: p.id,
+            account_email
+          };
+          if (clearPw) {
+            payload.account_password = '';
+          } else if (rawPw.length > 0 && !isBulletMaskValue(rawPw)) {
+            payload.account_password = rawPw;
+          }
+          if (clearTotp) {
+            payload.account_totp = '';
+          } else if (rawTotp.length > 0 && !isBulletMaskValue(rawTotp)) {
+            payload.account_totp = rawTotp;
+          }
+
+          saving = true;
+          if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = '保存中…';
+          }
+          try {
+            await api('/api/profiles', { method: 'POST', body: payload });
+            clearOrdinaryProfileSecrets(p.id);
+            closeModal();
+            showNotice('环境账密与 2FA 凭据已保存。');
+            await loadProfilesOnly();
+          } catch (e) {
+            saving = false;
+            if (saveBtn) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = '保存凭据';
+            }
+            setCredErr(e?.message || '保存凭据失败');
+          }
+        };
+
+        if (saveBtn) {
+          saveBtn.onclick = () => submitCreds();
+        }
       }
 
       function openProfileModal(existing = null) {
@@ -5493,6 +6252,29 @@
           </div>
         ` : '';
 
+        const existingHasPw = Boolean(isEdit && (existing?.has_password || existing?.account_password));
+        const existingHasTotp = Boolean(isEdit && (existing?.has_totp || existing?.account_totp));
+        const canRenderSecretsSection = isEdit
+          ? Boolean(state.isAdmin || perms.has('reveal_secrets'))
+          : Boolean(state.isAdmin || anyCreatableProjectHasRevealSecrets());
+        const secretsInputsHtml = canRenderSecretsSection ? `
+          <div class="grid-2" id="mProfSecretsSection">
+            <div class="field">
+              <label for="mProfPassword">登录密码（可选）${existingHasPw ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="mProfPassword" type="password" class="mono" autocomplete="new-password" spellcheck="false" value="" placeholder="${esc(existingHasPw ? '已保存（留空保持不变）' : '输入账号登录密码（可选）')}" style="flex:1;" />
+                <button type="button" class="sm" id="mProfPwToggle" style="white-space:nowrap;">显示</button>
+              </div>
+              ${existingHasPw ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearPassword" /><span>清空已存密码</span></label>' : ''}
+            </div>
+            <div class="field">
+              <label for="mProfTotp">2FA 密钥（可选，Base32 或 otpauth://）${existingHasTotp ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
+              <input id="mProfTotp" type="text" class="mono" autocomplete="off" spellcheck="false" value="" placeholder="${esc(existingHasTotp ? '已保存（留空保持不变）' : '粘贴 Base32 种子或 otpauth:// 链接')}" />
+              ${existingHasTotp ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearTotp" /><span>清空已存 2FA</span></label>' : ''}
+            </div>
+          </div>
+        ` : '';
+
         openModal(`
           <h3>${isEdit ? '编辑浏览器环境' : '新建云端浏览器环境'}</h3>
           <div class="field"><label>环境名称</label><input id="mProfName" value="${esc(existing?.name || '')}" placeholder="例如：运营号-01" /></div>
@@ -5506,6 +6288,7 @@
             <div class="field"><label>关联账号邮箱（可选）</label><input id="mProfEmail" value="${esc(existing?.account_email || '')}" /></div>
             <div class="field"><label>备注（可选）</label><input id="mProfNotes" value="${esc(existing?.notes || '')}" /></div>
           </div>
+          ${secretsInputsHtml}
           <div id="mProfErr" class="err-box hidden"></div>
           <div class="modal-foot">
             <button type="button" data-action="close-modal">取消</button>
@@ -5578,6 +6361,60 @@
           pasteKindEl.addEventListener('change', () => refreshPastePreview(false));
         }
 
+        const profProjEl = document.getElementById('mProfProj');
+        const profSecretsSecEl = document.getElementById('mProfSecretsSection');
+        const profPwEl = document.getElementById('mProfPassword');
+        const profPwToggleBtn = document.getElementById('mProfPwToggle');
+        const profClearPwCb = document.getElementById('mProfClearPassword');
+        const profTotpEl = document.getElementById('mProfTotp');
+        const profClearTotpCb = document.getElementById('mProfClearTotp');
+
+        const canAttachSecretsNow = () => {
+          if (state.isAdmin) return true;
+          if (isEdit) return perms.has('reveal_secrets');
+          const selProjId = profProjEl ? profProjEl.value : '';
+          return selProjId ? projectHasPerm(selProjId, 'reveal_secrets') : anyCreatableProjectHasRevealSecrets();
+        };
+        const syncSecretsSectionVisibility = () => {
+          if (!profSecretsSecEl) return;
+          profSecretsSecEl.classList.toggle('hidden', !canAttachSecretsNow());
+        };
+        syncSecretsSectionVisibility();
+        if (!isEdit && profProjEl && profSecretsSecEl) {
+          profProjEl.addEventListener('change', syncSecretsSectionVisibility);
+        }
+        if (profPwToggleBtn && profPwEl) {
+          profPwToggleBtn.onclick = () => {
+            const show = profPwEl.type === 'password';
+            profPwEl.type = show ? 'text' : 'password';
+            profPwToggleBtn.textContent = show ? '隐藏' : '显示';
+          };
+        }
+        if (profClearPwCb && profPwEl) {
+          profClearPwCb.onchange = () => {
+            if (profClearPwCb.checked) {
+              profPwEl.value = '';
+              profPwEl.disabled = true;
+              profPwEl.placeholder = '保存后将清空已存密码';
+            } else {
+              profPwEl.disabled = false;
+              profPwEl.placeholder = '已保存（留空保持不变）';
+            }
+          };
+        }
+        if (profClearTotpCb && profTotpEl) {
+          profClearTotpCb.onchange = () => {
+            if (profClearTotpCb.checked) {
+              profTotpEl.value = '';
+              profTotpEl.disabled = true;
+              profTotpEl.placeholder = '保存后将清空已存 2FA';
+            } else {
+              profTotpEl.disabled = false;
+              profTotpEl.placeholder = '已保存（留空保持不变）';
+            }
+          };
+        }
+
         const saveBtn = document.getElementById('mSaveProfBtn');
         const saveAndLocalBtn = document.getElementById('mSaveAndLaunchLocalBtn');
         let saving = false;
@@ -5594,6 +6431,20 @@
           };
           if (canChangeProject) {
             payload.project_id = document.getElementById('mProfProj').value || null;
+          }
+          if (profSecretsSecEl && canAttachSecretsNow()) {
+            const rawProfPw = String(profPwEl ? profPwEl.value : '');
+            const rawProfTotp = String(profTotpEl ? profTotpEl.value : '').trim();
+            if (profClearPwCb && profClearPwCb.checked) {
+              payload.account_password = '';
+            } else if (rawProfPw.length > 0 && !isBulletMaskValue(rawProfPw)) {
+              payload.account_password = rawProfPw;
+            }
+            if (profClearTotpCb && profClearTotpCb.checked) {
+              payload.account_totp = '';
+            } else if (rawProfTotp.length > 0 && !isBulletMaskValue(rawProfTotp)) {
+              payload.account_totp = rawProfTotp;
+            }
           }
           if (canEditFingerprint) {
             payload.persona_id = document.getElementById('mProfPreset').value;
@@ -5660,6 +6511,9 @@
               payload.proxy_id = r.proxy.id;
             }
             const savedRes = await api('/api/profiles', { method: 'POST', body: payload });
+            if (isEdit && existing?.id && ('account_password' in payload || 'account_totp' in payload)) {
+              clearOrdinaryProfileSecrets(existing.id);
+            }
             closeModal();
             try {
               await loadProfilesOnly();
@@ -7342,6 +8196,17 @@
           case 'close-modal':
             closeModal();
             break;
+          case 'switch-env-list':
+            if (btn.dataset.list) {
+              selectEnvironmentList(btn.dataset.list);
+            }
+            break;
+          case 'reset-project-filter': {
+            const projSel = document.getElementById('filterProject');
+            if (projSel) projSel.value = '';
+            renderProfiles();
+            break;
+          }
           case 'launch-local-profile':
             launchLocalProfile(btn.dataset.id, btn.dataset.name);
             break;
@@ -7366,8 +8231,20 @@
           case 'edit-profile':
             editProfile(btn.dataset.id);
             break;
+          case 'edit-profile-creds':
+            openProfileCredsModal(btn.dataset.id);
+            break;
           case 'edit-profile-note':
             openProfileNoteModal(btn.dataset.id);
+            break;
+          case 'ordinary-reveal-secret':
+            revealOrdinaryCredential(btn.dataset.id, btn.dataset.slot);
+            break;
+          case 'ordinary-hide-secret':
+            hideOrdinaryCredential(btn.dataset.id, btn.dataset.slot);
+            break;
+          case 'ordinary-copy-secret':
+            copyOrdinaryCredential(btn.dataset.id, btn.dataset.slot, btn.dataset.part || 'value', btn);
             break;
           case 'export-cookies':
             exportCookies(btn.dataset.id);
@@ -7582,6 +8459,30 @@
       document.querySelectorAll('.environment-switch button').forEach(button => {
         button.onclick = () => selectEnvironmentList(button.dataset.list);
       });
+      const filterEnvSearchEl = document.getElementById('filterEnvSearch');
+      const btnClearEnvSearchEl = document.getElementById('btnClearEnvSearch');
+      if (filterEnvSearchEl) {
+        filterEnvSearchEl.addEventListener('input', () => {
+          renderProfiles();
+        });
+        filterEnvSearchEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && filterEnvSearchEl.value) {
+            e.preventDefault();
+            filterEnvSearchEl.value = '';
+            renderProfiles();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            renderProfiles();
+          }
+        });
+      }
+      if (btnClearEnvSearchEl && filterEnvSearchEl) {
+        btnClearEnvSearchEl.onclick = () => {
+          filterEnvSearchEl.value = '';
+          filterEnvSearchEl.focus();
+          renderProfiles();
+        };
+      }
       document.getElementById('filterProject').onchange = () => {
         selectEnvironmentList('profiles');
         renderProfiles();
