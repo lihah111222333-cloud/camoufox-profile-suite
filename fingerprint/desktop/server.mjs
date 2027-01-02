@@ -13848,7 +13848,7 @@ function getLocalCloudSyncManager() {
             syncServerDictFromHeaders: (headers, duplex) => maybeSyncServerDictFromSyncHeaders(headers, duplex),
             pushClientTxDict: (cfg, dictEntry, duplex) => pushClientTxDictForSync(cfg, dictEntry, duplex),
             onEvent: (ev) => {
-                if (ev?.status === 'error') {
+                if (ev?.status === 'error' || ev?.status === 'auth_required') {
                     try {
                         const safeSyncName = sanitizeTelemetryProfileName(ev.profileName);
                         const safeEv = (ev && typeof ev === 'object' && typeof ev.profileName === 'string')
@@ -13857,7 +13857,7 @@ function getLocalCloudSyncManager() {
                         getAdminTelemetry().capture({
                             level: 'warn',
                             category: 'local-cloud-sync',
-                            message: `Local-cloud ${ev.direction} sync failed for ${safeSyncName || ev.profileId}: ${ev.error}`,
+                            message: `Local-cloud ${ev.direction} sync ${ev.status === 'auth_required' ? 'requires re-auth' : 'failed'} for ${safeSyncName || ev.profileId}: ${ev.error}`,
                             context: safeEv
                         });
                     } catch {}
@@ -13866,6 +13866,14 @@ function getLocalCloudSyncManager() {
         });
     }
     return _localCloudSync;
+}
+
+function notifyLocalCloudAuthCookieUpdated(serverUrl, cookiePair) {
+    if (CLOUD_MODE || bridgeShutdownPromise) return;
+    if (!cookiePair && !_localCloudSync) return;
+    try {
+        getLocalCloudSyncManager().notifyAuthCookieUpdated(serverUrl, cookiePair);
+    } catch {}
 }
 
 function notifyLocalProfileSessionEnded(profileId) {
@@ -18832,6 +18840,7 @@ function getValidAdminGateSession(state, { now = Date.now(), hydrateCookie = tru
     }
     if (hydrateCookie && !getCloudSyncSessionCookie(serverUrl)) {
         setCloudSyncSessionCookie(serverUrl, cookie);
+        notifyLocalCloudAuthCookieUpdated(serverUrl, cookie);
     }
     return {
         username,
@@ -23107,9 +23116,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                     state.cloudConfig = cfg;
                     staleCloudProxyCookies.delete(cookiePair);
                     setCloudSyncSessionCookie(cfg.serverUrl, cookiePair);
-                    if (_localCloudSync) {
-                        try { _localCloudSync.notifyAuthCookieUpdated(cfg.serverUrl, cookiePair); } catch {}
-                    }
+                    notifyLocalCloudAuthCookieUpdated(cfg.serverUrl, cookiePair);
                     saveState(state);
                     adminGateRuntime.failedAttempts = 0;
                     adminGateRuntime.lockoutUntil = 0;
@@ -23160,9 +23167,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             state.cloudConfig = cfg;
             staleCloudProxyCookies.delete(cookiePair);
             setCloudSyncSessionCookie(cfg.serverUrl, cookiePair);
-            if (_localCloudSync) {
-                try { _localCloudSync.notifyAuthCookieUpdated(cfg.serverUrl, cookiePair); } catch {}
-            }
+            notifyLocalCloudAuthCookieUpdated(cfg.serverUrl, cookiePair);
             saveState(state);
             adminGateRuntime.failedAttempts = 0;
             adminGateRuntime.lockoutUntil = 0;
@@ -26328,6 +26333,7 @@ if res.returncode != 0:
                 cfg.lastUsername = resolvedUsername;
                 state.cloudConfig = cfg;
                 saveState(state);
+                notifyLocalCloudAuthCookieUpdated(cfg.serverUrl, cookiePair);
             }
             return {
                 ok: true,
@@ -29202,9 +29208,7 @@ const server = http.createServer(async (req, res) => {
                     staleCloudProxyCookies.delete(cookiePair);
                 }
                 setCloudSyncSessionCookie(cloudCfg.serverUrl, cookiePair);
-                if (_localCloudSync) {
-                    _localCloudSync.notifyAuthCookieUpdated(cloudCfg.serverUrl, cookiePair);
-                }
+                notifyLocalCloudAuthCookieUpdated(cloudCfg.serverUrl, cookiePair);
             }
         });
         return;
@@ -30072,6 +30076,7 @@ if (Number.isInteger(parentDesktopPid) && parentDesktopPid > 1) {
 }
 
 let reexecBindRetries = 0;
+server.requestTimeout = 600_000;
 server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE' && BRIDGE_REEXEC_GENERATION > 0 && reexecBindRetries < 30) {
         reexecBindRetries += 1;
@@ -30397,6 +30402,12 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
                             healedProfileIds: healedIds
                         });
                     }
+                    // Eagerly initialize local-cloud sync manager and hydrate saved admin cookie on boot
+                    // so persisted pendingQueue / crash-recovered profiles resume uploading automatically.
+                    try {
+                        getLocalCloudSyncManager();
+                        getValidAdminGateSession(bootState, { hydrateCookie: true });
+                    } catch {}
                 }
             } catch {}
             if (!CLOUD_MODE) {

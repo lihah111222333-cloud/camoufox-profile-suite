@@ -313,6 +313,7 @@ const HEALTH_CACHE_TTL_MS = 5_000;
 const SYNC_MAX_BODY_BYTES = 192 * 1024 * 1024;
 const SYNC_MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 const SYNC_RPC_TIMEOUT_MS = 120_000;
+const SYNC_STREAM_TIMEOUT_MS = 600_000;
 
 const EDIT_PROFILE_FIELDS = ['name', 'notes', 'status', 'tags', 'account_email'];
 const REVEAL_SECRET_FIELDS = ['account_password', 'account_totp', 'account_rt'];
@@ -944,7 +945,7 @@ export function computeBandwidthWatermarkPolicy({
         uploads >= maxUploads ||
         downloads >= 3 ||
         streams >= 2 ||
-        (avgMs > 12_000 && uploads >= 1)
+        (avgMs > 120_000 && watermark >= 0.50 && uploads >= 1)
     ) {
         level = 'high';
     } else if (
@@ -952,7 +953,7 @@ export function computeBandwidthWatermarkPolicy({
         uploads >= 1 ||
         downloads >= 1 ||
         streams >= 1 ||
-        avgMs > 8_000
+        (avgMs > 60_000 && watermark >= 0.25)
     ) {
         level = 'moderate';
     }
@@ -4072,7 +4073,7 @@ export function createCloudGateway({
         clientContentDigest = '',
         metadataOnly = false,
         dictSha256 = null,
-        timeoutMs = SYNC_RPC_TIMEOUT_MS,
+        timeoutMs = SYNC_STREAM_TIMEOUT_MS,
         _retriedDict = false
     } = {}) {
         if (typeof backendRpc === 'function') {
@@ -4211,7 +4212,7 @@ export function createCloudGateway({
         allowCreateProject = true,
         allowCreateProxy = true,
         dataOnly = false,
-        timeoutMs = SYNC_RPC_TIMEOUT_MS
+        timeoutMs = SYNC_STREAM_TIMEOUT_MS
     } = {}) {
         if (typeof backendRpc === 'function') {
             // Test-mode mock backendRpc adapter
@@ -9266,7 +9267,7 @@ export function createCloudGateway({
                         metadataOnly,
                         clientContentDigest,
                         dictSha256: chosenDict ? chosenDict.sha256 : null,
-                        timeoutMs: SYNC_RPC_TIMEOUT_MS
+                        timeoutMs: SYNC_STREAM_TIMEOUT_MS
                     });
                     const rawBundle = exported?.bundle;
                     const closePayloadStream = () => {
@@ -10040,6 +10041,13 @@ export function createCloudGateway({
                     };
                 }
             } else {
+                if (body?.dataOnly === true) {
+                    rejectUploadEarly(404, {
+                        error: '目标云端环境已被删除，已停止自动回传以免重建已删除环境。',
+                        code: 'profile_not_found'
+                    });
+                    return;
+                }
                 const projId = targetProjectId || incomingProfile.project_id || null;
                 if (!isAdminUser && !cloudDb.hasProjectPerm(user, projId, 'create_profile')) {
                     rejectUploadEarly(403, { error: '无权在该分组下同步创建新环境（需要「新建环境」权限）' });
@@ -10145,7 +10153,7 @@ export function createCloudGateway({
                     allowCreateProject: isAdminUser && !isDataOnlySync,
                     allowCreateProxy: isAdminUser && !isDataOnlySync,
                     dataOnly: isDataOnlySync,
-                    timeoutMs: SYNC_RPC_TIMEOUT_MS
+                    timeoutMs: SYNC_STREAM_TIMEOUT_MS
                 });
             } else {
                 const bundleForRpc = archiveBuffer && !sanitizedBundle.dataArchiveBase64
@@ -10535,7 +10543,7 @@ export function createCloudGateway({
                     allowCreateProject: true,
                     allowCreateProxy: true,
                     dataOnly: false,
-                    timeoutMs: SYNC_RPC_TIMEOUT_MS
+                    timeoutMs: SYNC_STREAM_TIMEOUT_MS
                 });
             } else {
                 const bundleForRpc = archiveBuffer && !bundle.dataArchiveBase64
@@ -10645,7 +10653,7 @@ export function createCloudGateway({
                     metadataOnly,
                     clientContentDigest,
                     dictSha256: chosenDict ? chosenDict.sha256 : null,
-                    timeoutMs: SYNC_RPC_TIMEOUT_MS
+                    timeoutMs: SYNC_STREAM_TIMEOUT_MS
                 });
                 const rawAdminStreamBundle = exported?.bundle ? { ...exported.bundle, dataArchiveBase64: null } : null;
                 const bundle = (rawAdminStreamBundle && typeof rawAdminStreamBundle === 'object' && !effectiveAllowRawSecretReveal)
@@ -11130,7 +11138,7 @@ export function createCloudGateway({
             key: fs.readFileSync(tlsKeyPath)
         }, requestHandler)
         : http.createServer(requestHandler);
-    server.requestTimeout = 300_000;
+    server.requestTimeout = 600_000;
     server.headersTimeout = 15_000;
     server.keepAliveTimeout = 65_000;
 

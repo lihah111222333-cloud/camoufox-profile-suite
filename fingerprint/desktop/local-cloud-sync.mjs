@@ -55,6 +55,7 @@ const DEFAULT_LOAD_PROBE_TIMEOUT_MS = 3_500;
 const DEFAULT_BUSY_PROBE_RTT_MS = 1_500;
 const DEFAULT_BUSY_BASE_DELAY_MS = 5_000;
 const DEFAULT_BUSY_MAX_DELAY_MS = 30_000;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 30_000;
 
 function isAbortError(err) {
     return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
@@ -298,9 +299,14 @@ export function createLocalCloudSyncManager({
     busyProbeRttMs = DEFAULT_BUSY_PROBE_RTT_MS,
     busyBaseDelayMs = DEFAULT_BUSY_BASE_DELAY_MS,
     busyMaxDelayMs = DEFAULT_BUSY_MAX_DELAY_MS,
+    retryBackoffMs = RETRY_BACKOFF_MS,
+    watchdogIntervalMs = DEFAULT_WATCHDOG_INTERVAL_MS,
     serverLoadProber = null,
     onEvent = null
 } = {}) {
+    const effectiveRetryBackoffMs = Array.isArray(retryBackoffMs) && retryBackoffMs.length > 0
+        ? retryBackoffMs
+        : RETRY_BACKOFF_MS;
     const persistFile = stateDir ? path.join(stateDir, 'local-cloud-sync-state.json') : null;
     const syncDictCatalog = createSyncDictCatalog({
         dir: stateDir ? path.join(stateDir, 'sync-dicts') : path.join(os.tmpdir(), 'camoufox-client-sync-dicts'),
@@ -331,6 +337,7 @@ export function createLocalCloudSyncManager({
     let pendingFlushPromise = null;
     let backgroundDrainTimer = null;
     let backgroundDrainPromise = null;
+    let watchdogTimer = null;
     let lastServerLoad = null;
     let disposed = false;
 
@@ -404,6 +411,43 @@ export function createLocalCloudSyncManager({
     }
 
     loadPersistedState();
+
+    function runPendingWatchdogTick() {
+        if (disposed || backgroundDrainPromise || pendingFlushPromise) return;
+        const cfg = resolveCfg();
+        const currentOrigin = normalizeServerOrigin(cfg.serverUrl);
+        if (!currentOrigin) return;
+        const cookie = typeof getSessionCookie === 'function' ? getSessionCookie(cfg.serverUrl) : '';
+        if (!cookie) return;
+        const currentUser = resolveCurrentAccountUser();
+        const now = Date.now();
+        let mutated = false;
+        let hasReady = false;
+        for (const item of persisted.pendingQueue) {
+            if (!item?.profileId || item.permanentFailure) continue;
+            if (item.serverUrl && normalizeServerOrigin(item.serverUrl) !== currentOrigin) continue;
+            if (item.accountUser && currentUser && normalizeAccountUser(item.accountUser) !== currentUser) continue;
+            if (item.authRequired) {
+                item.authRequired = false;
+                item.nextRetryAt = null;
+                mutated = true;
+            }
+            if (trackedSessions.has(item.profileId) || inFlightOps.has(item.profileId)) continue;
+            const retryAt = item.nextRetryAt ? Date.parse(item.nextRetryAt) : 0;
+            if (!item.nextRetryAt || !Number.isFinite(retryAt) || retryAt <= now) {
+                hasReady = true;
+            }
+        }
+        if (mutated) savePersistedState();
+        if (hasReady) {
+            scheduleBackgroundDrain(0);
+        }
+    }
+
+    if (Number(watchdogIntervalMs) > 0) {
+        watchdogTimer = setInterval(runPendingWatchdogTick, Math.max(50, Number(watchdogIntervalMs)));
+        watchdogTimer.unref?.();
+    }
 
     function withProfileLock(profileId, fn) {
         const key = String(profileId || '').trim();
@@ -704,11 +748,27 @@ export function createLocalCloudSyncManager({
             }
         }
         const ctrl = activeUploadControllers.get(id);
+        let aborted = false;
         if (ctrl) {
             try { ctrl.abort(reason); } catch {}
-            return true;
+            aborted = true;
         }
-        return false;
+        // Keep other queued profiles draining even if this profile's retry timer was cancelled
+        const cfg = resolveCfg();
+        const currentOrigin = normalizeServerOrigin(cfg.serverUrl);
+        const currentUser = resolveCurrentAccountUser();
+        const hasOtherPending = persisted.pendingQueue.some((x) => {
+            if (!x?.profileId || x.profileId === id) return false;
+            if (x.authRequired || x.permanentFailure) return false;
+            if (trackedSessions.has(x.profileId) || inFlightOps.has(x.profileId)) return false;
+            if (x.serverUrl && currentOrigin && normalizeServerOrigin(x.serverUrl) !== currentOrigin) return false;
+            if (x.accountUser && currentUser && normalizeAccountUser(x.accountUser) !== currentUser) return false;
+            return true;
+        });
+        if (hasOtherPending && !backgroundDrainTimer && !backgroundDrainPromise) {
+            scheduleBackgroundDrain(500);
+        }
+        return aborted;
     }
 
     function applyRttUploadCap(serverRecommendedBps, rttMs) {
@@ -1046,12 +1106,13 @@ export function createLocalCloudSyncManager({
                         body: pullReqPayload,
                         streamResponse: true,
                         duplex: syncDuplex,
-                        timeoutMs: 300_000
+                        timeoutMs: 600_000
                     });
 
                 noteServerStreamHeaders(cfg.serverUrl, cookie, pullRes.headers);
 
                 if (pullRes.status === 401) {
+                    lastCookieByOrigin.delete(normalizeServerOrigin(cfg.serverUrl));
                     if (typeof setSessionCookie === 'function') setSessionCookie(cfg.serverUrl, '');
                     throw Object.assign(
                         new Error(pullRes.json?.error || '云端登录已过期，请重新登录后再试。'),
@@ -1395,6 +1456,7 @@ export function createLocalCloudSyncManager({
         if (backgroundDrainPromise) return await backgroundDrainPromise;
         backgroundDrainPromise = (async () => {
             let processed = 0;
+            const attemptedThisDrain = new Set();
             while (!disposed) {
                 const cfg = resolveCfg();
                 const currentOrigin = normalizeServerOrigin(cfg.serverUrl);
@@ -1409,6 +1471,7 @@ export function createLocalCloudSyncManager({
                 for (const item of persisted.pendingQueue) {
                     if (!item?.profileId) continue;
                     if (item.authRequired || item.permanentFailure) continue;
+                    if (attemptedThisDrain.has(item.profileId)) continue;
                     if (trackedSessions.has(item.profileId)) continue;
                     if (inFlightOps.has(item.profileId)) continue;
                     if (item.serverUrl && normalizeServerOrigin(item.serverUrl) !== currentOrigin) continue;
@@ -1459,6 +1522,7 @@ export function createLocalCloudSyncManager({
                     if (disposed || trackedSessions.has(nextReady.profileId)) continue;
                 }
 
+                attemptedThisDrain.add(nextReady.profileId);
                 try {
                     await pushProfileToCloud(nextReady.profileId, {
                         auto: true,
@@ -1478,8 +1542,19 @@ export function createLocalCloudSyncManager({
                         scheduleBackgroundDrain(delay);
                         break;
                     }
-                    // Other failures are persisted with backoff inside pushProfileToCloud; break if queue stalled
-                    break;
+                    if (err?.status === 401 || err?.code === 'cloud_unauthenticated') {
+                        break;
+                    }
+                    // Only break the whole drain on hard link-down errors; per-profile errors (404/409/403/413,
+                    // profile_locked, HTTP 500, etc.) must NOT head-of-line block other queued profiles.
+                    const errCode = String(err?.code || '');
+                    const errMsg = String(err?.message || '');
+                    const isHardOffline = ['ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED', 'ETIMEDOUT'].includes(errCode)
+                        || /ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|ETIMEDOUT/i.test(errMsg);
+                    if (isHardOffline) {
+                        break;
+                    }
+                    continue;
                 }
             }
             return { ok: true, processed };
@@ -1508,7 +1583,7 @@ export function createLocalCloudSyncManager({
         if (disposed) return;
         const prev = retryTimers.get(qKey);
         if (prev) clearTimeout(prev);
-        const delayMs = RETRY_BACKOFF_MS[Math.min(Math.max(0, attempts - 1), RETRY_BACKOFF_MS.length - 1)];
+        const delayMs = effectiveRetryBackoffMs[Math.min(Math.max(0, attempts - 1), effectiveRetryBackoffMs.length - 1)];
         const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
         const existing = persisted.pendingQueue.find((x) => x && x.key === qKey);
         if (existing) {
@@ -1577,6 +1652,7 @@ export function createLocalCloudSyncManager({
 
             const cookie = typeof getSessionCookie === 'function' ? getSessionCookie(targetServerUrl) : '';
             if (!cookie) {
+                lastCookieByOrigin.delete(targetOrigin);
                 const errMsg = '云端登录已过期，本地改动已安全保留在待同步队列，重新登录后将自动压缩上传。';
                 const prev = persisted.pendingQueue.find((x) => x && x.key === qKey);
                 upsertPendingQueue({
@@ -1741,7 +1817,7 @@ export function createLocalCloudSyncManager({
                                 duplex: syncDuplex,
                                 signal: uploadCtrl.signal,
                                 maxBytesPerSec: effectiveUploadBps,
-                                timeoutMs: 300_000
+                                timeoutMs: 600_000
                             });
                             if (res.status >= 400) {
                                 try { exported.abortArchive(); } catch {}
@@ -1933,6 +2009,7 @@ export function createLocalCloudSyncManager({
                 }
 
                 if (pushRes.status === 401) {
+                    lastCookieByOrigin.delete(targetOrigin);
                     if (typeof setSessionCookie === 'function') setSessionCookie(targetServerUrl, '');
                     const errMsg = pushRes.json?.error || '云端登录已过期，重新登录后将自动继续上传同步。';
                     const prev = persisted.pendingQueue.find((x) => x && x.key === qKey);
@@ -2013,9 +2090,12 @@ export function createLocalCloudSyncManager({
                 }
                 const isBusyErr = err?.code === 'server_busy' || err?.status === 503;
                 const isAuthErr = err?.status === 401 || err?.code === 'cloud_unauthenticated';
+                const isDeletedProfile = err?.status === 404 && err?.code === 'profile_not_found';
                 const isPermanentReject =
-                    (err?.status === 403 || err?.status === 404 || err?.status === 413) ||
-                    (err?.status === 409 && !err?.retryable && err?.code !== 'cloud_session_active');
+                    !isDeletedProfile && (
+                        (err?.status === 403 || err?.status === 404 || err?.status === 413) ||
+                        (err?.status === 409 && !err?.retryable && err?.code !== 'cloud_session_active')
+                    );
                 const prev = persisted.pendingQueue.find((x) => x && x.key === qKey);
                 const attempts = isBusyErr ? (prev?.attempts || 0) : ((prev?.attempts || 0) + 1);
                 const errMsg = err?.message || String(err);
@@ -2048,7 +2128,11 @@ export function createLocalCloudSyncManager({
                     throw err;
                 }
 
-                if (isPermanentReject) {
+                if (isDeletedProfile) {
+                    // Profile was deleted locally or on the cloud: drop from pendingQueue so it never becomes a permanent zombie entry
+                    removeFromPendingQueue(id, targetServerUrl);
+                    markManualSyncable(id, false);
+                } else if (isPermanentReject) {
                     // Keep visible in pendingQueue as non-auto-retrying error so user sees failure & can resolve/force-sync
                     upsertPendingQueue({
                         key: qKey,
@@ -2085,7 +2169,9 @@ export function createLocalCloudSyncManager({
                         authRequired: isAuthErr,
                         permanentFailure: false
                     });
-                    if (!isAuthErr && (auto || err?.retryable)) {
+                    // Always schedule automatic backoff retry for non-auth transient errors (even when invoked
+                    // via retryPendingQueue/manual retry) so a single network drop never freezes the queue forever.
+                    if (!isAuthErr) {
                         schedulePendingRetry(qKey, id, attempts, { profileName: resolvedName });
                     }
                 }
@@ -2264,17 +2350,22 @@ export function createLocalCloudSyncManager({
         if (!cleanCookie) return;
 
         const currentUser = resolveCurrentAccountUser();
-        const hasMatchingPending = persisted.pendingQueue.some((x) => {
-            if (!x) return false;
-            if (x.serverUrl && normalizeServerOrigin(x.serverUrl) !== targetOrigin) return false;
-            if (x.accountUser && currentUser && normalizeAccountUser(x.accountUser) !== currentUser) return false;
-            return !x.permanentFailure;
-        });
+        let hasMatchingPending = false;
+        let mutated = false;
+        for (const x of persisted.pendingQueue) {
+            if (!x || x.permanentFailure) continue;
+            if (x.serverUrl && normalizeServerOrigin(x.serverUrl) !== targetOrigin) continue;
+            if (x.accountUser && currentUser && normalizeAccountUser(x.accountUser) !== currentUser) continue;
+            hasMatchingPending = true;
+            if (x.authRequired || x.nextRetryAt) {
+                x.authRequired = false;
+                x.nextRetryAt = null;
+                mutated = true;
+            }
+        }
+        if (mutated) savePersistedState();
         if (!hasMatchingPending) return;
-        setTimeout(() => {
-            if (disposed) return;
-            void retryPendingQueue().catch(() => {});
-        }, 500).unref?.();
+        scheduleBackgroundDrain(500);
     }
 
     /**
@@ -2359,6 +2450,10 @@ export function createLocalCloudSyncManager({
 
     function dispose() {
         disposed = true;
+        if (watchdogTimer) {
+            clearInterval(watchdogTimer);
+            watchdogTimer = null;
+        }
         if (backgroundDrainTimer) {
             clearTimeout(backgroundDrainTimer);
             backgroundDrainTimer = null;

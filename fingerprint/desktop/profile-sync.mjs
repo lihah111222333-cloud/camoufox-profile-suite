@@ -1839,15 +1839,26 @@ async function extractCompressedStreamToStagingDir(
         let tarClosed = false;
         let tarExitCode = null;
         let tarExitSignal = null;
+        let compressedStreamEnded = Boolean(compressedStream?.readableEnded);
+        let compressedEnded = false;
         let auditEnded = false;
         let pendingRejectErr = null;
         let killWaitTimer = null;
+        let postTarDrainTimer = null;
 
-        const finalizeReject = (err) => {
+        const clearTimers = () => {
             if (killWaitTimer) {
                 clearTimeout(killWaitTimer);
                 killWaitTimer = null;
             }
+            if (postTarDrainTimer) {
+                clearTimeout(postTarDrainTimer);
+                postTarDrainTimer = null;
+            }
+        };
+
+        const finalizeReject = (err) => {
+            clearTimers();
             if (err instanceof ProfileSyncError) {
                 reject(err);
             } else {
@@ -1859,6 +1870,10 @@ async function extractCompressedStreamToStagingDir(
             if (settled) return;
             settled = true;
             pendingRejectErr = err;
+            if (postTarDrainTimer) {
+                clearTimeout(postTarDrainTimer);
+                postTarDrainTimer = null;
+            }
             try { compressedStream.destroy(); } catch {}
             try { compressedCounter.destroy(); } catch {}
             try { decompressor.destroy(); } catch {}
@@ -1914,10 +1929,24 @@ async function extractCompressedStreamToStagingDir(
                 ));
                 return;
             }
-            if (!auditEnded) {
-                try { compressedStream.destroy(); } catch {}
-                try { decompressor.destroy(); } catch {}
+            // GNU tar exits immediately upon seeing the two 512B zero EOF blocks, BEFORE trailing
+            // tar padding + Zstd frame checksum + HTTP chunked EOF finish arriving over rate-paced
+            // links. Never destroy compressedStream here (which would reset the live HTTP socket
+            // with ECONNRESET/"socket hang up"): detach tarProc.stdin and drain auditTransform to
+            // natural EOF so Zstd checksum & compressedSha256 complete cleanly.
+            if (!auditEnded || !compressedEnded) {
+                try { auditTransform.unpipe(tarProc.stdin); } catch {}
+                try { auditTransform.resume(); } catch {}
+                if (!postTarDrainTimer) {
+                    postTarDrainTimer = setTimeout(() => {
+                        postTarDrainTimer = null;
+                        fail(new ProfileSyncError(400, '同步数据流尾部校验超时', 'archive_corrupt'));
+                    }, 30_000);
+                    postTarDrainTimer.unref?.();
+                }
+                return;
             }
+            clearTimers();
             settled = true;
             resolve({
                 ...auditTransform.getAuditStats(),
@@ -1944,13 +1973,26 @@ async function extractCompressedStreamToStagingDir(
         });
 
         compressedStream.on('error', fail);
+        compressedStream.on('end', () => {
+            compressedStreamEnded = true;
+        });
+        compressedStream.on('close', () => {
+            if (!settled && !compressedStreamEnded) {
+                fail(new ProfileSyncError(400, '同步数据流提前中断', 'archive_corrupt'));
+            }
+        });
         compressedCounter.on('error', fail);
+        compressedCounter.on('end', () => {
+            compressedEnded = true;
+            maybeFinish();
+        });
         decompressor.on('error', (err) => {
             fail(new ProfileSyncError(400, `Zstd 流解压失败: ${err?.message || err}`, 'archive_corrupt'));
         });
         auditTransform.on('error', fail);
         auditTransform.on('end', () => {
             auditEnded = true;
+            maybeFinish();
         });
 
         compressedStream.pipe(compressedCounter).pipe(decompressor).pipe(auditTransform).pipe(tarProc.stdin);
