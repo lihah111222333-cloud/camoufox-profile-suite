@@ -7,7 +7,15 @@ import { canManage, managed } from "../localProfile";
 import { useI18n } from "../i18n";
 import { Icon, IconButton } from "./Icon";
 import type { Me, Profile } from "../api";
-import { isProfileActive, type CloudProfileRow } from "../profileList";
+import {
+  DEFAULT_PROFILE_SORT,
+  isProfileActive,
+  PROFILE_SORT_KEYS,
+  PROFILE_SORT_STORAGE_KEY,
+  profileSerialNumber,
+  type CloudProfileRow,
+  type ProfileSortKey,
+} from "../profileList";
 import { platformOf } from "../platform";
 import { assess } from "../consistency";
 import { isSuggested, statusHue } from "../status";
@@ -63,8 +71,7 @@ function LiveTotpBadge({
   );
 }
 
-const SORT_KEYS = ["name", "account", "project", "proxy", "status", "lastOpened"] as const;
-type SortKey = (typeof SORT_KEYS)[number];
+type SortKey = ProfileSortKey;
 
 /** Every row's controls follow the permissions the SERVER resolved. Hiding a
  *  button is presentation, not protection — the server refuses regardless — but
@@ -297,11 +304,13 @@ export function ProfileTable({
 
   // Sorted here, before windowing, so the window is a slice of the sorted
   // list. Selection is by id, so a re-sort keeps what was ticked.
-  const sort = useSort<SortKey>("fury.sort.profiles", SORT_KEYS);
+  const sort = useSort<SortKey>(PROFILE_SORT_STORAGE_KEY, PROFILE_SORT_KEYS, DEFAULT_PROFILE_SORT);
   const profiles = sortRows([...cloudProfiles, ...given], sort, (p, key) => {
     switch (key) {
+      case "serial":
+        return [profileSerialNumber(p), p.name, p.id];
       case "name":
-        return p.name;
+        return [p.name, profileSerialNumber(p)];
       case "account":
         return [p.account_email ?? "", p.name];
       case "project":
@@ -396,7 +405,46 @@ export function ProfileTable({
               onChange={onToggleAll}
             />
           </th>
-          <SortTh k="name" sort={sort}>{t("col.name")}</SortTh>
+          <th
+            aria-sort={
+              sort.key === "serial" || sort.key === "name"
+                ? (sort.dir === "asc" ? "ascending" : "descending")
+                : "none"
+            }
+          >
+            <div className="sortHeadGroup">
+              <button
+                type="button"
+                className={`sortHead${sort.key === "serial" ? " on" : ""}`}
+                title={
+                  isZh
+                    ? (sort.key === "serial" && sort.dir === "asc"
+                        ? "当前：按编号从小到大（点击切换从大到小）"
+                        : "按编号排序（默认从大到小，点击切换从小到大）")
+                    : (sort.key === "serial" && sort.dir === "asc"
+                        ? "Sorted by # ascending (click for descending)"
+                        : "Sort by # (default descending; click for ascending)")
+                }
+                onClick={() => sort.click("serial", "desc")}
+              >
+                {isZh ? "编号" : "#"}
+                <span className="sortArrow" aria-hidden="true">
+                  {sort.key === "serial" ? (sort.dir === "asc" ? "▲" : "▼") : "▼"}
+                </span>
+              </button>
+              <span className="sortHeadSep" aria-hidden="true">/</span>
+              <button
+                type="button"
+                className={`sortHead${sort.key === "name" ? " on" : ""}`}
+                onClick={() => sort.click("name", "asc")}
+              >
+                {t("col.name")}
+                <span className="sortArrow" aria-hidden="true">
+                  {sort.key === "name" ? (sort.dir === "asc" ? "▲" : "▼") : "▲"}
+                </span>
+              </button>
+            </div>
+          </th>
           <SortTh k="account" sort={sort}>{isZh ? "账号 / 密码 / 2FA" : "Account / 2FA"}</SortTh>
           {/* Only when the list spans projects. Inside one project the column
               would repeat the same value on every row. */}

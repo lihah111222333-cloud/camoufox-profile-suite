@@ -3,28 +3,31 @@
 
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { nextSortState, type SortDirection, type SortOrder } from "./profileList";
 
 /** Sorting a table by its column headers.
  *
  *  A click on a header sorts by that column in the direction it is usually
- *  read (names A to Z, dates newest first), a second click turns it round, a
- *  third goes back to the order the list came in. The choice is remembered per
+ *  read (names A to Z, dates and numbers biggest first), a second click turns
+ *  it round, and a third returns to the table's default order (or toggles the
+ *  default column back to its initial direction). The choice is remembered per
  *  table on this machine only: it is a way of looking, not a property of the
  *  profiles, so it goes nowhere near the server.
  *
- *  Empty values (no proxy, never opened, no project) stay at the bottom in
- *  either direction. Reversing a sort by date is asking for the oldest first,
- *  not for forty "never" rows ahead of them. */
-export type Dir = "asc" | "desc";
-export interface SortState<K extends string> {
-  key: K | null;
-  dir: Dir;
-}
+ *  Empty values (no proxy, never opened, no project, no serial number) stay at
+ *  the bottom in either direction. Reversing a sort by date or number is asking
+ *  for the oldest/smallest first, not for empty rows ahead of them. */
+export type Dir = SortDirection;
+export type SortState<K extends string> = SortOrder<K>;
 
 const sortListeners = new Map<string, Set<() => void>>();
 const sortMemory = new Map<string, string | null>();
 
-function readStoredSort<K extends string>(storageKey: string, keys: readonly K[]): SortState<K> {
+function readStoredSort<K extends string>(
+  storageKey: string,
+  keys: readonly K[],
+  defaultSort: SortState<K>,
+): SortState<K> {
   try {
     const raw = sortMemory.has(storageKey) ? sortMemory.get(storageKey) : localStorage.getItem(storageKey);
     if (raw) {
@@ -32,9 +35,9 @@ function readStoredSort<K extends string>(storageKey: string, keys: readonly K[]
       if (v && keys.includes(v.key as K) && (v.dir === "asc" || v.dir === "desc")) return v;
     }
   } catch {
-    // A blocked or corrupt store means the list's own order, nothing worse.
+    // A blocked or corrupt store means the table's default order, nothing worse.
   }
-  return { key: null, dir: "asc" };
+  return defaultSort;
 }
 
 function serializeAllSorts(): string | null {
@@ -72,11 +75,20 @@ export function hydrateSortPrefs(raw: string | null | undefined): void {
   }
 }
 
-export function useSort<K extends string>(storageKey: string, keys: readonly K[]) {
-  const [state, setState] = useState<SortState<K>>(() => readStoredSort(storageKey, keys));
+export function useSort<K extends string>(
+  storageKey: string,
+  keys: readonly K[],
+  defaultSort: Readonly<SortState<K>> = { key: null, dir: "asc" },
+) {
+  const defaultKey = defaultSort.key;
+  const defaultDir = defaultSort.dir;
+  const [state, setState] = useState<SortState<K>>(() =>
+    readStoredSort(storageKey, keys, { key: defaultKey, dir: defaultDir }),
+  );
 
   useEffect(() => {
-    const reload = () => setState(readStoredSort(storageKey, keys));
+    const reload = () =>
+      setState(readStoredSort(storageKey, keys, { key: defaultKey, dir: defaultDir }));
     let set = sortListeners.get(storageKey);
     if (!set) {
       set = new Set();
@@ -86,29 +98,33 @@ export function useSort<K extends string>(storageKey: string, keys: readonly K[]
     return () => {
       set?.delete(reload);
     };
-  }, [storageKey, keys]);
+  }, [storageKey, keys, defaultKey, defaultDir]);
 
-  const click = (key: K, first: Dir = "asc") =>
-    setState((s) => {
-      const next: SortState<K> =
-        s.key !== key
-          ? { key, dir: first }
-          : s.dir === first
-            ? { key, dir: first === "asc" ? "desc" : "asc" }
-            : { key: null, dir: "asc" };
-      const encoded = next.key === null ? null : JSON.stringify(next);
-      sortMemory.set(storageKey, encoded);
-      try {
-        if (encoded === null) localStorage.removeItem(storageKey);
-        else localStorage.setItem(storageKey, encoded);
-      } catch {
-        // Remembered for this window only.
-      }
-      void api.setUiPrefs({ sort: serializeAllSorts() }).catch(() => {});
-      return next;
-    });
+  const apply = (next: SortState<K>) => {
+    const encoded = next.key === null ? null : JSON.stringify(next);
+    sortMemory.set(storageKey, encoded);
+    try {
+      if (encoded === null) localStorage.removeItem(storageKey);
+      else localStorage.setItem(storageKey, encoded);
+    } catch {
+      // Remembered for this window only.
+    }
+    setState(next);
+    sortListeners.get(storageKey)?.forEach((fn) => fn());
+    void api.setUiPrefs({ sort: serializeAllSorts() }).catch(() => {});
+  };
 
-  return { ...state, click };
+  const click = (key: K, first: Dir = "asc") => {
+    const fallback: SortState<K> = { key: defaultKey, dir: defaultDir };
+    const current = readStoredSort(storageKey, keys, fallback);
+    apply(nextSortState(current, key, first, fallback));
+  };
+
+  const set = (key: K | null, dir: Dir = defaultDir) => {
+    apply(key === null ? { key: defaultKey, dir: defaultDir } : { key, dir });
+  };
+
+  return { ...state, click, set };
 }
 
 /** Numeric-aware, case-blind: "Profile 2" before "Profile 10", "amazon" beside

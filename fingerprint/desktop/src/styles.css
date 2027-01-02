@@ -2445,6 +2445,17 @@ button.partnerBuy svg {
   color: inherit;
 }
 
+.grid th .sortHeadGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.grid th .sortHeadSep {
+  opacity: 0.38;
+  user-select: none;
+}
+
 .grid th .sortHead:hover,
 .grid th .sortHead.on {
   color: var(--text);

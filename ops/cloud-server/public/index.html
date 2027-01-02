@@ -168,7 +168,7 @@
     .environment-switch button[aria-pressed="true"] { background:rgba(59,130,246,.16); border-color:#528ee8; color:#fff; }
     .environment-switch .muted { margin-left:auto; font-size:12px; overflow-wrap:anywhere; }
     #tab-profiles[data-list="profiles"] #vaultWorkspacesCard,
-    #tab-profiles[data-list="accounts"] :is(#lineAProfilesCard, #filterProject, #btnNewProfile) { display:none; }
+    #tab-profiles[data-list="accounts"] :is(#lineAProfilesCard, #filterProject, #sortProfiles, #btnNewProfile) { display:none; }
     .pill {
       display: inline-flex;
       align-items: center;
@@ -675,6 +675,10 @@
           </div>
           <div class="actions">
             <select id="filterProject" style="width:180px;"><option value="">全部分组</option></select>
+            <select id="sortProfiles" style="width:155px;" aria-label="排序方式" title="选择浏览器环境按编号排列顺序">
+              <option value="serial_desc">编号：从大到小</option>
+              <option value="serial_asc">编号：从小到大</option>
+            </select>
             <button id="btnRefreshProfiles">刷新</button>
             <button id="btnNewProfile" class="primary">+ 新建环境</button>
           </div>
@@ -1212,6 +1216,7 @@
         proxies: [],
         presets: [],
         profiles: [],
+        profileSort: 'serial_desc',
         vaultWorkspaces: [],
         listErrors: null,
         users: [],
@@ -3666,6 +3671,23 @@
         setHtmlIfChanged(tbody, nextVaultHtml);
       }
 
+      function sortCloudProfilesBySerial(list, dir) {
+        const sign = dir === 'asc' ? 1 : -1;
+        return [...list].sort((a, b) => {
+          const sa = typeof a?.serial_number === 'number' && Number.isFinite(a.serial_number) ? a.serial_number : null;
+          const sb = typeof b?.serial_number === 'number' && Number.isFinite(b.serial_number) ? b.serial_number : null;
+          if (sa === null && sb === null) {
+            return String(a?.name || '').localeCompare(String(b?.name || ''), undefined, { numeric: true, sensitivity: 'base' })
+              || String(a?.id || '').localeCompare(String(b?.id || ''));
+          }
+          if (sa === null) return 1;
+          if (sb === null) return -1;
+          if (sa !== sb) return (sa - sb) * sign;
+          return String(a?.name || '').localeCompare(String(b?.name || ''), undefined, { numeric: true, sensitivity: 'base' })
+            || String(a?.id || '').localeCompare(String(b?.id || ''));
+        });
+      }
+
       function renderProfiles() {
         renderVaultWorkspaces();
         const hideEmptyLineA =
@@ -3676,10 +3698,12 @@
           !canCreateProfile();
         const lineACard = document.getElementById('lineAProfilesCard');
         const filterSel = document.getElementById('filterProject');
+        const sortSel = document.getElementById('sortProfiles');
         const localBar = document.getElementById('localSyncBar');
         const subEl = document.getElementById('profilesSubtitle');
         if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA || !!state.listErrors?.profiles);
         if (filterSel) filterSel.classList.toggle('hidden', hideEmptyLineA);
+        if (sortSel) sortSel.classList.toggle('hidden', hideEmptyLineA);
         if (hideEmptyLineA) {
           if (!state.localSync?.localRunnerReady && localBar) {
             localBar.classList.add('hidden');
@@ -3691,7 +3715,13 @@
           }
         }
         const filter = filterSel ? filterSel.value : '';
-        const rows = state.profiles.filter((p) => !filter || p.project_id === filter);
+        const sortMode = (sortSel && (sortSel.value === 'serial_asc' || sortSel.value === 'serial_desc'))
+          ? sortSel.value
+          : (state.profileSort === 'serial_asc' ? 'serial_asc' : 'serial_desc');
+        const rows = sortCloudProfilesBySerial(
+          state.profiles.filter((p) => !filter || p.project_id === filter),
+          sortMode === 'serial_asc' ? 'asc' : 'desc'
+        );
         const tbody = document.getElementById('profilesBody');
         if (!rows.length) {
           setHtmlIfChanged(tbody, `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无可见的浏览器环境（请先在代理池添加代理，再新建环境或联系管理员授权）</td></tr>`);
@@ -7556,6 +7586,23 @@
         selectEnvironmentList('profiles');
         renderProfiles();
       };
+      const sortProfilesEl = document.getElementById('sortProfiles');
+      if (sortProfilesEl) {
+        try {
+          const savedSort = localStorage.getItem('camoufox_cloud_profiles_sort');
+          if (savedSort === 'serial_asc' || savedSort === 'serial_desc') {
+            state.profileSort = savedSort;
+            sortProfilesEl.value = savedSort;
+          }
+        } catch {}
+        sortProfilesEl.onchange = () => {
+          const val = sortProfilesEl.value === 'serial_asc' ? 'serial_asc' : 'serial_desc';
+          state.profileSort = val;
+          try { localStorage.setItem('camoufox_cloud_profiles_sort', val); } catch {}
+          selectEnvironmentList('profiles');
+          renderProfiles();
+        };
+      }
       document.getElementById('btnRefreshProfiles').onclick = () => {
         void loadProfilesOnly().catch((e) => showAlert(e.message));
         void refreshLocalSyncStatus();

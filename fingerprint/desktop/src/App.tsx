@@ -13,13 +13,24 @@ import { LocalProfileDisplay } from "./components/LocalProfileDisplay";
 import { canManage, deletionPrompt, latestLocalRefresh, localCommitNotice, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
 import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
-import { adminCloudScope, cloudOnlyProfiles, filterProfiles, groupCloudProfiles, isProfileActive, type CloudProfileRow } from "./profileList";
+import {
+  adminCloudScope,
+  cloudOnlyProfiles,
+  DEFAULT_PROFILE_SORT,
+  filterProfiles,
+  groupCloudProfiles,
+  isProfileActive,
+  PROFILE_SORT_KEYS,
+  PROFILE_SORT_STORAGE_KEY,
+  type CloudProfileRow,
+  type ProfileSortKey,
+} from "./profileList";
 import { useAdminCloudProfiles } from "./useAdminCloudProfiles";
 import { Sidebar, type View } from "./components/Sidebar";
 import { IconButton } from "./components/Icon";
 import { hydrateTheme, useTheme } from "./theme";
 import { hydrateWhenStyle } from "./when";
-import { hydrateSortPrefs } from "./sort";
+import { hydrateSortPrefs, useSort, type Dir } from "./sort";
 import { assess, exitSharing } from "./consistency";
 import { countryPrefix } from "./flag";
 import { isSuggested, setStage as saveStage } from "./status";
@@ -102,6 +113,7 @@ export function App() {
   const proxyScopeRef = useRef(proxyScope);
   const activeProxyActions = useRef(new Set<string>());
   const [shared, setShared] = useState<Profile[]>([]);
+  const profileSort = useSort<ProfileSortKey>(PROFILE_SORT_STORAGE_KEY, PROFILE_SORT_KEYS, DEFAULT_PROFILE_SORT);
   /** The profiles a share dialog is open for, or null. */
   const [sharing, setSharing] = useState<Profile[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2471,6 +2483,37 @@ export function App() {
                 ))}
               </Select>
             )}
+            <Select
+              aria-label={isZh ? "排序方式" : "Sort order"}
+              title={isZh ? "选择浏览器环境列表排序方式（默认按编号从大到小）" : "Choose profile sort order (default: # high to low)"}
+              style={{ width: "auto" }}
+              value={profileSort.key ? `${profileSort.key}:${profileSort.dir}` : "serial:desc"}
+              onChange={(e) => {
+                const [k, d] = e.target.value.split(":") as [ProfileSortKey, Dir];
+                profileSort.set(k, d);
+              }}
+            >
+              <option value="serial:desc">{isZh ? "编号：从大到小" : "Number: High → Low"}</option>
+              <option value="serial:asc">{isZh ? "编号：从小到大" : "Number: Low → High"}</option>
+              <option value="name:asc">{isZh ? "名称：A → Z" : "Name: A → Z"}</option>
+              <option value="name:desc">{isZh ? "名称：Z → A" : "Name: Z → A"}</option>
+              <option value="lastOpened:desc">{isZh ? "上次打开：最近优先" : "Last opened: Newest"}</option>
+              <option value="lastOpened:asc">{isZh ? "上次打开：最早优先" : "Last opened: Oldest"}</option>
+              {profileSort.key && !["serial", "name", "lastOpened"].includes(profileSort.key) && (
+                <option value={`${profileSort.key}:${profileSort.dir}`}>
+                  {(() => {
+                    const labels: Record<string, [string, string]> = {
+                      account: [isZh ? "账号：A → Z" : "Account: A → Z", isZh ? "账号：Z → A" : "Account: Z → A"],
+                      project: [isZh ? "项目：A → Z" : "Project: A → Z", isZh ? "项目：Z → A" : "Project: Z → A"],
+                      proxy: [isZh ? "代理：A → Z" : "Proxy: A → Z", isZh ? "代理：Z → A" : "Proxy: Z → A"],
+                      status: [isZh ? "状态：A → Z" : "Status: A → Z", isZh ? "状态：Z → A" : "Status: Z → A"],
+                    };
+                    const pair = labels[profileSort.key];
+                    return pair ? pair[profileSort.dir === "asc" ? 0 : 1] : `${profileSort.key}:${profileSort.dir}`;
+                  })()}
+                </option>
+              )}
+            </Select>
             <label className="row" style={{ gap: 6, whiteSpace: "nowrap" }}>
               <input
                 type="checkbox"

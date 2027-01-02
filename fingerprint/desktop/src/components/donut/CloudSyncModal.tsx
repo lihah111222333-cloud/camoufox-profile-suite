@@ -11,6 +11,7 @@ import {
   type Profile,
   type Project,
 } from "../../api";
+import { sortProfilesBySerial, type SortDirection } from "../../profileList";
 
 export interface CloudSyncModalProps {
   isZh: boolean;
@@ -109,6 +110,7 @@ export function CloudSyncModal({ isZh, onClose, onSynced }: CloudSyncModalProps)
   const [tab, setTab] = useState<SyncTab>("push");
   const [searchPush, setSearchPush] = useState("");
   const [searchPull, setSearchPull] = useState("");
+  const [serialSortDir, setSerialSortDir] = useState<SortDirection>("desc");
   const [modePush, setModePush] = useState<CloudSyncMode>("upsert");
   const [modePull, setModePull] = useState<CloudSyncMode>("upsert");
   const [targetCloudProjectId, setTargetCloudProjectId] = useState<string>("");
@@ -254,44 +256,50 @@ export function CloudSyncModal({ isZh, onClose, onSynced }: CloudSyncModalProps)
 
   const filteredLocal = useMemo(() => {
     const q = searchPush.trim().toLowerCase();
-    if (!q) return localProfiles;
-    return localProfiles.filter((p) => {
-      const hay = [
-        p.name,
-        p.id,
-        p.account_email,
-        p.project_name,
-        p.proxy?.name,
-        p.proxy?.display,
-        p.notes,
-        ...(p.tags || []),
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }, [localProfiles, searchPush]);
+    const matched = !q
+      ? localProfiles
+      : localProfiles.filter((p) => {
+          const hay = [
+            p.serial_number != null ? `#${p.serial_number}` : "",
+            p.name,
+            p.id,
+            p.account_email,
+            p.project_name,
+            p.proxy?.name,
+            p.proxy?.display,
+            p.notes,
+            ...(p.tags || []),
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(q);
+        });
+    return sortProfilesBySerial(matched, serialSortDir);
+  }, [localProfiles, searchPush, serialSortDir]);
 
   const filteredCloud = useMemo(() => {
     const q = searchPull.trim().toLowerCase();
-    if (!q) return cloudProfiles;
-    return cloudProfiles.filter((p) => {
-      const hay = [
-        p.name,
-        p.id,
-        p.account_email,
-        p.project_name,
-        p.proxy_label,
-        p.notes,
-        ...(p.tags || []),
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(q);
-    });
-  }, [cloudProfiles, searchPull]);
+    const matched = !q
+      ? cloudProfiles
+      : cloudProfiles.filter((p) => {
+          const hay = [
+            p.serial_number != null ? `#${p.serial_number}` : "",
+            p.name,
+            p.id,
+            p.account_email,
+            p.project_name,
+            p.proxy_label,
+            p.notes,
+            ...(p.tags || []),
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(q);
+        });
+    return sortProfilesBySerial(matched, serialSortDir);
+  }, [cloudProfiles, searchPull, serialSortDir]);
 
   const toggleLocalId = (id: string) => {
     if (syncing) return;
@@ -915,6 +923,20 @@ export function CloudSyncModal({ isZh, onClose, onSynced }: CloudSyncModalProps)
                     }
                     style={{ flex: 1, minWidth: 180 }}
                   />
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    title={
+                      isZh
+                        ? "切换编号排序方向（默认从大到小）"
+                        : "Toggle serial number sort order (default: high to low)"
+                    }
+                    onClick={() => setSerialSortDir((d) => (d === "desc" ? "asc" : "desc"))}
+                  >
+                    {serialSortDir === "desc"
+                      ? (isZh ? "编号：从大到小 ▼" : "# High → Low ▼")
+                      : (isZh ? "编号：从小到大 ▲" : "# Low → High ▲")}
+                  </button>
                   <button
                     type="button"
                     disabled={syncing}

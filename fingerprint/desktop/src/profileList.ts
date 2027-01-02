@@ -5,6 +5,77 @@ import type { CloudSyncProfile, Profile, Project, Shell } from "./api";
 export type CloudProfileRow = CloudSyncProfile & { origin: "cloud" };
 type Row = Profile | CloudProfileRow;
 
+export type SortDirection = "asc" | "desc";
+export interface SortOrder<K extends string> {
+  key: K | null;
+  dir: SortDirection;
+}
+
+export const PROFILE_SORT_STORAGE_KEY = "fury.sort.profiles";
+export const PROFILE_SORT_KEYS = [
+  "serial",
+  "name",
+  "account",
+  "project",
+  "proxy",
+  "status",
+  "lastOpened",
+] as const;
+export type ProfileSortKey = (typeof PROFILE_SORT_KEYS)[number];
+export const DEFAULT_PROFILE_SORT: Readonly<SortOrder<ProfileSortKey>> = {
+  key: "serial",
+  dir: "desc",
+};
+
+const serialNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+export function profileSerialNumber(p: { serial_number?: number | null }): number | null {
+  return typeof p.serial_number === "number" && Number.isFinite(p.serial_number)
+    ? p.serial_number
+    : null;
+}
+
+/** Next sort state when clicking a table column header.
+ *  - Clicking a different column starts in `first`.
+ *  - Clicking the active column flips direction once.
+ *  - Clicking a third time returns to `defaultSort` (or flips back to `first`
+ *    when the clicked column IS the default sort, so numbered lists never drop
+ *    into an unsorted insertion order). */
+export function nextSortState<K extends string>(
+  current: SortOrder<K>,
+  key: K,
+  first: SortDirection = "asc",
+  defaultSort: SortOrder<K> = { key: null, dir: "asc" },
+): SortOrder<K> {
+  if (current.key !== key) return { key, dir: first };
+  if (current.dir === first) return { key, dir: first === "asc" ? "desc" : "asc" };
+  if (defaultSort.key !== null && key === defaultSort.key) return { key, dir: first };
+  return { key: defaultSort.key, dir: defaultSort.dir };
+}
+
+/** Sort profiles by numeric serial_number (default: largest first).
+ *  Rows without a valid serial_number always stay at the bottom in both directions. */
+export function sortProfilesBySerial<
+  T extends { serial_number?: number | null; name?: string | null; id?: string | null },
+>(rows: readonly T[], dir: SortDirection = "desc"): T[] {
+  const sign = dir === "asc" ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const sa = profileSerialNumber(a);
+    const sb = profileSerialNumber(b);
+    if (sa === null && sb === null) {
+      const nc = serialNameCollator.compare(a.name ?? "", b.name ?? "");
+      if (nc !== 0) return nc;
+      return serialNameCollator.compare(a.id ?? "", b.id ?? "");
+    }
+    if (sa === null) return 1;
+    if (sb === null) return -1;
+    if (sa !== sb) return (sa - sb) * sign;
+    const nc = serialNameCollator.compare(a.name ?? "", b.name ?? "");
+    if (nc !== 0) return nc;
+    return serialNameCollator.compare(a.id ?? "", b.id ?? "");
+  });
+}
+
 export function adminCloudScope(shell: Shell | null) {
   const user = shell?.admin_gate_user;
   if (shell?.edition !== "admin" || !shell.admin_gate_unlocked || !user?.username ||
