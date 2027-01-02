@@ -1030,13 +1030,14 @@ export function classifyNetAnomaly({
         || repCodeNum === 4
         || repCodeNum === 5
         || repCodeNum === 8
+        || (isIpv6Target && repCodeNum === 1 && cleanReason && cleanReason.includes('upstream_socks_rejected'))
         || (cleanReason && (
             cleanReason.includes('enetunreach')
             || cleanReason.includes('ehostunreach')
             || cleanReason.includes('network_unreachable')
             || cleanReason.includes('host_unreachable')
             || cleanReason.includes('ipv6_unreachable')
-            || (isIpv6Literal && (cleanReason.includes('connection_refused') || cleanReason.includes('econnrefused')))
+            || (isIpv6Literal && (cleanReason.includes('connection_refused') || cleanReason.includes('econnrefused') || cleanReason === 'reset'))
         ))
     );
     const expectedIpv6Probe = Boolean(!proxyIsIpv6Capable && isIpv6Target && isUnreachableIpv6Rep);

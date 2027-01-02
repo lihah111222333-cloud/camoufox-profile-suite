@@ -6994,6 +6994,7 @@ async function buildCamoufoxLaunchBundle({
     geoLocale,
     headless: requestedMode = false,
     homepageUrl = null,
+    startupPage = 1,
     profileTmpDir = null,
     display = null,
     cloudMode = CLOUD_MODE,
@@ -7213,7 +7214,7 @@ async function buildCamoufoxLaunchBundle({
             'privacy.clearOnShutdown_v2.browsingHistoryAndDownloads': false,
             'privacy.clearOnShutdown_v2.cookiesAndStorage': false,
             // Avoid dual-restore race with Studio's deduplicated/filtered session-tabs.json restoration
-            'browser.startup.page': 1,
+            'browser.startup.page': startupPage === 0 ? 0 : 1,
             ...(homepageUrl ? { 'browser.startup.homepage': homepageUrl } : {}),
             'browser.link.open_newwindow': 3,
             'browser.link.open_newwindow.restriction': 0,
@@ -8215,7 +8216,7 @@ try {
  * the virtual URL. Because Gecko FPP exempts `file://` documents from `CanvasRandomization`, this
  * closes the `file://` self-audit blind spot without opening loopback ports or leaving route hooks.
  */
-async function runTopLevelWebCanvasProbeOnTab(page, { timeoutMs = 2500 } = {}) {
+async function runTopLevelWebCanvasProbeOnTab(page, { timeoutMs = 2500, maxAttempts = 2 } = {}) {
     if (!page || typeof page.route !== 'function' || typeof page.goto !== 'function' || typeof page.evaluate !== 'function') {
         return null;
     }
@@ -8227,29 +8228,78 @@ async function runTopLevelWebCanvasProbeOnTab(page, { timeoutMs = 2500 } = {}) {
             body: probeHtml
         });
     };
+    const attempts = Math.max(1, Math.min(3, Number(maxAttempts) || 1));
     await page.route(SELF_AUDIT_WEB_CANVAS_PROBE_URL, handler);
     try {
-        await page.goto(SELF_AUDIT_WEB_CANVAS_PROBE_URL, {
-            waitUntil: 'domcontentloaded',
-            timeout: timeoutMs
-        });
-        const raw = await page.evaluate(() => document.getElementById('p')?.dataset?.res || '');
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed.hash !== 'string' || !/^[0-9a-f]{16}$/i.test(parsed.hash)) {
-            return null;
+        for (let attempt = 0; attempt < attempts; attempt += 1) {
+            try {
+                await page.goto(SELF_AUDIT_WEB_CANVAS_PROBE_URL, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: timeoutMs
+                });
+                const raw = await page.evaluate(() => document.getElementById('p')?.dataset?.res || '');
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed.hash !== 'string' || !/^[0-9a-f]{16}$/i.test(parsed.hash)) {
+                    return null;
+                }
+                return {
+                    hash: parsed.hash.toLowerCase(),
+                    sameTwoReads: Boolean(parsed.sameTwoReads),
+                    bgNonZero: Number.isFinite(Number(parsed.bgNonZero)) ? Number(parsed.bgNonZero) : 0,
+                    pxSum: Number.isFinite(Number(parsed.pxSum)) ? Number(parsed.pxSum) : 0
+                };
+            } catch (err) {
+                const msg = String(err?.message || err || '');
+                const isTransientNavRace = /interrupted|NS_BINDING_ABORTED|frame was detached/i.test(msg);
+                if (attempt + 1 < attempts && isTransientNavRace) {
+                    await new Promise((r) => setTimeout(r, 120));
+                    continue;
+                }
+                return null;
+            }
         }
-        return {
-            hash: parsed.hash.toLowerCase(),
-            sameTwoReads: Boolean(parsed.sameTwoReads),
-            bgNonZero: Number.isFinite(Number(parsed.bgNonZero)) ? Number(parsed.bgNonZero) : 0,
-            pxSum: Number.isFinite(Number(parsed.pxSum)) ? Number(parsed.pxSum) : 0
-        };
-    } catch {
         return null;
     } finally {
         await page.unroute(SELF_AUDIT_WEB_CANVAS_PROBE_URL, handler).catch(() => {});
     }
+}
+
+async function navigateStartTabWithWebCanvasProbe(startTab, {
+    startPageUrl,
+    browserKind = 'camoufox',
+    runProbe = runTopLevelWebCanvasProbeOnTab
+} = {}) {
+    if (!startTab || !startPageUrl) {
+        return { startNavUrl: startPageUrl || '', webCanvasProbe: null };
+    }
+    const curStartTabUrl = (() => {
+        try { return String(startTab.url?.() || '').trim(); } catch { return ''; }
+    })();
+    const alreadyHasWebCanvas = curStartTabUrl.startsWith(`${startPageUrl}#`)
+        && curStartTabUrl.includes('webCanvas=');
+    if (alreadyHasWebCanvas) {
+        return { startNavUrl: curStartTabUrl, webCanvasProbe: null };
+    }
+    let startNavUrl = startPageUrl;
+    let webCanvasProbe = null;
+    if (browserKind === 'camoufox') {
+        webCanvasProbe = await runProbe(startTab).catch(() => null);
+        if (webCanvasProbe && typeof webCanvasProbe.hash === 'string') {
+            startNavUrl = `${startPageUrl}#webCanvas=${encodeURIComponent(JSON.stringify(webCanvasProbe))}`;
+        } else {
+            console.warn('[Camoufox Studio] Web-origin CanvasRandomization self-audit probe returned empty; falling back to start.html without #webCanvas.');
+        }
+    }
+    const afterProbeUrl = (() => {
+        try { return String(startTab.url?.() || '').trim(); } catch { return ''; }
+    })();
+    if (afterProbeUrl !== startNavUrl) {
+        await startTab.goto(startNavUrl, { waitUntil: 'domcontentloaded' }).catch((err) => {
+            console.warn(`[Camoufox Studio] start.html navigation error: ${err?.message || err}`);
+        });
+    }
+    return { startNavUrl, webCanvasProbe };
 }
 
 function sanitizeSelfAuditFpSummary(rawSummary) {
@@ -11525,10 +11575,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             if (existing && existing.closed) {
                 pinnedRelays.delete(profile.id);
             }
+            const pinnedIpv4Only = normalizedNetCfg.egress === 'v4'
+                || (normalizedNetCfg.egress === 'prefer_v4' && net.isIP(String(px?.host || '').trim()) === 4);
             const created = await startLocalProxyRelay(px, {
                 blockUdp: shouldBlockUdp,
                 udpMode: normalizedNetCfg.udp_mode,
                 tcp2udpFallback: normalizedNetCfg.tcp2udp_enable,
+                ipv4Only: pinnedIpv4Only,
                 protectedPorts: studioLocalProtectedPorts,
                 allowLoopbackCallbacks: allowLocalLoopbackCallbacks,
                 onAnomaly: forwardProfileNetAnomaly
@@ -11597,6 +11650,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             languages: geoLocale.languages
         })
         : Promise.resolve({ executable: browser.executable, appPath: null, icnsPath: null, bundleId: null, appleLanguagesIsolated: false });
+    const useBlankStartupForCanvasProbe = Boolean(
+        browser.kind === 'camoufox'
+        && options.preferNativeOpen !== true
+        && isPackageEntryResolvable('playwright-core', import.meta)
+    );
     const warmBundleTask = browser.kind === 'camoufox'
         ? buildCamoufoxLaunchBundle({
             profile,
@@ -11609,6 +11667,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             geoLocale,
             headless: false,
             homepageUrl: anticipatedStartPageUrl,
+            startupPage: useBlankStartupForCanvasProbe ? 0 : 1,
             profileTmpDir,
             display: options.display,
             cloudMode: effectiveCloudMode,
@@ -11738,6 +11797,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             geoLocale,
             headless: false,
             homepageUrl: anticipatedStartPageUrl,
+            startupPage: useBlankStartupForCanvasProbe ? 0 : 1,
             profileTmpDir,
             display: options.display,
             cloudMode: effectiveCloudMode,
@@ -12578,21 +12638,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     }
                 }
 
-                const curStartTabUrl = (() => {
-                    try { return String(startTab.url() || '').trim(); } catch { return ''; }
-                })();
-                if (curStartTabUrl !== startPageUrl) {
-                    let startNavUrl = startPageUrl;
-                    if (browser.kind === 'camoufox') {
-                        const webCanvasProbe = await runTopLevelWebCanvasProbeOnTab(startTab).catch(() => null);
-                        if (webCanvasProbe && typeof webCanvasProbe.hash === 'string') {
-                            startNavUrl = `${startPageUrl}#webCanvas=${encodeURIComponent(JSON.stringify(webCanvasProbe))}`;
-                        }
-                    }
-                    await startTab.goto(startNavUrl, { waitUntil: 'domcontentloaded' }).catch((err) => {
-                        console.warn(`[Camoufox Studio] start.html navigation error: ${err?.message || err}`);
-                    });
-                }
+                await navigateStartTabWithWebCanvasProbe(startTab, {
+                    startPageUrl,
+                    browserKind: browser.kind
+                });
 
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
@@ -30127,6 +30176,7 @@ export const __serverTestHooks = {
     normalizeVoiceNameKey,
     buildWebCanvasProbeHtml,
     runTopLevelWebCanvasProbeOnTab,
+    navigateStartTabWithWebCanvasProbe,
     SELF_AUDIT_WEB_CANVAS_PROBE_URL,
     getHostAppleSiliconInfo,
     getHostAppleSiliconGeneration,

@@ -2465,6 +2465,32 @@ export function buildSyntheticLocalhostDnsReply(wire, parsed) {
     return Buffer.concat([hdr, questionBuf, ans]);
 }
 
+/**
+ * Synthesizes an RFC 4074 NODATA (NOERROR, ANCOUNT=0) response for non-localhost AAAA queries
+ * when the profile runs on an IPv4-only proxy exit (`ipv4Only=true`), preventing `libnetd_dot`
+ * from resolving IPv6-only probe domains (e.g. `brunhild.challenges.cloudflare.com`) to IPv6
+ * literals that IPv4-only upstream SOCKS5 proxies forcibly reset.
+ */
+export function buildSyntheticIpv4OnlyAaaaNoDataReply(wire, parsed) {
+    if (!Buffer.isBuffer(wire) || wire.length < 12 || !parsed) return null;
+    if (parsed.qclass !== 1 || parsed.qtype !== 28) return null; // Only IN AAAA
+    const qname = String(parsed.qname || '').toLowerCase().replace(/\.+$/, '');
+    if (!qname || qname === 'localhost' || qname.endsWith('.localhost')) return null;
+
+    const qNameEnd = skipDnsName(wire, 12);
+    if (qNameEnd < 0 || qNameEnd + 4 > wire.length) return null;
+    const questionBuf = wire.subarray(12, qNameEnd + 4);
+
+    const hdr = Buffer.alloc(12);
+    hdr.writeUInt16BE(parsed.txid & 0xffff, 0);
+    hdr.writeUInt16BE(0x8180, 2); // QR=1, RD=1, RA=1, RCODE=0 (NOERROR)
+    hdr.writeUInt16BE(1, 4);      // QDCOUNT=1
+    hdr.writeUInt16BE(0, 6);      // ANCOUNT=0 (NODATA)
+    hdr.writeUInt16BE(0, 8);
+    hdr.writeUInt16BE(0, 10);
+    return Buffer.concat([hdr, questionBuf]);
+}
+
 function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, customCaPem, onAuxiliaryPort = null }) {
     let closed = false;
     let h2Session = null;
@@ -2977,6 +3003,7 @@ export async function startPersistentProxyEncryptedDnsStack({
     endpoints,
     proxy,
     resolvedProxyHost,
+    ipv4Only = false,
     requireUpfrontProbe = false,
     queryTimeoutMs = PERSISTENT_DOH_QUERY_TIMEOUT_MS,
     hedgeDelayMs = PERSISTENT_DOH_HEDGE_DELAY_MS,
@@ -3348,6 +3375,12 @@ export async function startPersistentProxyEncryptedDnsStack({
         if (localhostReply) {
             return localhostReply;
         }
+        if (ipv4Only) {
+            const aaaaNoDataReply = buildSyntheticIpv4OnlyAaaaNoDataReply(wire, parsed);
+            if (aaaaNoDataReply) {
+                return aaaaNoDataReply;
+            }
+        }
         const now = Date.now();
         const cached = cache.get(parsed.key);
         let staleFallbackEntry = null;
@@ -3654,6 +3687,7 @@ async function startProxyTunnelledNodeDnsFallback({
     endpoints,
     proxy,
     resolvedProxyHost,
+    ipv4Only = false,
     cacheFilePath = null
 }) {
     const stack = await startPersistentProxyEncryptedDnsStack({
@@ -3663,6 +3697,7 @@ async function startProxyTunnelledNodeDnsFallback({
         endpoints,
         proxy,
         resolvedProxyHost,
+        ipv4Only,
         cacheFilePath,
         requireUpfrontProbe: true
     });
@@ -3702,6 +3737,7 @@ async function startPrivateEncryptedDnsStack({
     proxy,
     resolvedProxyHost,
     cfg,
+    ipv4Only = false,
     disableNodeDnsFallback = false,
     disableDiskDnsCache = false,
     useNexusDoh = false,
@@ -3738,6 +3774,7 @@ async function startPrivateEncryptedDnsStack({
             endpoints,
             proxy,
             resolvedProxyHost,
+            ipv4Only,
             cacheFilePath
         });
     }
@@ -3751,6 +3788,7 @@ async function startPrivateEncryptedDnsStack({
             endpoints,
             proxy,
             resolvedProxyHost,
+            ipv4Only,
             cacheFilePath,
             requireUpfrontProbe: !hasDohBin,
             onUpstreamFailure,
@@ -3767,6 +3805,7 @@ async function startPrivateEncryptedDnsStack({
                 endpoints,
                 proxy,
                 resolvedProxyHost,
+                ipv4Only,
                 cacheFilePath
             });
         }
@@ -4096,6 +4135,15 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         && normalizedProxyKind === 'socks5'
     );
 
+    // Firefox profiles enforce network.dns.disableIPv6=true; avoid wasted serial AAAA lookups
+    // in libnetd_dot and IPv6 CONNECT resets on IPv4-only upstreams when egress resolves to 'v4'.
+    const effectiveNetdEgress = (
+        cfg.egress === 'prefer_v4'
+        && net.isIP(resolvedProxyHost) === 4
+        && !rawNetConfig?.forceDualStackDns
+    ) ? 'v4' : cfg.egress;
+    const enforceIpv4Only = effectiveNetdEgress === 'v4';
+
     // 1. Start our own xfrpc-ios `nexus-doh` private encrypted DNS engine (tunnelled via profile proxy).
     // Fail-closed: when dns_disguise !== 'remote-proxy' on a SOCKS5 native-netd profile, we allow fallback ONLY
     // to a proxy-tunnelled (127.0.0.1:<tunnelPort>) Node DoH/DoT bridge, NEVER to direct WAN DoT or
@@ -4110,6 +4158,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 proxy,
                 resolvedProxyHost,
                 cfg,
+                ipv4Only: enforceIpv4Only,
                 disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback),
                 disableDiskDnsCache: Boolean(_internalOpts?.disableDiskDnsCache),
                 useNexusDoh: Boolean(_internalOpts?.useNexusDoh),
@@ -4182,6 +4231,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     blockUdp,
                     udpMode: cfg.udp_mode,
                     tcp2udpFallback: cfg.tcp2udp_enable,
+                    ipv4Only: enforceIpv4Only,
                     blockPrivateTargets,
                     protectedPorts: initialProtectedPorts,
                     allowedLoopbackPorts,
@@ -4234,14 +4284,6 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 && cfg.dns_disguise !== 'remote-proxy'
                 && effectiveKind === 'socks5'
             );
-
-            // Firefox profiles enforce network.dns.disableIPv6=true; avoid wasted serial AAAA lookups
-            // in libnetd_dot when running over an IPv4 proxy with legacy 'prefer_v4' defaults.
-            const effectiveNetdEgress = (
-                cfg.egress === 'prefer_v4'
-                && net.isIP(resolvedProxyHost) === 4
-                && !rawNetConfig?.forceDualStackDns
-            ) ? 'v4' : cfg.egress;
 
             const instanceTag = `${process.pid}-${++netdIniInstanceSeq}`;
             const iniPath = path.join(profRunDir, `netd-${instanceTag}.ini`);
@@ -4773,6 +4815,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         blockUdp,
         udpMode: cfg.udp_mode,
         tcp2udpFallback: cfg.tcp2udp_enable,
+        ipv4Only: enforceIpv4Only,
         blockPrivateTargets,
         protectedPorts: initialProtectedPorts,
         allowedLoopbackPorts,

@@ -66,6 +66,7 @@ export const {
     normalizeIpLookupKey,
     extractDnsAnswerIps,
     buildSyntheticLocalhostDnsReply,
+    buildSyntheticIpv4OnlyAaaaNoDataReply,
     startPersistentProxyEncryptedDnsStack,
     createNetdStderrTracker,
     startProfileNetworkEngine

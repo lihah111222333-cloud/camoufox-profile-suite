@@ -1003,7 +1003,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         const n = Number(val);
         return Number.isFinite(n) && n > 0 ? Math.max(minMs, Math.min(maxMs, Math.trunc(n))) : fallback;
       };
-      const mediaProbeTimeoutMs = clampBudgetMs(__expected.mediaProbeTimeoutMs, 3500, 100, 8000);
+      const mediaProbeTimeoutMs = clampBudgetMs(__expected.mediaProbeTimeoutMs, 6000, 100, 10000);
       const permProbeTimeoutMs = clampBudgetMs(__expected.permProbeTimeoutMs, 1500, 100, 5000);
       const webrtcStunTimeoutMs = clampBudgetMs(__expected.webrtcStunTimeoutMs, 1200, 200, 3000);
       const awaitBounded = (promiseOrFn, timeoutMs, fallbackVal) => {

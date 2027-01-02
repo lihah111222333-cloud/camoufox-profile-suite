@@ -1279,6 +1279,11 @@ function inferRelayFailureReason(err) {
     return 'upstream_connect_failed';
 }
 
+function isLoopbackIpv6Host(host) {
+    const clean = String(host || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+    return clean === '::1' || clean === '0:0:0:0:0:0:0:1';
+}
+
 async function handleSocks5Client(clientSocket, upstream, {
     activeSockets,
     activeClosers,
@@ -1286,6 +1291,7 @@ async function handleSocks5Client(clientSocket, upstream, {
     blockUdp = false,
     udpMode = 'socks5-udp',
     tcp2udpFallback = true,
+    ipv4Only = false,
     udpCapabilityBox = null,
     targetPolicy = {},
     reportAnomaly = null,
@@ -1368,6 +1374,25 @@ async function handleSocks5Client(clientSocket, upstream, {
                 cleanup();
                 return;
             }
+            if (ipv4Only && (target.atyp === 0x04 || net.isIP(String(target.host || '').trim()) === 6) && !isLoopbackIpv6Host(target.host)) {
+                // Fail fast with RFC 1928 REP=0x08 (address_type_not_supported) on IPv4-only proxies
+                // instead of forwarding IPv6 literals to an IPv4-only upstream SOCKS5 that resets the socket.
+                await settleDroppedUpstream(upstreamPromise);
+                emitSocksAnomaly({
+                    stage: 'upstream_connect',
+                    reason: 'ipv6_unreachable',
+                    targetHost: target.host,
+                    targetPort: target.port,
+                    repCode: 8,
+                    error: 'IPv6 target blocked on IPv4-only proxy'
+                });
+                try {
+                    clientSocket.write(buildSocks5Reply(0x08));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
             if (policyCheck.directLocalLoopback) {
                 // Local OAuth/app loopback callback: connect directly to this machine's loopback port
                 // instead of forwarding localhost to the remote upstream proxy!
@@ -1444,6 +1469,15 @@ async function handleSocks5Client(clientSocket, upstream, {
                     cleanup();
                     return;
                 }
+                if (ipv4Only && (target.atyp === 0x04 || net.isIP(String(target.host || '').trim()) === 6) && !isLoopbackIpv6Host(target.host)) {
+                    await settleDroppedUpstream(upstreamPromise);
+                    try {
+                        clientSocket.write(buildSocks5Reply(0x08));
+                        clientSocket.end();
+                    } catch { /* ignore */ }
+                    cleanup();
+                    return;
+                }
             } else if (udpCapabilityBox?.muxUdpRejected) {
                 await settleDroppedUpstream(upstreamPromise);
                 try {
@@ -1505,6 +1539,7 @@ async function handleSocks5Client(clientSocket, upstream, {
             if (failoverInfo && Array.isArray(failoverInfo.candidates)) {
                 for (const alt of failoverInfo.candidates) {
                     if (!alt || !alt.host) continue;
+                    if (ipv4Only && net.isIP(String(alt.host).trim()) === 6) continue;
                     const altPort = Number(alt.port || target.port);
                     const altPolicy = evaluateRelayTargetPolicy(alt.host, altPort, targetPolicy);
                     // Failover targets must strictly pass the transport firewall and NEVER redirect to local loopback.
@@ -2548,6 +2583,7 @@ export async function startLocalProxyRelay(proxy, {
     blockUdp = false,
     udpMode = null,
     tcp2udpFallback = true,
+    ipv4Only = false,
     blockPrivateTargets = true,
     protectedPorts = null,
     allowedLoopbackPorts = null,
@@ -2628,6 +2664,7 @@ export async function startLocalProxyRelay(proxy, {
                 blockUdp: connUdpMode === 'block-udp',
                 udpMode: connUdpMode,
                 tcp2udpFallback: tcp2udpFallback !== false,
+                ipv4Only: Boolean(ipv4Only),
                 udpCapabilityBox: connUdpCapabilityBox,
                 targetPolicy,
                 reportAnomaly,

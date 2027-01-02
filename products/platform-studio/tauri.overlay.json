@@ -1,7 +1,7 @@
 {
   "$schema": "../../fingerprint/desktop/node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Camoufox Studio",
-  "version": "1.1.107",
+  "version": "1.1.108",
   "identifier": "dev.camoufox.studio",
   "build": {
     "frontendDist": "../dist-profiles/platform-studio",
