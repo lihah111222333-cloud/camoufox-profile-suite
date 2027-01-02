@@ -487,6 +487,59 @@
       color: #93c5fd;
       font-size: 13px;
     }
+    .ord-entry-card {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid rgba(148,163,184,.18);
+      background: rgba(15,23,42,.42);
+      max-width: 390px;
+    }
+    .ord-entry-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .cred-modal-wide {
+      min-width: min(560px, 84vw);
+    }
+    .cred-modal-toolbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(148,163,184,.18);
+      background: rgba(15,23,42,.48);
+    }
+    .cred-modal-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 58vh;
+      overflow-y: auto;
+      padding-right: 2px;
+      margin-bottom: 10px;
+    }
+    .cred-modal-card {
+      border: 1px solid rgba(148,163,184,.24);
+      background: rgba(13,18,27,.72);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .cred-modal-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
     .code-box {
       background: #0d121b;
       border: 1px solid var(--border);
@@ -2974,10 +3027,30 @@
       }
 
       const ORDINARY_REVEAL_SLOTS = {
-        pw: { fields: ['password'], btnLabel: '查看密码', label: '密码' },
-        totp_code: { fields: ['totp_code'], btnLabel: '动态码', label: '2FA动态码' },
-        totp_seed: { fields: ['totp_secret', 'otpauth_uri'], btnLabel: '查看种子', label: '2FA种子' }
+        pw: { fields: ['password'], btnLabel: '查看密码', copyLabel: '复制', label: '密码' },
+        totp_code: { fields: ['totp_code'], btnLabel: '动态码', copyLabel: '复制', label: '2FA动态码' },
+        totp_seed: { fields: ['totp_secret', 'otpauth_uri'], btnLabel: '查看种子', copyLabel: '复制种子', label: '2FA种子' },
+        rt: { fields: ['rt'], btnLabel: '查看 VT', copyLabel: '复制 VT', label: 'VT / RT' }
       };
+
+      function resolveOrdinaryRevealCallArgs(entryIdOrSlot, maybeSlot, maybeOpts) {
+        if (
+          typeof maybeSlot === 'string'
+          && Object.prototype.hasOwnProperty.call(ORDINARY_REVEAL_SLOTS, maybeSlot)
+        ) {
+          return {
+            entryId: String(entryIdOrSlot || 'primary').trim() || 'primary',
+            slot: maybeSlot,
+            opts: (maybeOpts && typeof maybeOpts === 'object') ? maybeOpts : {}
+          };
+        }
+        const opts = (maybeSlot && typeof maybeSlot === 'object') ? maybeSlot : {};
+        return {
+          entryId: String(opts.entryId || 'primary').trim() || 'primary',
+          slot: String(entryIdOrSlot || ''),
+          opts
+        };
+      }
 
       function escapeAttrSelectorValue(raw) {
         const s = String(raw ?? '');
@@ -3011,17 +3084,19 @@
           for (const entry of ordinaryRevealedSecrets.values()) {
             if (!entry || entry.slot !== 'totp_code' || !entry.value || entry.loading || entry.expired) continue;
             const left = Math.ceil((entry.expiresAt - now) / 1000);
+            const targetEntryId = String(entry.entryId || 'primary') || 'primary';
             if (left <= 0) {
               if (!entry.autoRefreshed) {
                 entry.autoRefreshed = true;
-                autoRefreshTargets.push(entry.profileId);
+                autoRefreshTargets.push({ profileId: entry.profileId, entryId: targetEntryId });
               } else {
                 entry.expired = true;
                 needsRender = true;
               }
             } else {
               anyActive = true;
-              const badge = document.querySelector(`[data-ordinary-totp-countdown="${escapeAttrSelectorValue(entry.profileId)}"]`);
+              const countdownKey = `${entry.profileId}::${targetEntryId}`;
+              const badge = document.querySelector(`[data-ordinary-totp-countdown="${escapeAttrSelectorValue(countdownKey)}"]`);
               if (badge) {
                 badge.textContent = `${left}s`;
                 badge.className = left <= 5 ? 'pill danger' : 'pill warn';
@@ -3031,8 +3106,8 @@
           if (needsRender) {
             renderProfiles();
           }
-          for (const pid of autoRefreshTargets) {
-            void revealOrdinaryCredential(pid, 'totp_code', { isAutoRefresh: true });
+          for (const target of autoRefreshTargets) {
+            void revealOrdinaryCredential(target.profileId, target.entryId, 'totp_code', { isAutoRefresh: true });
           }
           if (!anyActive && autoRefreshTargets.length === 0) {
             syncOrdinaryTotpTicker();
@@ -3040,28 +3115,31 @@
         }, 1000);
       }
 
-      async function revealOrdinaryCredential(profileId, slot, { isAutoRefresh = false } = {}) {
+      async function revealOrdinaryCredential(profileId, entryIdOrSlot, maybeSlot, maybeOpts) {
+        const { entryId, slot, opts } = resolveOrdinaryRevealCallArgs(entryIdOrSlot, maybeSlot, maybeOpts);
+        const isAutoRefresh = Boolean(opts.isAutoRefresh);
         const cfg = ORDINARY_REVEAL_SLOTS[slot];
         if (!profileId || !cfg) return;
-        const key = ordinarySecretKey(profileId, slot);
+        const key = ordinarySecretKey(profileId, entryId, slot);
         const existing = ordinaryRevealedSecrets.get(key);
         if (existing?.loading) return;
         ordinaryRevealedSecrets.set(key, {
           profileId,
+          entryId,
           slot,
           loading: true,
           value: existing?.value || '',
           uri: existing?.uri || '',
           expiresAt: 0,
           expired: false,
-          autoRefreshed: Boolean(isAutoRefresh),
+          autoRefreshed: isAutoRefresh,
           error: ''
         });
         renderProfiles();
         try {
           const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/reveal`, {
             method: 'POST',
-            body: { fields: cfg.fields }
+            body: { fields: cfg.fields, entryId }
           });
           const f = (res && typeof res.fields === 'object' && res.fields) ? res.fields : (res || {});
           let value = '';
@@ -3069,6 +3147,8 @@
           let expiresAt = 0;
           if (slot === 'pw') {
             value = String(f.password ?? '');
+          } else if (slot === 'rt') {
+            value = String(f.rt ?? f.refresh_token ?? f.vt ?? '');
           } else if (slot === 'totp_code') {
             value = String(f.totp_code ?? f.totpCode ?? '');
             const secRaw = Number(res?.totpSecondsRemaining ?? f.totpSecondsRemaining ?? res?.secondsRemaining);
@@ -3081,29 +3161,31 @@
             uri = String(f.otpauth_uri ?? f.otpauthUri ?? '');
           }
           if (!value && !uri) {
-            throw new Error(`该环境未保存${cfg.label}`);
+            throw new Error(`该账号条目未保存${cfg.label}`);
           }
           ordinaryRevealedSecrets.set(key, {
             profileId,
+            entryId,
             slot,
             loading: false,
             value,
             uri,
             expiresAt,
             expired: false,
-            autoRefreshed: Boolean(isAutoRefresh),
+            autoRefreshed: isAutoRefresh,
             error: ''
           });
         } catch (e) {
           ordinaryRevealedSecrets.set(key, {
             profileId,
+            entryId,
             slot,
             loading: false,
             value: '',
             uri: '',
             expiresAt: 0,
             expired: false,
-            autoRefreshed: Boolean(isAutoRefresh),
+            autoRefreshed: isAutoRefresh,
             error: e.message || `读取${cfg.label}失败`
           });
           showAlert(e.message || `读取${cfg.label}失败`);
@@ -3113,15 +3195,41 @@
         }
       }
 
-      function hideOrdinaryCredential(profileId, slot) {
+      function hideOrdinaryCredential(profileId, entryIdOrSlot, maybeSlot) {
+        const { entryId, slot } = resolveOrdinaryRevealCallArgs(entryIdOrSlot, maybeSlot);
         if (!profileId || !slot) return;
-        ordinaryRevealedSecrets.delete(ordinarySecretKey(profileId, slot));
+        ordinaryRevealedSecrets.delete(ordinarySecretKey(profileId, entryId, slot));
         syncOrdinaryTotpTicker();
         renderProfiles();
       }
 
-      async function copyOrdinaryCredential(profileId, slot, part = 'value', triggerBtn = null) {
-        const entry = ordinaryRevealedSecrets.get(ordinarySecretKey(profileId, slot));
+      async function copyOrdinaryCredential(profileId, entryIdOrSlot, slotOrPart = 'value', maybePartOrBtn = null, maybeBtn = null) {
+        let entryId = 'primary';
+        let slot = '';
+        let part = 'value';
+        let triggerBtn = null;
+        if (
+          typeof slotOrPart === 'string'
+          && Object.prototype.hasOwnProperty.call(ORDINARY_REVEAL_SLOTS, slotOrPart)
+        ) {
+          entryId = String(entryIdOrSlot || 'primary').trim() || 'primary';
+          slot = slotOrPart;
+          if (typeof maybePartOrBtn === 'string') {
+            part = maybePartOrBtn || 'value';
+            triggerBtn = maybeBtn;
+          } else {
+            triggerBtn = maybePartOrBtn;
+          }
+        } else {
+          slot = String(entryIdOrSlot || '');
+          if (typeof slotOrPart === 'string') {
+            part = slotOrPart || 'value';
+            triggerBtn = maybePartOrBtn;
+          } else {
+            triggerBtn = slotOrPart;
+          }
+        }
+        const entry = ordinaryRevealedSecrets.get(ordinarySecretKey(profileId, entryId, slot));
         if (!entry) return;
         const text = part === 'uri' ? entry.uri : entry.value;
         if (!text) return;
@@ -3719,6 +3827,60 @@
         ]);
       }
 
+      function resolveOrdinaryAccountEntries(p) {
+        if (!p || typeof p !== 'object') return [];
+        const usedIds = new Set();
+        const allocId = (rawId, idx) => {
+          const base = String(rawId || (idx === 0 ? 'primary' : `acct-${idx + 1}`)).trim() || `acct-${idx + 1}`;
+          let candidate = base;
+          let n = 2;
+          while (usedIds.has(candidate)) {
+            candidate = `${base}-${n}`;
+            n += 1;
+          }
+          usedIds.add(candidate);
+          return candidate;
+        };
+        if (Array.isArray(p.account_entries) && p.account_entries.length > 0) {
+          const normalized = [];
+          for (let i = 0; i < p.account_entries.length; i += 1) {
+            const e = p.account_entries[i];
+            if (!e || typeof e !== 'object') continue;
+            const platform = String(e.platform || '').trim();
+            const email = String(e.email || '').trim();
+            const hasPassword = Boolean(e.has_password || (e.password && String(e.password).trim()));
+            const hasTotp = Boolean(e.has_totp || (e.totp && String(e.totp).trim()));
+            const hasRt = Boolean(e.has_rt || (e.rt && String(e.rt).trim()));
+            if (!email && !hasPassword && !hasTotp && !hasRt) continue;
+            const id = allocId(e.id || (i === 0 ? 'acct-1' : `acct-${i + 1}`), normalized.length);
+            normalized.push({
+              id,
+              platform,
+              email,
+              has_password: hasPassword,
+              has_totp: hasTotp,
+              has_rt: hasRt
+            });
+          }
+          if (normalized.length > 0) return normalized;
+        }
+        const email = String(p.account_email || '').trim();
+        const hasPassword = Boolean(p.has_password || (p.account_password && String(p.account_password).trim()));
+        const hasTotp = Boolean(p.has_totp || (p.account_totp && String(p.account_totp).trim()));
+        const hasRt = Boolean(p.has_rt || (p.account_rt && String(p.account_rt).trim()));
+        if (email || hasPassword || hasTotp || hasRt) {
+          return [{
+            id: 'primary',
+            platform: '',
+            email,
+            has_password: hasPassword,
+            has_totp: hasTotp,
+            has_rt: hasRt
+          }];
+        }
+        return [];
+      }
+
       function matchesOrdinaryProfileSearch(p, tokens) {
         if (!tokens || tokens.length === 0) return true;
         if (!p || typeof p !== 'object') return false;
@@ -3729,11 +3891,16 @@
         const chkMap = (typeof proxyChecks !== 'undefined' && proxyChecks) ? proxyChecks : null;
         const chk = (chkMap && p.id) ? chkMap.get(p.id) : null;
         const tags = Array.isArray(p.tags) ? p.tags.join(' ') : '';
+        const entries = resolveOrdinaryAccountEntries(p);
+        const entryPlatforms = entries.map((e) => e.platform).filter(Boolean).join(' ');
+        const entryEmails = entries.map((e) => e.email).filter(Boolean).join(' ');
         return matchesEnvSearchTokens(tokens, [
           p.name,
           serial,
           serial ? `#${serial}` : '',
           p.account_email,
+          entryPlatforms,
+          entryEmails,
           p.project_name,
           p.notes,
           p.id,
@@ -4031,110 +4198,213 @@
         });
       }
 
-      function ordinarySecretKey(profileId, slot) {
-        return `${String(profileId || '')}::${String(slot || '')}`;
+      function ordinarySecretKey(profileId, entryIdOrSlot, maybeSlot) {
+        const pid = String(profileId || '');
+        if (maybeSlot !== undefined) {
+          const eid = String(entryIdOrSlot || 'primary').trim() || 'primary';
+          return `${pid}::${eid}::${String(maybeSlot || '')}`;
+        }
+        return `${pid}::primary::${String(entryIdOrSlot || '')}`;
+      }
+
+      function renderOrdinaryPlatformPill(platform, fallbackLabel = '') {
+        const raw = String(platform || '').trim();
+        const label = raw || fallbackLabel;
+        if (!label) return '';
+        const low = raw.toLowerCase();
+        let style = 'background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.32);color:#cbd5e1;';
+        if (low.includes('google') || low.includes('gmail') || low.includes('gemini')) {
+          style = 'background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.38);color:#93c5fd;';
+        } else if (low.includes('claude') || low.includes('anthropic')) {
+          style = 'background:rgba(245,158,11,.16);border-color:rgba(245,158,11,.38);color:#fcd34d;';
+        } else if (low.includes('gpt') || low.includes('openai') || low.includes('chatgpt')) {
+          style = 'background:rgba(16,185,129,.16);border-color:rgba(16,185,129,.38);color:#6ee7b7;';
+        } else if (raw) {
+          style = 'background:rgba(168,85,247,.16);border-color:rgba(168,85,247,.38);color:#d8b4fe;';
+        }
+        return `<span class="pill" style="${style}">${esc(label)}</span>`;
       }
 
       function renderOrdinaryCredentialControls(p, perms) {
         const profileId = String(p?.id || '');
         const permSet = perms instanceof Set ? perms : new Set(Array.isArray(p?.permissions) ? p.permissions : []);
-        const hasPassword = Boolean(p?.has_password || p?.account_password);
-        const hasTotp = Boolean(p?.has_totp || p?.account_totp);
         const canReveal = Boolean(state.isAdmin || permSet.has('reveal_secrets'));
         const canEditCreds = Boolean(state.isAdmin || (permSet.has('edit_profile') && permSet.has('reveal_secrets')));
         const secretsMap = (typeof ordinaryRevealedSecrets !== 'undefined' && ordinaryRevealedSecrets)
           ? ordinaryRevealedSecrets
           : null;
 
-        if (!hasPassword && !hasTotp) {
+        const entries = resolveOrdinaryAccountEntries(p);
+        const anySecret = entries.some((e) => e.has_password || e.has_totp || e.has_rt);
+        const hasMultiOrNamed = entries.length > 1 || Boolean(entries[0]?.platform);
+
+        if (!anySecret && !hasMultiOrNamed) {
           if (canEditCreds) {
-            return `<div class="vault-cred-cell"><span class="muted" style="font-size:11px;">未登记账密</span><div class="vault-cred-row"><button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}">+ 登记账密/2FA</button></div></div>`;
+            return `<div class="vault-cred-cell"><span class="muted" style="font-size:11px;">未登记账密</span><div class="vault-cred-row"><button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}">+ 登记账密/VT</button></div></div>`;
           }
           return '<span class="muted" style="font-size:12px;">暂无已存凭据</span>';
         }
 
-        const badges = [];
-        if (hasPassword) badges.push('<span class="pill">密码</span>');
-        if (hasTotp) badges.push('<span class="pill">2FA</span>');
-        if (canEditCreds) {
-          badges.push(`<button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}" style="padding:1px 7px;font-size:11px;" title="修改或清空账号密码与 2FA">编辑凭据</button>`);
-        }
+        const primaryEmail = String(p?.account_email || '').trim();
 
         if (!canReveal) {
+          if (!hasMultiOrNamed) {
+            const single = entries[0] || {
+              has_password: Boolean(p?.has_password),
+              has_totp: Boolean(p?.has_totp),
+              has_rt: Boolean(p?.has_rt)
+            };
+            const badges = [];
+            if (single.has_password) badges.push('<span class="pill">密码</span>');
+            if (single.has_totp) badges.push('<span class="pill">2FA</span>');
+            if (single.has_rt) badges.push('<span class="pill">VT</span>');
+            return `<div class="vault-cred-cell">
+              <div class="vault-cred-row">${badges.join('')}</div>
+              <div class="muted" style="font-size:11px;">当前授权未开放凭据查看</div>
+            </div>`;
+          }
+          const maskedCards = entries.map((entry, idx) => {
+            const pillHtml = renderOrdinaryPlatformPill(entry.platform, entries.length > 1 ? `#${idx + 1}` : '');
+            const showEmail = entry.email && (entries.length > 1 || entry.email !== primaryEmail);
+            const badges = [];
+            if (entry.has_password) badges.push('<span class="pill">密码</span>');
+            if (entry.has_totp) badges.push('<span class="pill">2FA</span>');
+            if (entry.has_rt) badges.push('<span class="pill">VT</span>');
+            return `<div class="ord-entry-card">
+              <div class="ord-entry-head">
+                ${pillHtml}
+                ${showEmail ? `<span class="mono" style="font-size:11.5px;color:#cbd5e1;word-break:break-all;">${esc(entry.email)}</span>` : ''}
+                ${badges.join('')}
+              </div>
+            </div>`;
+          }).join('');
           return `<div class="vault-cred-cell">
-            <div class="vault-cred-row">${badges.join('')}</div>
+            ${maskedCards}
             <div class="muted" style="font-size:11px;">当前授权未开放凭据查看</div>
           </div>`;
         }
 
-        const sections = [];
+        const renderEntryRevealRows = (entry) => {
+          const entryId = String(entry.id || 'primary') || 'primary';
+          const countdownId = `${profileId}::${entryId}`;
+          const quickButtons = [];
+          const expandedBoxes = [];
 
-        if (hasPassword) {
-          const pwEntry = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, 'pw')) : null;
-          let pwHtml = '';
-          if (pwEntry?.loading) {
-            pwHtml = '<button type="button" class="sm" disabled>读取中…</button>';
-          } else if (pwEntry?.value) {
-            pwHtml = `<div class="vault-secret-box">
-              <code class="vault-secret-val">${esc(pwEntry.value)}</code>
-              <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="pw" data-part="value">复制</button>
-              <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-slot="pw">隐藏</button>
-            </div>`;
-          } else {
-            pwHtml = `<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="pw"${pwEntry?.error ? ` title="${esc(pwEntry.error)}"` : ''}>查看密码</button>`;
+          if (entry.has_password) {
+            const pwState = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, entryId, 'pw')) : null;
+            if (pwState?.loading) {
+              quickButtons.push('<button type="button" class="sm" disabled>读取中…</button>');
+            } else if (pwState?.value) {
+              expandedBoxes.push(`<div class="vault-cred-row"><div class="vault-secret-box">
+                <span class="muted" style="font-size:11px;">密码:</span>
+                <code class="vault-secret-val">${esc(pwState.value)}</code>
+                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="pw" data-part="value">复制</button>
+                <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="pw">隐藏</button>
+              </div></div>`);
+            } else {
+              quickButtons.push(`<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="pw"${pwState?.error ? ` title="${esc(pwState.error)}"` : ''}>查看密码</button>`);
+            }
           }
-          sections.push(`<div class="vault-cred-row">${pwHtml}</div>`);
+
+          if (entry.has_totp) {
+            const codeState = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, entryId, 'totp_code')) : null;
+            if (codeState?.loading) {
+              quickButtons.push('<button type="button" class="sm" disabled>动态码…</button>');
+            } else if (codeState?.value) {
+              const left = Math.max(0, Math.ceil((codeState.expiresAt - Date.now()) / 1000));
+              const countBadge = codeState.expired || left <= 0
+                ? '<span class="pill danger">已过期</span>'
+                : `<span class="pill ${left <= 5 ? 'danger' : 'warn'}" data-ordinary-totp-countdown="${esc(countdownId)}">${esc(left)}s</span>`;
+              expandedBoxes.push(`<div class="vault-cred-row"><div class="vault-secret-box">
+                <code class="vault-secret-val vault-totp-code">${esc(codeState.value)}</code>
+                ${countBadge}
+                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_code" data-part="value">复制</button>
+                <button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_code">刷新</button>
+                <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_code">隐藏</button>
+              </div></div>`);
+            } else {
+              quickButtons.push(`<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_code"${codeState?.error ? ` title="${esc(codeState.error)}"` : ''}>动态码</button>`);
+            }
+
+            const seedState = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, entryId, 'totp_seed')) : null;
+            if (seedState?.loading) {
+              quickButtons.push('<button type="button" class="sm" disabled>种子…</button>');
+            } else if (seedState?.value || seedState?.uri) {
+              expandedBoxes.push(`<div class="vault-cred-row"><div class="vault-secret-box" style="flex-direction:column;align-items:flex-start;">
+                ${seedState.value ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
+                  <span class="muted" style="font-size:11px;">种子:</span>
+                  <code class="vault-secret-val">${esc(seedState.value)}</code>
+                  <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_seed" data-part="value">复制种子</button>
+                </div>` : ''}
+                ${seedState.uri ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
+                  <span class="muted" style="font-size:11px;">URI:</span>
+                  <code class="vault-secret-val vault-secret-rt">${esc(seedState.uri)}</code>
+                  <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_seed" data-part="uri">复制 URI</button>
+                </div>` : ''}
+                <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_seed">收起</button>
+              </div></div>`);
+            } else {
+              quickButtons.push(`<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="totp_seed"${seedState?.error ? ` title="${esc(seedState.error)}"` : ''}>查看种子</button>`);
+            }
+          }
+
+          if (entry.has_rt) {
+            const rtState = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, entryId, 'rt')) : null;
+            if (rtState?.loading) {
+              quickButtons.push('<button type="button" class="sm" disabled>VT…</button>');
+            } else if (rtState?.value) {
+              expandedBoxes.push(`<div class="vault-cred-row"><div class="vault-secret-box" style="width:100%;">
+                <code class="vault-secret-val vault-secret-rt">${esc(rtState.value)}</code>
+                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="rt" data-part="value">复制 VT</button>
+                <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="rt">隐藏</button>
+              </div></div>`);
+            } else {
+              quickButtons.push(`<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-entry-id="${esc(entryId)}" data-slot="rt"${rtState?.error ? ` title="${esc(rtState.error)}"` : ''}>查看 VT</button>`);
+            }
+          }
+
+          const rowsHtml = [];
+          if (quickButtons.length > 0) {
+            rowsHtml.push(`<div class="vault-cred-row">${quickButtons.join('')}</div>`);
+          }
+          if (expandedBoxes.length > 0) {
+            rowsHtml.push(expandedBoxes.join(''));
+          }
+          return rowsHtml.join('');
+        };
+
+        if (!hasMultiOrNamed) {
+          const single = entries[0];
+          const badges = [];
+          if (single.has_password) badges.push('<span class="pill">密码</span>');
+          if (single.has_totp) badges.push('<span class="pill">2FA</span>');
+          if (single.has_rt) badges.push('<span class="pill">VT</span>');
+          if (canEditCreds) {
+            badges.push(`<button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}" style="padding:1px 7px;font-size:11px;" title="管理多平台账号、密码、2FA 与 VT">管理多账号 / 编辑</button>`);
+          }
+          return `<div class="vault-cred-cell">
+            <div class="vault-cred-row">${badges.join('')}</div>
+            ${renderEntryRevealRows(single)}
+          </div>`;
         }
 
-        if (hasTotp) {
-          const codeEntry = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, 'totp_code')) : null;
-          let codeHtml = '';
-          if (codeEntry?.loading) {
-            codeHtml = '<button type="button" class="sm" disabled>动态码…</button>';
-          } else if (codeEntry?.value) {
-            const left = Math.max(0, Math.ceil((codeEntry.expiresAt - Date.now()) / 1000));
-            const countBadge = codeEntry.expired || left <= 0
-              ? '<span class="pill danger">已过期</span>'
-              : `<span class="pill ${left <= 5 ? 'danger' : 'warn'}" data-ordinary-totp-countdown="${esc(profileId)}">${esc(left)}s</span>`;
-            codeHtml = `<div class="vault-secret-box">
-              <code class="vault-secret-val vault-totp-code">${esc(codeEntry.value)}</code>
-              ${countBadge}
-              <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="totp_code" data-part="value">复制</button>
-              <button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="totp_code">刷新</button>
-              <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-slot="totp_code">隐藏</button>
-            </div>`;
-          } else {
-            codeHtml = `<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="totp_code"${codeEntry?.error ? ` title="${esc(codeEntry.error)}"` : ''}>动态码</button>`;
-          }
-
-          const seedEntry = secretsMap ? secretsMap.get(ordinarySecretKey(profileId, 'totp_seed')) : null;
-          let seedHtml = '';
-          if (seedEntry?.loading) {
-            seedHtml = '<button type="button" class="sm" disabled>种子…</button>';
-          } else if (seedEntry?.value || seedEntry?.uri) {
-            seedHtml = `<div class="vault-secret-box" style="flex-direction:column;align-items:flex-start;">
-              ${seedEntry.value ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
-                <span class="muted" style="font-size:11px;">种子:</span>
-                <code class="vault-secret-val">${esc(seedEntry.value)}</code>
-                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="totp_seed" data-part="value">复制种子</button>
-              </div>` : ''}
-              ${seedEntry.uri ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
-                <span class="muted" style="font-size:11px;">URI:</span>
-                <code class="vault-secret-val vault-secret-rt">${esc(seedEntry.uri)}</code>
-                <button type="button" class="sm" data-action="ordinary-copy-secret" data-id="${esc(profileId)}" data-slot="totp_seed" data-part="uri">复制 URI</button>
-              </div>` : ''}
-              <button type="button" class="sm" data-action="ordinary-hide-secret" data-id="${esc(profileId)}" data-slot="totp_seed">收起</button>
-            </div>`;
-          } else {
-            seedHtml = `<button type="button" class="sm" data-action="ordinary-reveal-secret" data-id="${esc(profileId)}" data-slot="totp_seed"${seedEntry?.error ? ` title="${esc(seedEntry.error)}"` : ''}>查看种子</button>`;
-          }
-
-          sections.push(`<div class="vault-cred-row">${codeHtml}${seedHtml}</div>`);
-        }
+        const entryCardsHtml = entries.map((entry, idx) => {
+          const pillHtml = renderOrdinaryPlatformPill(entry.platform, entries.length > 1 ? `账号 #${idx + 1}` : '');
+          const showEmail = Boolean(entry.email && (entries.length > 1 || entry.email !== primaryEmail || entry.platform));
+          const hasAnyEntrySecret = entry.has_password || entry.has_totp || entry.has_rt;
+          return `<div class="ord-entry-card">
+            <div class="ord-entry-head">
+              ${pillHtml}
+              ${showEmail ? `<span class="mono" style="font-size:11.5px;color:#e2e8f0;word-break:break-all;">${esc(entry.email)}</span>` : ''}
+              ${!hasAnyEntrySecret ? '<span class="muted" style="font-size:11px;">仅登记账号</span>' : ''}
+            </div>
+            ${hasAnyEntrySecret ? renderEntryRevealRows(entry) : ''}
+          </div>`;
+        }).join('');
 
         return `<div class="vault-cred-cell">
-          <div class="vault-cred-row">${badges.join('')}</div>
-          ${sections.join('')}
+          ${entryCardsHtml}
+          ${canEditCreds ? `<div class="vault-cred-row"><button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(profileId)}" style="padding:2px 8px;font-size:11px;" title="添加或修改 Google / Claude / GPT 等多平台账号凭据">管理多账号 / 编辑${entries.length > 1 ? ` (${entries.length})` : ''}</button></div>` : ''}
         </div>`;
       }
 
@@ -4282,10 +4552,11 @@
           const profileNoteHtml = p.notes
             ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="点击修改备注" style="padding:2px 7px;font-size:11px;max-width:100%;text-align:left;white-space:normal;word-break:break-word;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35);color:#bfdbfe;">✎ 备注: ${esc(p.notes)}</button></div>`
             : (canNoteProfile ? `<div style="margin-top:4px;"><button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="点击添加备注" style="padding:1px 6px;font-size:11px;opacity:.78;">+ 添加备注</button></div>` : '');
+          const rowAccountEntries = resolveOrdinaryAccountEntries(p);
           return `<tr>
             <td>
               <strong>#${esc(p.serial_number || '')} ${esc(p.name)}</strong>
-              <div class="muted" style="font-size:11px;">分组: ${esc(p.project_name || '未分组')} ${p.account_email ? ' · ' + esc(p.account_email) : ''}</div>
+              <div class="muted" style="font-size:11px;">分组: ${esc(p.project_name || '未分组')} ${p.account_email ? ' · ' + esc(p.account_email) : ''}${rowAccountEntries.length > 1 ? ` · 共 ${rowAccountEntries.length} 组账号` : ''}</div>
               ${profileNoteHtml}
             </td>
             <td>${renderOrdinaryCredentialControls(p, perms)}</td>
@@ -4302,7 +4573,7 @@
               ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭云端</button>` : ''}
               ${canReleaseLease ? `<button type="button" class="sm" data-action="release-local-lease" data-id="${esc(p.id)}" ${leaseReleaseInFlight.has(p.id) ? 'disabled' : ''}>释放占用</button>` : ''}
               ${canNoteProfile ? `<button type="button" class="sm" data-action="edit-profile-note" data-id="${esc(p.id)}" title="添加或修改环境备注（运行中也可随时备注）">备注</button>` : ''}
-              ${canEditCreds ? `<button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(p.id)}" title="登记或修改账号邮箱、密码与 2FA 密钥">账密/2FA</button>` : ''}
+              ${canEditCreds ? `<button type="button" class="sm" data-action="edit-profile-creds" data-id="${esc(p.id)}" title="管理 Google / Claude / GPT 等多平台账号、密码、2FA 与 VT">多账号/VT</button>` : ''}
               ${perms.has('edit_profile') ? `<button type="button" class="sm" data-action="edit-profile" data-id="${esc(p.id)}">编辑</button>` : ''}
               ${perms.has('export_cookies') ? `<button type="button" class="sm" data-action="export-cookies" data-id="${esc(p.id)}">导出Cookie</button>` : ''}
               ${perms.has('delete_profile') ? `<button type="button" class="danger sm" data-action="delete-profile" data-id="${esc(p.id)}">删除</button>` : ''}
@@ -5917,28 +6188,36 @@
         return s.length > 0 && /^•+$/.test(s);
       }
 
+      function looksLikeRtToken(s) {
+        const v = String(s || '').trim();
+        if (!v || /^otpauth:\/\//i.test(v) || v.includes('@')) return false;
+        if (/^(?:1\/\/|sk-ant-|eyJ[A-Za-z0-9_-]+\.|rt_|oa-|sess-|sessionKey=)/i.test(v)) return true;
+        if (v.length >= 28 && /[0189/_.]/.test(v) && !/\s/.test(v)) return true;
+        return false;
+      }
+
       function looksLikeTotpToken(s) {
         const v = String(s || '').trim();
         if (!v) return false;
         if (/^otpauth:\/\//i.test(v)) return true;
-        if (v.includes('@')) return false;
+        if (v.includes('@') || looksLikeRtToken(v)) return false;
         const compact = v.replace(/[\s-]+/g, '');
-        return compact.length >= 12 && /^[A-Za-z2-7]+=*$/.test(compact);
+        return compact.length >= 12 && compact.length <= 128 && /^[A-Za-z2-7]+=*$/.test(compact);
       }
 
       function parseSmartCredentialPaste(raw) {
         const firstLine = String(raw || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
         if (!firstLine) return null;
         if (/^otpauth:\/\//i.test(firstLine)) {
-          return { email: '', password: '', totp: firstLine };
+          return { email: '', password: '', totp: firstLine, rt: '' };
         }
         let parts = null;
-        if (/\S\s*-{3,}\s*\S/.test(firstLine)) {
-          parts = firstLine.split(/\s*-{3,}\s*/).map((s) => s.trim());
-        } else if (/\S\s*--\s*\S/.test(firstLine)) {
-          parts = firstLine.split(/\s*--\s*/).map((s) => s.trim());
+        if (firstLine.includes('----')) {
+          parts = firstLine.split(/\s*-{4}\s*/).map((s) => s.trim());
+        } else if (/\S\s*-{2,3}\s*\S/.test(firstLine)) {
+          parts = firstLine.split(/\s*-{2,3}\s*/).map((s) => s.trim());
         } else if (firstLine.includes('\t')) {
-          parts = firstLine.split(/\t+/).map((s) => s.trim());
+          parts = firstLine.split(/\t/).map((s) => s.trim());
         } else if (firstLine.includes('|')) {
           parts = firstLine.split(/\s*\|\s*/).map((s) => s.trim());
         } else if (/[,;]/.test(firstLine)) {
@@ -5957,24 +6236,103 @@
           }
         }
         if (!parts || parts.length < 2) return null;
-        const cleanParts = parts.filter((s, idx) => idx < 2 || s !== '');
-        if (cleanParts.length < 2 || (!cleanParts[0] && !cleanParts[1])) return null;
-        const email = cleanParts[0] || '';
-        if (cleanParts.length === 2) {
-          if (/^otpauth:\/\//i.test(cleanParts[1])) {
-            return { email, password: '', totp: cleanParts[1] };
+        while (parts.length > 2 && parts[parts.length - 1] === '') {
+          parts.pop();
+        }
+        if (parts.length < 2 || (!parts[0] && !parts[1])) return null;
+        const email = parts[0] || '';
+        if (parts.length === 2) {
+          if (/^otpauth:\/\//i.test(parts[1])) {
+            return { email, password: '', totp: parts[1], rt: '' };
           }
-          return { email, password: cleanParts[1] || '', totp: '' };
+          if (looksLikeRtToken(parts[1])) {
+            return { email, password: '', totp: '', rt: parts[1] };
+          }
+          return { email, password: parts[1] || '', totp: '', rt: '' };
         }
-        const password = cleanParts[1] || '';
-        let totp = cleanParts[2] || '';
-        if (cleanParts.length >= 4) {
-          const tail = cleanParts.slice(2);
-          const otpCandidate = tail.find((x) => /^otpauth:\/\//i.test(x))
-            || tail.find((x) => looksLikeTotpToken(x));
-          if (otpCandidate) totp = otpCandidate;
+        const password = parts[1] || '';
+        const tail = parts.slice(2);
+        if (tail.length === 1) {
+          const seg = tail[0] || '';
+          if (looksLikeRtToken(seg) && !looksLikeTotpToken(seg)) {
+            return { email, password, totp: '', rt: seg };
+          }
+          return { email, password, totp: seg, rt: '' };
         }
-        return { email, password, totp };
+        let totp = '';
+        let totpIdx = -1;
+        for (let i = 0; i < tail.length; i += 1) {
+          if (/^otpauth:\/\//i.test(tail[i])) {
+            totp = tail[i];
+            totpIdx = i;
+            break;
+          }
+        }
+        if (totpIdx < 0) {
+          for (let i = 0; i < tail.length; i += 1) {
+            if (looksLikeTotpToken(tail[i])) {
+              totp = tail[i];
+              totpIdx = i;
+              break;
+            }
+          }
+        }
+        if (totpIdx < 0 && tail[0] && !tail[0].includes('@') && !looksLikeRtToken(tail[0])) {
+          totp = tail[0];
+          totpIdx = 0;
+        }
+        let rt = '';
+        for (let i = 0; i < tail.length; i += 1) {
+          if (i === totpIdx) continue;
+          const candidate = tail[i];
+          if (!candidate || candidate.includes('@')) continue;
+          rt = candidate;
+          break;
+        }
+        return { email, password, totp, rt };
+      }
+
+      function extractCredModalInitialEntries(p) {
+        if (!p || typeof p !== 'object') return [];
+        if (Array.isArray(p.account_entries) && p.account_entries.length > 0) {
+          const list = [];
+          for (let i = 0; i < p.account_entries.length; i += 1) {
+            const e = p.account_entries[i];
+            if (!e || typeof e !== 'object') continue;
+            const platform = String(e.platform || '').trim();
+            const email = String(e.email || '').trim();
+            const hasPassword = Boolean(e.has_password || (e.password && String(e.password).trim()));
+            const hasTotp = Boolean(e.has_totp || (e.totp && String(e.totp).trim()));
+            const hasRt = Boolean(e.has_rt || (e.rt && String(e.rt).trim()));
+            if (!email && !hasPassword && !hasTotp && !hasRt) continue;
+            list.push({
+              id: String(e.id || (i === 0 ? 'acct-1' : `acct-${i + 1}`)).trim() || `acct-${i + 1}`,
+              isExisting: true,
+              platform,
+              email,
+              has_password: hasPassword,
+              has_totp: hasTotp,
+              has_rt: hasRt
+            });
+          }
+          if (list.length > 0) return list;
+        }
+        const legacyEmail = String(p.account_email || '').trim();
+        const hasPassword = Boolean(p.has_password || (p.account_password && String(p.account_password).trim()));
+        const hasTotp = Boolean(p.has_totp || (p.account_totp && String(p.account_totp).trim()));
+        const hasRt = Boolean(p.has_rt || (p.account_rt && String(p.account_rt).trim()));
+        if (legacyEmail || hasPassword || hasTotp || hasRt) {
+          return [{
+            id: 'primary',
+            isExisting: true,
+            platform: '',
+            email: legacyEmail,
+            has_password: hasPassword,
+            has_totp: hasTotp,
+            has_rt: hasRt
+          }];
+        }
+        return [];
       }
 
       function openProfileCredsModal(profileId) {
@@ -5984,53 +6342,126 @@
         const perms = new Set(p.permissions || []);
         const canEditCreds = Boolean(state.isAdmin || (perms.has('edit_profile') && perms.has('reveal_secrets')));
         if (!canEditCreds) {
-          showAlert('当前账号无权登记或修改该环境的账密与 2FA 凭据。');
+          showAlert('当前账号无权登记或修改该环境的账密、2FA 与 VT 凭据。');
           return;
         }
-        const hasPassword = Boolean(p.has_password || p.account_password);
-        const hasTotp = Boolean(p.has_totp || p.account_totp);
         const subtitle = [`#${p.serial_number || ''} ${p.name || p.id}`.trim(), p.project_name || ''].filter(Boolean).join(' · ');
 
-        openModal(`
-          <h3>登记 / 编辑环境凭据</h3>
-          <div class="muted mono" style="font-size:12px;margin-bottom:12px;word-break:break-all;">${esc(subtitle)}</div>
-          <div class="field" style="border:1px solid rgba(59,130,246,.38);background:rgba(59,130,246,.07);border-radius:8px;padding:10px 12px;">
-            <label for="mCredSmartPaste" style="color:#93c5fd;font-weight:500;">一键智能粘贴识别（可选）</label>
-            <input id="mCredSmartPaste" type="text" class="mono" autocomplete="off" spellcheck="false" placeholder="粘贴如：邮箱----密码----2FA（支持 ---- / Tab / | / , / : 分隔）" />
-            <div id="mCredSmartHint" class="muted" style="font-size:11px;margin-top:5px;">粘贴整行自动拆分填充下方邮箱、密码与 2FA 种子，也可直接在下方逐项填写</div>
-          </div>
-          <div class="field">
-            <label for="mCredEmail">关联账号邮箱</label>
-            <input id="mCredEmail" type="text" class="mono" autocomplete="off" spellcheck="false" value="${esc(p.account_email || '')}" placeholder="例如：example@gmail.com" />
-          </div>
-          <div class="field">
-            <label for="mCredPassword">登录密码${hasPassword ? ' <span class="pill ok" style="margin-left:6px;">已保存</span>' : ''}</label>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <input id="mCredPassword" type="password" class="mono" autocomplete="new-password" spellcheck="false" value="" placeholder="${esc(hasPassword ? '已保存密码（留空保持不变）' : '输入账号登录密码（可选）')}" style="flex:1;" />
-              <button type="button" class="sm" id="mCredPwToggle" style="white-space:nowrap;">显示</button>
+        let cardUidCounter = 0;
+        const makeDraftCard = (seed = {}) => {
+          cardUidCounter += 1;
+          return {
+            uid: cardUidCounter,
+            id: String(seed.id || `acct-${Date.now().toString(36)}-${cardUidCounter}`),
+            isExisting: Boolean(seed.isExisting),
+            platform: String(seed.platform || ''),
+            email: String(seed.email || ''),
+            password: String(seed.password || ''),
+            totp: String(seed.totp || ''),
+            rt: String(seed.rt || ''),
+            has_password: Boolean(seed.has_password),
+            has_totp: Boolean(seed.has_totp),
+            has_rt: Boolean(seed.has_rt),
+            clearPassword: Boolean(seed.clearPassword),
+            clearTotp: Boolean(seed.clearTotp),
+            clearRt: Boolean(seed.clearRt),
+            showPw: Boolean(seed.showPw),
+            showRt: Boolean(seed.showRt),
+            smartPaste: '',
+            smartHint: '支持 邮箱----密码----2FA----VT（或 Tab / | / , / : 分隔），粘贴自动拆填本组 4 个字段',
+            smartHintColor: ''
+          };
+        };
+
+        const initialEntries = extractCredModalInitialEntries(p);
+        let cards = initialEntries.length > 0
+          ? initialEntries.map((e) => makeDraftCard(e))
+          : [makeDraftCard({ id: 'acct-1', isExisting: false, platform: '' })];
+
+        const renderCardsHtml = () => cards.map((c, idx) => {
+          const sfx = idx === 0 ? '' : `_${idx}`;
+          const pwPlaceholder = c.clearPassword
+            ? '保存后将清空已存密码'
+            : (c.has_password ? '已保存密码（留空保持不变）' : '输入账号登录密码（可选）');
+          const totpPlaceholder = c.clearTotp
+            ? '保存后将清空已存 2FA'
+            : (c.has_totp ? '已保存 2FA（留空保持不变）' : 'Base32 种子（如 JBSW Y3DP...）或 otpauth:// 链接');
+          const rtPlaceholder = c.clearRt
+            ? '保存后将清空已存 VT'
+            : (c.has_rt ? '已保存 VT / RT（留空保持不变）' : 'Refresh Token / VT / Session Token（如 1//0g…、sk-ant-…、eyJ…）');
+          return `<div class="cred-modal-card" data-cred-card-idx="${idx}">
+            <div class="cred-modal-card-head">
+              <div style="display:flex;align-items:center;gap:6px;flex:1;min-width:220px;flex-wrap:wrap;">
+                <span class="pill" style="background:rgba(59,130,246,.16);border-color:rgba(59,130,246,.38);color:#93c5fd;">账号 #${idx + 1}</span>
+                <input id="mCredPlatform${sfx}" data-cred-field="platform" data-idx="${idx}" type="text" value="${esc(c.platform)}" placeholder="平台名称（如 Google / Claude / GPT）" style="width:210px;max-width:100%;padding:4px 8px;font-size:12px;" />
+                <button type="button" class="sm" data-action="cred-modal-set-platform" data-idx="${idx}" data-platform="Google" style="padding:1px 6px;font-size:11px;">Google</button>
+                <button type="button" class="sm" data-action="cred-modal-set-platform" data-idx="${idx}" data-platform="Claude" style="padding:1px 6px;font-size:11px;">Claude</button>
+                <button type="button" class="sm" data-action="cred-modal-set-platform" data-idx="${idx}" data-platform="GPT" style="padding:1px 6px;font-size:11px;">GPT</button>
+              </div>
+              <button type="button" class="danger sm" data-action="cred-modal-remove-entry" data-idx="${idx}" style="padding:2px 8px;font-size:11px;">删除此组</button>
             </div>
-            ${hasPassword ? '<label class="check-label" style="margin-top:6px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearPassword" /><span>清空已存密码</span></label>' : ''}
-          </div>
-          <div class="field">
-            <label for="mCredTotp">2FA 密钥（TOTP）${hasTotp ? ' <span class="pill ok" style="margin-left:6px;">已保存</span>' : ''}</label>
-            <input id="mCredTotp" type="text" class="mono" autocomplete="off" spellcheck="false" value="" placeholder="${esc(hasTotp ? '已保存 2FA（留空保持不变）' : '粘贴 Base32 种子（如 JBSW Y3DP...）或 otpauth:// 链接')}" />
-            ${hasTotp ? '<label class="check-label" style="margin-top:6px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearTotp" /><span>清空已存 2FA</span></label>' : ''}
-          </div>
-          <div id="mCredErr" class="err-box hidden"></div>
-          <div class="modal-foot">
-            <button type="button" data-action="close-modal">取消</button>
-            <button type="button" class="primary" id="mCredSaveBtn">保存凭据</button>
+            <div class="field" style="border:1px solid rgba(59,130,246,.34);background:rgba(59,130,246,.06);border-radius:7px;padding:8px 10px;margin-bottom:8px;">
+              <label for="mCredSmartPaste${sfx}" style="color:#93c5fd;font-weight:500;font-size:12px;">一键智能粘贴（邮箱----密码----2FA----VT）</label>
+              <input id="mCredSmartPaste${sfx}" data-cred-field="smartPaste" data-idx="${idx}" type="text" class="mono" autocomplete="off" spellcheck="false" value="${esc(c.smartPaste)}" placeholder="粘贴如：邮箱----密码----2FA----VT（自动拆填本组 4 个字段）" />
+              <div id="mCredSmartHint${sfx}" class="muted" style="font-size:11px;margin-top:4px;${c.smartHintColor ? `color:${esc(c.smartHintColor)};` : ''}">${esc(c.smartHint)}</div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="mCredEmail${sfx}">账号 / 邮箱</label>
+                <input id="mCredEmail${sfx}" data-cred-field="email" data-idx="${idx}" type="text" class="mono" autocomplete="off" spellcheck="false" value="${esc(c.email)}" placeholder="例如：example@gmail.com" />
+              </div>
+              <div class="field">
+                <label for="mCredPassword${sfx}">登录密码${c.has_password ? ' <span class="pill ok" style="margin-left:5px;">已保存</span>' : ''}</label>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input id="mCredPassword${sfx}" data-cred-field="password" data-idx="${idx}" type="${c.showPw ? 'text' : 'password'}" class="mono" autocomplete="new-password" spellcheck="false" value="${esc(c.password)}" ${c.clearPassword ? 'disabled' : ''} placeholder="${esc(pwPlaceholder)}" style="flex:1;" />
+                  <button type="button" class="sm" id="mCredPwToggle${sfx}" data-action="cred-modal-toggle-pw" data-idx="${idx}" style="white-space:nowrap;">${c.showPw ? '隐藏' : '显示'}</button>
+                </div>
+                ${c.has_password ? `<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearPassword${sfx}" data-cred-field="clearPassword" data-idx="${idx}" ${c.clearPassword ? 'checked' : ''} /><span>清空已存密码</span></label>` : ''}
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="mCredTotp${sfx}">2FA 密钥（TOTP）${c.has_totp ? ' <span class="pill ok" style="margin-left:5px;">已保存</span>' : ''}</label>
+                <input id="mCredTotp${sfx}" data-cred-field="totp" data-idx="${idx}" type="text" class="mono" autocomplete="off" spellcheck="false" value="${esc(c.totp)}" ${c.clearTotp ? 'disabled' : ''} placeholder="${esc(totpPlaceholder)}" />
+                ${c.has_totp ? `<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearTotp${sfx}" data-cred-field="clearTotp" data-idx="${idx}" ${c.clearTotp ? 'checked' : ''} /><span>清空已存 2FA</span></label>` : ''}
+              </div>
+              <div class="field">
+                <label for="mCredRt${sfx}">VT / RT (Token)${c.has_rt ? ' <span class="pill ok" style="margin-left:5px;">已保存</span>' : ''}</label>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input id="mCredRt${sfx}" data-cred-field="rt" data-idx="${idx}" type="${c.showRt ? 'text' : 'password'}" class="mono" autocomplete="off" spellcheck="false" value="${esc(c.rt)}" ${c.clearRt ? 'disabled' : ''} placeholder="${esc(rtPlaceholder)}" style="flex:1;" />
+                  <button type="button" class="sm" id="mCredRtToggle${sfx}" data-action="cred-modal-toggle-rt" data-idx="${idx}" style="white-space:nowrap;">${c.showRt ? '隐藏' : '显示'}</button>
+                </div>
+                ${c.has_rt ? `<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mCredClearRt${sfx}" data-cred-field="clearRt" data-idx="${idx}" ${c.clearRt ? 'checked' : ''} /><span>清空已存 VT</span></label>` : ''}
+              </div>
+            </div>
+          </div>`;
+        }).join('');
+
+        openModal(`
+          <div class="cred-modal-wide" id="mCredModalWrap">
+            <h3>多平台账号凭据管理</h3>
+            <div class="muted mono" style="font-size:12px;margin-bottom:4px;word-break:break-all;">${esc(subtitle)}</div>
+            <div class="muted" style="font-size:12px;margin-bottom:10px;">支持单环境同时绑定 Google / Claude / GPT 等多组平台账号（每组独立保存账号、密码、2FA 与 VT / RT）。</div>
+            <div class="cred-modal-toolbar" id="mCredQuickToolbar">
+              <span class="muted" style="font-size:12px;margin-right:2px;">快速添加平台账号：</span>
+              <button type="button" class="sm primary" data-action="cred-modal-add-entry" data-platform="Google">+ Google</button>
+              <button type="button" class="sm" data-action="cred-modal-add-entry" data-platform="Claude">+ Claude</button>
+              <button type="button" class="sm" data-action="cred-modal-add-entry" data-platform="GPT">+ GPT</button>
+              <button type="button" class="sm" data-action="cred-modal-add-entry" data-platform="">+ 自定义平台</button>
+            </div>
+            <div class="cred-modal-list" id="mCredEntriesList">
+              ${renderCardsHtml()}
+            </div>
+            <div id="mCredErr" class="err-box hidden"></div>
+            <div class="modal-foot">
+              <button type="button" data-action="close-modal">取消</button>
+              <button type="button" class="primary" id="mCredSaveBtn">保存凭据</button>
+            </div>
           </div>
         `);
 
-        const smartEl = document.getElementById('mCredSmartPaste');
-        const smartHintEl = document.getElementById('mCredSmartHint');
-        const emailEl = document.getElementById('mCredEmail');
-        const passEl = document.getElementById('mCredPassword');
-        const pwToggleBtn = document.getElementById('mCredPwToggle');
-        const clearPassCb = document.getElementById('mCredClearPassword');
-        const totpEl = document.getElementById('mCredTotp');
-        const clearTotpCb = document.getElementById('mCredClearTotp');
+        const listEl = document.getElementById('mCredEntriesList');
+        const toolbarEl = document.getElementById('mCredQuickToolbar');
         const errEl = document.getElementById('mCredErr');
         const saveBtn = document.getElementById('mCredSaveBtn');
 
@@ -6045,114 +6476,290 @@
           }
         };
 
-        if (pwToggleBtn && passEl) {
-          pwToggleBtn.onclick = () => {
-            const show = passEl.type === 'password';
-            passEl.type = show ? 'text' : 'password';
-            pwToggleBtn.textContent = show ? '隐藏' : '显示';
-          };
-        }
+        const getCardFieldEl = (idx, baseId) => {
+          const sfx = idx === 0 ? '' : `_${idx}`;
+          return document.getElementById(`${baseId}${sfx}`);
+        };
 
-        if (clearPassCb && passEl) {
-          clearPassCb.onchange = () => {
-            if (clearPassCb.checked) {
-              passEl.value = '';
-              passEl.disabled = true;
-              passEl.placeholder = '保存后将清空已存密码';
-            } else {
-              passEl.disabled = false;
-              passEl.placeholder = '已保存密码（留空保持不变）';
-            }
-          };
-        }
+        const pullDomStateIntoCards = () => {
+          for (let idx = 0; idx < cards.length; idx += 1) {
+            const c = cards[idx];
+            const platEl = getCardFieldEl(idx, 'mCredPlatform');
+            const emailEl = getCardFieldEl(idx, 'mCredEmail');
+            const passEl = getCardFieldEl(idx, 'mCredPassword');
+            const totpEl = getCardFieldEl(idx, 'mCredTotp');
+            const rtEl = getCardFieldEl(idx, 'mCredRt');
+            const smartEl = getCardFieldEl(idx, 'mCredSmartPaste');
+            const clearPwEl = getCardFieldEl(idx, 'mCredClearPassword');
+            const clearTotpEl = getCardFieldEl(idx, 'mCredClearTotp');
+            const clearRtEl = getCardFieldEl(idx, 'mCredClearRt');
+            if (platEl) c.platform = String(platEl.value ?? '');
+            if (emailEl) c.email = String(emailEl.value ?? '');
+            if (passEl) c.password = String(passEl.value ?? '');
+            if (totpEl) c.totp = String(totpEl.value ?? '');
+            if (rtEl) c.rt = String(rtEl.value ?? '');
+            if (smartEl) c.smartPaste = String(smartEl.value ?? '');
+            if (clearPwEl) c.clearPassword = Boolean(clearPwEl.checked);
+            if (clearTotpEl) c.clearTotp = Boolean(clearTotpEl.checked);
+            if (clearRtEl) c.clearRt = Boolean(clearRtEl.checked);
+          }
+        };
 
-        if (clearTotpCb && totpEl) {
-          clearTotpCb.onchange = () => {
-            if (clearTotpCb.checked) {
-              totpEl.value = '';
-              totpEl.disabled = true;
-              totpEl.placeholder = '保存后将清空已存 2FA';
-            } else {
-              totpEl.disabled = false;
-              totpEl.placeholder = '已保存 2FA（留空保持不变）';
-            }
-          };
-        }
+        const bindDirectCardControls = () => {
+          for (let idx = 0; idx < cards.length; idx += 1) {
+            const c = cards[idx];
+            const smartEl = getCardFieldEl(idx, 'mCredSmartPaste');
+            const smartHintEl = getCardFieldEl(idx, 'mCredSmartHint');
+            const emailEl = getCardFieldEl(idx, 'mCredEmail');
+            const passEl = getCardFieldEl(idx, 'mCredPassword');
+            const pwToggleBtn = getCardFieldEl(idx, 'mCredPwToggle');
+            const clearPassCb = getCardFieldEl(idx, 'mCredClearPassword');
+            const totpEl = getCardFieldEl(idx, 'mCredTotp');
+            const clearTotpCb = getCardFieldEl(idx, 'mCredClearTotp');
+            const rtEl = getCardFieldEl(idx, 'mCredRt');
+            const rtToggleBtn = getCardFieldEl(idx, 'mCredRtToggle');
+            const clearRtCb = getCardFieldEl(idx, 'mCredClearRt');
 
-        if (smartEl) {
-          const applySmartPaste = () => {
-            const raw = smartEl.value.trim();
-            if (!raw) {
-              if (smartHintEl) {
-                smartHintEl.style.color = '';
-                smartHintEl.textContent = '粘贴整行自动拆分填充下方邮箱、密码与 2FA 种子，也可直接在下方逐项填写';
-              }
-              return;
+            if (pwToggleBtn && passEl) {
+              pwToggleBtn.onclick = () => {
+                c.showPw = passEl.type === 'password';
+                passEl.type = c.showPw ? 'text' : 'password';
+                pwToggleBtn.textContent = c.showPw ? '隐藏' : '显示';
+              };
             }
-            const parsed = parseSmartCredentialPaste(raw);
-            if (!parsed) {
-              if (smartHintEl) {
-                smartHintEl.style.color = '#fde68a';
-                smartHintEl.textContent = '未检测到分隔符（支持 邮箱----密码----2FA 或 Tab / | / , / : 分隔），请检查或在下方逐项填写';
-              }
-              return;
+            if (rtToggleBtn && rtEl) {
+              rtToggleBtn.onclick = () => {
+                c.showRt = rtEl.type === 'password';
+                rtEl.type = c.showRt ? 'text' : 'password';
+                rtToggleBtn.textContent = c.showRt ? '隐藏' : '显示';
+              };
             }
-            const filledLabels = [];
-            if (parsed.email && emailEl) {
-              emailEl.value = parsed.email;
-              filledLabels.push('邮箱');
+            if (clearPassCb && passEl) {
+              clearPassCb.onchange = () => {
+                c.clearPassword = Boolean(clearPassCb.checked);
+                if (c.clearPassword) {
+                  passEl.value = '';
+                  c.password = '';
+                  passEl.disabled = true;
+                  passEl.placeholder = '保存后将清空已存密码';
+                } else {
+                  passEl.disabled = false;
+                  passEl.placeholder = '已保存密码（留空保持不变）';
+                }
+              };
             }
-            if (parsed.password && !isBulletMaskValue(parsed.password) && passEl) {
-              if (clearPassCb && clearPassCb.checked) {
-                clearPassCb.checked = false;
-                passEl.disabled = false;
-              }
-              passEl.value = parsed.password;
-              filledLabels.push('密码');
+            if (clearTotpCb && totpEl) {
+              clearTotpCb.onchange = () => {
+                c.clearTotp = Boolean(clearTotpCb.checked);
+                if (c.clearTotp) {
+                  totpEl.value = '';
+                  c.totp = '';
+                  totpEl.disabled = true;
+                  totpEl.placeholder = '保存后将清空已存 2FA';
+                } else {
+                  totpEl.disabled = false;
+                  totpEl.placeholder = '已保存 2FA（留空保持不变）';
+                }
+              };
             }
-            if (parsed.totp && !isBulletMaskValue(parsed.totp) && totpEl) {
-              if (clearTotpCb && clearTotpCb.checked) {
-                clearTotpCb.checked = false;
-                totpEl.disabled = false;
-              }
-              totpEl.value = parsed.totp;
-              filledLabels.push('2FA 密钥');
+            if (clearRtCb && rtEl) {
+              clearRtCb.onchange = () => {
+                c.clearRt = Boolean(clearRtCb.checked);
+                if (c.clearRt) {
+                  rtEl.value = '';
+                  c.rt = '';
+                  rtEl.disabled = true;
+                  rtEl.placeholder = '保存后将清空已存 VT';
+                } else {
+                  rtEl.disabled = false;
+                  rtEl.placeholder = '已保存 VT / RT（留空保持不变）';
+                }
+              };
             }
-            if (smartHintEl) {
-              smartHintEl.style.color = '#86efac';
-              smartHintEl.textContent = filledLabels.length
-                ? `✓ 已自动识别并填充：${filledLabels.join(' + ')}`
-                : '已解析粘贴内容';
+            if (smartEl) {
+              smartEl.addEventListener('input', () => {
+                const raw = String(smartEl.value || '').trim();
+                c.smartPaste = raw;
+                if (!raw) {
+                  c.smartHintColor = '';
+                  c.smartHint = '支持 邮箱----密码----2FA----VT（或 Tab / | / , / : 分隔），粘贴自动拆填本组 4 个字段';
+                  if (smartHintEl) {
+                    smartHintEl.style.color = '';
+                    smartHintEl.textContent = c.smartHint;
+                  }
+                  return;
+                }
+                const parsed = parseSmartCredentialPaste(raw);
+                if (!parsed) {
+                  c.smartHintColor = '#fde68a';
+                  c.smartHint = '未检测到分隔符（支持 邮箱----密码----2FA----VT 或 Tab / | / , / : 分隔），请逐项填写';
+                  if (smartHintEl) {
+                    smartHintEl.style.color = c.smartHintColor;
+                    smartHintEl.textContent = c.smartHint;
+                  }
+                  return;
+                }
+                const filledLabels = [];
+                if (parsed.email && emailEl) {
+                  emailEl.value = parsed.email;
+                  c.email = parsed.email;
+                  filledLabels.push('邮箱');
+                }
+                if (parsed.password && !isBulletMaskValue(parsed.password) && passEl) {
+                  if (clearPassCb && clearPassCb.checked) {
+                    clearPassCb.checked = false;
+                    c.clearPassword = false;
+                    passEl.disabled = false;
+                  }
+                  passEl.value = parsed.password;
+                  c.password = parsed.password;
+                  filledLabels.push('密码');
+                }
+                if (parsed.totp && !isBulletMaskValue(parsed.totp) && totpEl) {
+                  if (clearTotpCb && clearTotpCb.checked) {
+                    clearTotpCb.checked = false;
+                    c.clearTotp = false;
+                    totpEl.disabled = false;
+                  }
+                  totpEl.value = parsed.totp;
+                  c.totp = parsed.totp;
+                  filledLabels.push('2FA 密钥');
+                }
+                if (parsed.rt && !isBulletMaskValue(parsed.rt) && rtEl) {
+                  if (clearRtCb && clearRtCb.checked) {
+                    clearRtCb.checked = false;
+                    c.clearRt = false;
+                    rtEl.disabled = false;
+                  }
+                  rtEl.value = parsed.rt;
+                  c.rt = parsed.rt;
+                  filledLabels.push('VT / RT');
+                }
+                c.smartHintColor = '#86efac';
+                c.smartHint = filledLabels.length
+                  ? `✓ 已自动识别并填充：${filledLabels.join(' + ')}`
+                  : '已解析粘贴内容';
+                if (smartHintEl) {
+                  smartHintEl.style.color = c.smartHintColor;
+                  smartHintEl.textContent = c.smartHint;
+                }
+                setCredErr('');
+              });
             }
+          }
+        };
+
+        const rerenderCards = () => {
+          if (!listEl) return;
+          listEl.innerHTML = renderCardsHtml();
+          bindDirectCardControls();
+        };
+
+        bindDirectCardControls();
+
+        if (toolbarEl && typeof toolbarEl.addEventListener === 'function') {
+          toolbarEl.addEventListener('click', (ev) => {
+            const btn = ev.target && typeof ev.target.closest === 'function'
+              ? ev.target.closest('[data-action="cred-modal-add-entry"]')
+              : null;
+            if (!btn) return;
+            pullDomStateIntoCards();
+            const presetPlatform = String(btn.dataset.platform || '');
+            cards.push(makeDraftCard({ isExisting: false, platform: presetPlatform }));
+            rerenderCards();
             setCredErr('');
-          };
-          smartEl.addEventListener('input', applySmartPaste);
+          });
+        }
+
+        if (listEl && typeof listEl.addEventListener === 'function') {
+          listEl.addEventListener('click', (ev) => {
+            const btn = ev.target && typeof ev.target.closest === 'function'
+              ? ev.target.closest('[data-action]')
+              : null;
+            if (!btn) return;
+            const action = btn.dataset.action;
+            const idx = Number(btn.dataset.idx);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= cards.length) return;
+            if (action === 'cred-modal-set-platform') {
+              const platEl = getCardFieldEl(idx, 'mCredPlatform');
+              const chosen = String(btn.dataset.platform || '');
+              cards[idx].platform = chosen;
+              if (platEl) platEl.value = chosen;
+            } else if (action === 'cred-modal-remove-entry') {
+              pullDomStateIntoCards();
+              if (cards.length <= 1) {
+                cards = [makeDraftCard({ id: 'acct-1', isExisting: false, platform: '' })];
+              } else {
+                cards.splice(idx, 1);
+              }
+              rerenderCards();
+              setCredErr('');
+            }
+          });
         }
 
         let saving = false;
         const submitCreds = async () => {
           if (saving) return;
           setCredErr('');
-          const account_email = String(emailEl ? emailEl.value : '').trim();
-          const clearPw = Boolean(clearPassCb && clearPassCb.checked);
-          const clearTotp = Boolean(clearTotpCb && clearTotpCb.checked);
-          const rawPw = String(passEl ? passEl.value : '');
-          const rawTotp = String(totpEl ? totpEl.value : '').trim();
+          pullDomStateIntoCards();
 
+          const account_entries = [];
+          for (let idx = 0; idx < cards.length; idx += 1) {
+            const c = cards[idx];
+            const platform = String(c.platform || '').trim();
+            const email = String(c.email || '').trim();
+            const rawPw = String(c.password || '');
+            const rawTotp = String(c.totp || '').trim();
+            const rawRt = String(c.rt || '').trim();
+
+            let password = '';
+            if (c.clearPassword) {
+              password = '';
+            } else if (rawPw.length > 0 && !isBulletMaskValue(rawPw)) {
+              password = rawPw;
+            } else if (c.isExisting && c.has_password) {
+              password = '••••••••';
+            }
+
+            let totp = '';
+            if (c.clearTotp) {
+              totp = '';
+            } else if (rawTotp.length > 0 && !isBulletMaskValue(rawTotp)) {
+              totp = rawTotp;
+            } else if (c.isExisting && c.has_totp) {
+              totp = '••••••••';
+            }
+
+            let rt = '';
+            if (c.clearRt) {
+              rt = '';
+            } else if (rawRt.length > 0 && !isBulletMaskValue(rawRt)) {
+              rt = rawRt;
+            } else if (c.isExisting && c.has_rt) {
+              rt = '••••••••';
+            }
+
+            if (!email && !password && !totp && !rt) continue;
+            account_entries.push({
+              id: c.id || `acct-${idx + 1}`,
+              platform,
+              email,
+              password,
+              totp,
+              rt
+            });
+          }
+
+          const first = account_entries[0] || null;
           const payload = {
             id: p.id,
-            account_email
+            account_entries,
+            account_email: first ? first.email : '',
+            account_password: first ? first.password : '',
+            account_totp: first ? first.totp : '',
+            account_rt: first ? first.rt : ''
           };
-          if (clearPw) {
-            payload.account_password = '';
-          } else if (rawPw.length > 0 && !isBulletMaskValue(rawPw)) {
-            payload.account_password = rawPw;
-          }
-          if (clearTotp) {
-            payload.account_totp = '';
-          } else if (rawTotp.length > 0 && !isBulletMaskValue(rawTotp)) {
-            payload.account_totp = rawTotp;
-          }
 
           saving = true;
           if (saveBtn) {
@@ -6163,7 +6770,7 @@
             await api('/api/profiles', { method: 'POST', body: payload });
             clearOrdinaryProfileSecrets(p.id);
             closeModal();
-            showNotice('环境账密与 2FA 凭据已保存。');
+            showNotice('环境多平台账号与 VT 凭据已保存。');
             await loadProfilesOnly();
           } catch (e) {
             saving = false;
@@ -6252,25 +6859,42 @@
           </div>
         ` : '';
 
-        const existingHasPw = Boolean(isEdit && (existing?.has_password || existing?.account_password));
-        const existingHasTotp = Boolean(isEdit && (existing?.has_totp || existing?.account_totp));
+        const existingEntries = isEdit ? extractCredModalInitialEntries(existing) : [];
+        const existingPrimary = existingEntries[0] || null;
+        const existingHasPw = Boolean(isEdit && (existingPrimary?.has_password || existing?.has_password || existing?.account_password));
+        const existingHasTotp = Boolean(isEdit && (existingPrimary?.has_totp || existing?.has_totp || existing?.account_totp));
+        const existingHasRt = Boolean(isEdit && (existingPrimary?.has_rt || existing?.has_rt || existing?.account_rt));
         const canRenderSecretsSection = isEdit
           ? Boolean(state.isAdmin || perms.has('reveal_secrets'))
           : Boolean(state.isAdmin || anyCreatableProjectHasRevealSecrets());
         const secretsInputsHtml = canRenderSecretsSection ? `
-          <div class="grid-2" id="mProfSecretsSection">
-            <div class="field">
-              <label for="mProfPassword">登录密码（可选）${existingHasPw ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input id="mProfPassword" type="password" class="mono" autocomplete="new-password" spellcheck="false" value="" placeholder="${esc(existingHasPw ? '已保存（留空保持不变）' : '输入账号登录密码（可选）')}" style="flex:1;" />
-                <button type="button" class="sm" id="mProfPwToggle" style="white-space:nowrap;">显示</button>
+          <div id="mProfSecretsSection">
+            <div class="grid-2">
+              <div class="field">
+                <label for="mProfPassword">登录密码（可选）${existingHasPw ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input id="mProfPassword" type="password" class="mono" autocomplete="new-password" spellcheck="false" value="" placeholder="${esc(existingHasPw ? '已保存（留空保持不变）' : '输入账号登录密码（可选）')}" style="flex:1;" />
+                  <button type="button" class="sm" id="mProfPwToggle" style="white-space:nowrap;">显示</button>
+                </div>
+                ${existingHasPw ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearPassword" /><span>清空已存密码</span></label>' : ''}
               </div>
-              ${existingHasPw ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearPassword" /><span>清空已存密码</span></label>' : ''}
+              <div class="field">
+                <label for="mProfTotp">2FA 密钥（可选，Base32 或 otpauth://）${existingHasTotp ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
+                <input id="mProfTotp" type="text" class="mono" autocomplete="off" spellcheck="false" value="" placeholder="${esc(existingHasTotp ? '已保存（留空保持不变）' : '粘贴 Base32 种子或 otpauth:// 链接')}" />
+                ${existingHasTotp ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearTotp" /><span>清空已存 2FA</span></label>' : ''}
+              </div>
             </div>
             <div class="field">
-              <label for="mProfTotp">2FA 密钥（可选，Base32 或 otpauth://）${existingHasTotp ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
-              <input id="mProfTotp" type="text" class="mono" autocomplete="off" spellcheck="false" value="" placeholder="${esc(existingHasTotp ? '已保存（留空保持不变）' : '粘贴 Base32 种子或 otpauth:// 链接')}" />
-              ${existingHasTotp ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearTotp" /><span>清空已存 2FA</span></label>' : ''}
+              <label for="mProfRt">VT / RT (Token)（可选）${existingHasRt ? ' <span class="pill ok" style="margin-left:4px;">已存</span>' : ''}</label>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="mProfRt" type="password" class="mono" autocomplete="off" spellcheck="false" value="" placeholder="${esc(existingHasRt ? '已保存（留空保持不变）' : '粘贴 Refresh Token / VT / Session Token（如 1//0g…、sk-ant-…、eyJ…）')}" style="flex:1;" />
+                <button type="button" class="sm" id="mProfRtToggle" style="white-space:nowrap;">显示</button>
+              </div>
+              ${existingHasRt ? '<label class="check-label" style="margin-top:5px;font-size:12px;color:#fca5a5;"><input type="checkbox" id="mProfClearRt" /><span>清空已存 VT</span></label>' : ''}
+            </div>
+            <div class="muted" style="font-size:11.5px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span>${isEdit ? `支持绑定 Google / Claude / GPT 等多组平台账号${existingEntries.length > 1 ? `（当前已绑定 ${existingEntries.length} 组）` : ''}` : '提示：保存创建后可在列表点击「管理多账号 / 编辑」继续添加 Claude / GPT 等多平台账号。'}</span>
+              ${isEdit ? `<button type="button" class="sm" id="mProfOpenMultiCredsBtn" style="padding:2px 8px;font-size:11px;">管理多平台账号${existingEntries.length > 0 ? ` (${existingEntries.length})` : ''}</button>` : ''}
             </div>
           </div>
         ` : '';
@@ -6368,6 +6992,17 @@
         const profClearPwCb = document.getElementById('mProfClearPassword');
         const profTotpEl = document.getElementById('mProfTotp');
         const profClearTotpCb = document.getElementById('mProfClearTotp');
+        const profRtEl = document.getElementById('mProfRt');
+        const profRtToggleBtn = document.getElementById('mProfRtToggle');
+        const profClearRtCb = document.getElementById('mProfClearRt');
+        const profOpenMultiBtn = document.getElementById('mProfOpenMultiCredsBtn');
+
+        if (profOpenMultiBtn && isEdit && existing?.id) {
+          profOpenMultiBtn.onclick = () => {
+            closeModal();
+            openProfileCredsModal(existing.id);
+          };
+        }
 
         const canAttachSecretsNow = () => {
           if (state.isAdmin) return true;
@@ -6388,6 +7023,13 @@
             const show = profPwEl.type === 'password';
             profPwEl.type = show ? 'text' : 'password';
             profPwToggleBtn.textContent = show ? '隐藏' : '显示';
+          };
+        }
+        if (profRtToggleBtn && profRtEl) {
+          profRtToggleBtn.onclick = () => {
+            const show = profRtEl.type === 'password';
+            profRtEl.type = show ? 'text' : 'password';
+            profRtToggleBtn.textContent = show ? '隐藏' : '显示';
           };
         }
         if (profClearPwCb && profPwEl) {
@@ -6414,6 +7056,18 @@
             }
           };
         }
+        if (profClearRtCb && profRtEl) {
+          profClearRtCb.onchange = () => {
+            if (profClearRtCb.checked) {
+              profRtEl.value = '';
+              profRtEl.disabled = true;
+              profRtEl.placeholder = '保存后将清空已存 VT';
+            } else {
+              profRtEl.disabled = false;
+              profRtEl.placeholder = '已保存（留空保持不变）';
+            }
+          };
+        }
 
         const saveBtn = document.getElementById('mSaveProfBtn');
         const saveAndLocalBtn = document.getElementById('mSaveAndLaunchLocalBtn');
@@ -6435,6 +7089,7 @@
           if (profSecretsSecEl && canAttachSecretsNow()) {
             const rawProfPw = String(profPwEl ? profPwEl.value : '');
             const rawProfTotp = String(profTotpEl ? profTotpEl.value : '').trim();
+            const rawProfRt = String(profRtEl ? profRtEl.value : '').trim();
             if (profClearPwCb && profClearPwCb.checked) {
               payload.account_password = '';
             } else if (rawProfPw.length > 0 && !isBulletMaskValue(rawProfPw)) {
@@ -6444,6 +7099,11 @@
               payload.account_totp = '';
             } else if (rawProfTotp.length > 0 && !isBulletMaskValue(rawProfTotp)) {
               payload.account_totp = rawProfTotp;
+            }
+            if (profClearRtCb && profClearRtCb.checked) {
+              payload.account_rt = '';
+            } else if (rawProfRt.length > 0 && !isBulletMaskValue(rawProfRt)) {
+              payload.account_rt = rawProfRt;
             }
           }
           if (canEditFingerprint) {
@@ -6511,7 +7171,7 @@
               payload.proxy_id = r.proxy.id;
             }
             const savedRes = await api('/api/profiles', { method: 'POST', body: payload });
-            if (isEdit && existing?.id && ('account_password' in payload || 'account_totp' in payload)) {
+            if (isEdit && existing?.id && ('account_password' in payload || 'account_totp' in payload || 'account_rt' in payload)) {
               clearOrdinaryProfileSecrets(existing.id);
             }
             closeModal();
@@ -8238,13 +8898,13 @@
             openProfileNoteModal(btn.dataset.id);
             break;
           case 'ordinary-reveal-secret':
-            revealOrdinaryCredential(btn.dataset.id, btn.dataset.slot);
+            revealOrdinaryCredential(btn.dataset.id, btn.dataset.entryId || 'primary', btn.dataset.slot);
             break;
           case 'ordinary-hide-secret':
-            hideOrdinaryCredential(btn.dataset.id, btn.dataset.slot);
+            hideOrdinaryCredential(btn.dataset.id, btn.dataset.entryId || 'primary', btn.dataset.slot);
             break;
           case 'ordinary-copy-secret':
-            copyOrdinaryCredential(btn.dataset.id, btn.dataset.slot, btn.dataset.part || 'value', btn);
+            copyOrdinaryCredential(btn.dataset.id, btn.dataset.entryId || 'primary', btn.dataset.slot, btn.dataset.part || 'value', btn);
             break;
           case 'export-cookies':
             exportCookies(btn.dataset.id);

@@ -137,7 +137,161 @@ function generateClonedProfileId(state) {
     return `camoufox-${crypto.randomUUID()}`;
 }
 
-function extractPortableProfileMetadata(profile) {
+function stripAccountNullChars(value) {
+    return String(value ?? '').replace(/\0/g, '');
+}
+
+export function normalizeAccountPlatformValue(raw) {
+    return stripAccountNullChars(raw).trim().slice(0, 64);
+}
+
+export function normalizeAccountEmailValue(raw) {
+    return stripAccountNullChars(raw).trim().slice(0, 320);
+}
+
+export function normalizeAccountPasswordValue(raw) {
+    return stripAccountNullChars(raw).slice(0, 2048);
+}
+
+export function normalizeAccountTotpValue(raw) {
+    const cleaned = stripAccountNullChars(raw).trim();
+    if (!cleaned) return '';
+    if (/^otpauth:\/\//i.test(cleaned)) {
+        return cleaned.slice(0, 2048);
+    }
+    return cleaned.replace(/\s+/g, '').slice(0, 2048);
+}
+
+export function normalizeAccountRtValue(raw) {
+    return stripAccountNullChars(raw).trim().slice(0, 16384);
+}
+
+export function normalizeProfileAccountEntry(rawEntry, index = 0, usedIds = null, reservedExplicitIds = null) {
+    if (!isPlainObject(rawEntry)) return null;
+    const platform = normalizeAccountPlatformValue(rawEntry.platform);
+    const email = normalizeAccountEmailValue(rawEntry.email);
+    const password = normalizeAccountPasswordValue(rawEntry.password);
+    const totp = normalizeAccountTotpValue(rawEntry.totp);
+    const rt = normalizeAccountRtValue(rawEntry.rt);
+    if (!email && !password && !totp && !rt) {
+        return null;
+    }
+    const rawId = stripAccountNullChars(rawEntry.id).trim().slice(0, 64);
+    let id = rawId;
+    if (!id || (usedIds && usedIds.has(id))) {
+        const seqCandidate = `acct-${Number(index) + 1}`;
+        const seqTaken = (usedIds && usedIds.has(seqCandidate))
+            || (reservedExplicitIds && reservedExplicitIds.has(seqCandidate));
+        id = !seqTaken ? seqCandidate : `acct-${crypto.randomBytes(4).toString('hex')}`;
+        while (usedIds && usedIds.has(id)) {
+            id = `acct-${crypto.randomBytes(4).toString('hex')}`;
+        }
+    }
+    if (usedIds) usedIds.add(id);
+    return {
+        id,
+        platform,
+        email,
+        password,
+        totp,
+        rt
+    };
+}
+
+export function normalizeProfileAccountEntries(rawEntries) {
+    if (!Array.isArray(rawEntries)) return [];
+    const survivingRaw = [];
+    const reservedExplicitIds = new Set();
+    for (const item of rawEntries) {
+        if (!isPlainObject(item)) continue;
+        const email = normalizeAccountEmailValue(item.email);
+        const password = normalizeAccountPasswordValue(item.password);
+        const totp = normalizeAccountTotpValue(item.totp);
+        const rt = normalizeAccountRtValue(item.rt);
+        if (!email && !password && !totp && !rt) continue;
+        const rawId = stripAccountNullChars(item.id).trim().slice(0, 64);
+        if (rawId) reservedExplicitIds.add(rawId);
+        survivingRaw.push(item);
+    }
+    const usedIds = new Set();
+    const entries = [];
+    for (let i = 0; i < survivingRaw.length; i += 1) {
+        const normalized = normalizeProfileAccountEntry(survivingRaw[i], i, usedIds, reservedExplicitIds);
+        if (normalized) entries.push(normalized);
+    }
+    return entries;
+}
+
+export function normalizeProfileAccountFields(incoming, existing = null) {
+    const src = isPlainObject(incoming) ? incoming : {};
+    if (Array.isArray(src.account_entries)) {
+        const entries = normalizeProfileAccountEntries(src.account_entries);
+        const first = entries[0] || null;
+        return {
+            account_email: first ? first.email : '',
+            account_password: first ? first.password : '',
+            account_totp: first ? first.totp : '',
+            account_rt: first ? first.rt : '',
+            account_entries: entries
+        };
+    }
+
+    const existingNorm = isPlainObject(existing) ? normalizeProfileAccountFields(existing, null) : null;
+    const existingEntries = existingNorm ? existingNorm.account_entries : [];
+
+    const accountEmail = src.account_email !== undefined
+        ? normalizeAccountEmailValue(src.account_email)
+        : (existingNorm ? existingNorm.account_email : '');
+    const accountPassword = src.account_password !== undefined
+        ? normalizeAccountPasswordValue(src.account_password)
+        : (existingNorm ? existingNorm.account_password : '');
+    const accountTotp = src.account_totp !== undefined
+        ? normalizeAccountTotpValue(src.account_totp)
+        : (existingNorm ? existingNorm.account_totp : '');
+    const accountRt = src.account_rt !== undefined
+        ? normalizeAccountRtValue(src.account_rt)
+        : (existingNorm ? existingNorm.account_rt : '');
+
+    if (accountEmail || accountPassword || accountTotp || accountRt) {
+        const tailEntries = existingEntries.slice(1).map((e) => ({ ...e }));
+        const tailIds = new Set(tailEntries.map((e) => e.id));
+        let headId = stripAccountNullChars(existingEntries[0]?.id).trim().slice(0, 64) || 'primary';
+        if (tailIds.has(headId)) {
+            headId = `acct-${crypto.randomBytes(4).toString('hex')}`;
+        }
+        const headPlatform = normalizeAccountPlatformValue(existingEntries[0]?.platform ?? '');
+        const headEntry = {
+            id: headId,
+            platform: headPlatform,
+            email: accountEmail,
+            password: accountPassword,
+            totp: accountTotp,
+            rt: accountRt
+        };
+        return {
+            account_email: accountEmail,
+            account_password: accountPassword,
+            account_totp: accountTotp,
+            account_rt: accountRt,
+            account_entries: [headEntry, ...tailEntries]
+        };
+    }
+
+    const remainingEntries = existingEntries.length > 1
+        ? existingEntries.slice(1).map((e) => ({ ...e }))
+        : [];
+    const first = remainingEntries[0] || null;
+    return {
+        account_email: first ? first.email : '',
+        account_password: first ? first.password : '',
+        account_totp: first ? first.totp : '',
+        account_rt: first ? first.rt : '',
+        account_entries: remainingEntries
+    };
+}
+
+export function extractPortableProfileMetadata(profile) {
+    const normalizedAccounts = normalizeProfileAccountFields(profile);
     const metadata = {
         id: String(profile.id),
         name: profile.name ?? '',
@@ -155,9 +309,11 @@ function extractPortableProfileMetadata(profile) {
             : null,
         start_urls: Array.isArray(profile.start_urls) ? structuredClone(profile.start_urls) : [],
         blocklists: Array.isArray(profile.blocklists) ? structuredClone(profile.blocklists) : [],
-        account_email: profile.account_email ?? '',
-        account_password: profile.account_password ?? '',
-        account_totp: profile.account_totp ?? '',
+        account_email: normalizedAccounts.account_email,
+        account_password: normalizedAccounts.account_password,
+        account_totp: normalizedAccounts.account_totp,
+        account_rt: normalizedAccounts.account_rt,
+        account_entries: structuredClone(normalizedAccounts.account_entries),
         network: isPlainObject(profile.network) ? structuredClone(profile.network) : null,
         serial_number: Number.isInteger(profile.serial_number) && profile.serial_number > 0
             ? profile.serial_number
@@ -170,6 +326,11 @@ function extractPortableProfileMetadata(profile) {
         metadata.allow_no_proxy = Boolean(profile.allow_no_proxy);
     }
     return metadata;
+}
+
+export function computePortableProfileMetadataDigest(profile) {
+    const portable = extractPortableProfileMetadata(profile);
+    return crypto.createHash('sha256').update(JSON.stringify(portable)).digest('hex');
 }
 
 function buildTarExcludeArgs() {
@@ -1861,6 +2022,7 @@ export async function importProfileSyncStream({
 
     const nowIso = new Date().toISOString();
     const rawName = String(bundle.profile.name ?? '').trim();
+    const normalizedAccounts = normalizeProfileAccountFields(bundle.profile);
     const provisionalProfile = {
         id: targetId,
         origin: 'local',
@@ -1884,9 +2046,11 @@ export async function importProfileSyncStream({
             : null,
         start_urls: Array.isArray(bundle.profile.start_urls) ? structuredClone(bundle.profile.start_urls) : [],
         blocklists: Array.isArray(bundle.profile.blocklists) ? structuredClone(bundle.profile.blocklists) : [],
-        account_email: bundle.profile.account_email ?? '',
-        account_password: bundle.profile.account_password ?? '',
-        account_totp: bundle.profile.account_totp ?? '',
+        account_email: normalizedAccounts.account_email,
+        account_password: normalizedAccounts.account_password,
+        account_totp: normalizedAccounts.account_totp,
+        account_rt: normalizedAccounts.account_rt,
+        account_entries: structuredClone(normalizedAccounts.account_entries),
         network: isPlainObject(bundle.profile.network) ? structuredClone(bundle.profile.network) : null,
         proxy_id: null,
         allow_no_proxy: bundle.profile.allow_no_proxy !== undefined
@@ -2188,6 +2352,7 @@ export async function importProfileSyncBundle({
 
     const nowIso = new Date().toISOString();
     const rawName = String(bundle.profile.name ?? '').trim();
+    const normalizedAccounts = normalizeProfileAccountFields(bundle.profile);
     const provisionalProfile = {
         id: targetId,
         origin: 'local',
@@ -2211,9 +2376,11 @@ export async function importProfileSyncBundle({
             : null,
         start_urls: Array.isArray(bundle.profile.start_urls) ? structuredClone(bundle.profile.start_urls) : [],
         blocklists: Array.isArray(bundle.profile.blocklists) ? structuredClone(bundle.profile.blocklists) : [],
-        account_email: bundle.profile.account_email ?? '',
-        account_password: bundle.profile.account_password ?? '',
-        account_totp: bundle.profile.account_totp ?? '',
+        account_email: normalizedAccounts.account_email,
+        account_password: normalizedAccounts.account_password,
+        account_totp: normalizedAccounts.account_totp,
+        account_rt: normalizedAccounts.account_rt,
+        account_entries: structuredClone(normalizedAccounts.account_entries),
         network: isPlainObject(bundle.profile.network) ? structuredClone(bundle.profile.network) : null,
         proxy_id: null,
         allow_no_proxy: bundle.profile.allow_no_proxy !== undefined

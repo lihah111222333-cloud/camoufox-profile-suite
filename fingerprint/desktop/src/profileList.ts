@@ -1,9 +1,318 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import type { CloudSyncProfile, Profile, Project, Shell } from "./api";
+import type { CloudSyncProfile, Profile, ProfileAccountEntry, Project, Shell } from "./api";
 
 // A cloud summary is display-only. It cannot be passed to an action expecting a Studio profile.
 export type CloudProfileRow = CloudSyncProfile & { origin: "cloud" };
 type Row = Profile | CloudProfileRow;
+
+export const PRESET_ACCOUNT_PLATFORMS = ["Google", "Claude", "GPT", "Proton", "GitHub"] as const;
+
+const KNOWN_PLATFORM_ALIASES: Record<string, string> = {
+  google: "Google",
+  gmail: "Google",
+  youtube: "Google",
+  claude: "Claude",
+  anthropic: "Claude",
+  gpt: "GPT",
+  chatgpt: "GPT",
+  openai: "GPT",
+  proton: "Proton",
+  protonmail: "Proton",
+  github: "GitHub",
+  gh: "GitHub",
+  cursor: "Cursor",
+  microsoft: "Microsoft",
+  outlook: "Microsoft",
+  apple: "Apple",
+  discord: "Discord",
+  telegram: "Telegram",
+  x: "X",
+  twitter: "X",
+};
+
+export function normalizeAccountPlatform(raw: string): string {
+  const trimmed = String(raw ?? "").replace(/\0/g, "").trim();
+  if (!trimmed) return "";
+  return KNOWN_PLATFORM_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function resolveProfileAccountEntries(
+  p?: {
+    account_email?: string | null;
+    account_password?: string | null;
+    account_totp?: string | null;
+    account_rt?: string | null;
+    account_entries?: ProfileAccountEntry[] | null;
+  } | null,
+): ProfileAccountEntry[] {
+  if (!p) return [];
+  if (Array.isArray(p.account_entries) && p.account_entries.length > 0) {
+    return p.account_entries
+      .filter((e) => Boolean(e && (e.email || e.password || e.totp || e.rt)))
+      .map((e, idx) => ({
+        id: (e.id && String(e.id).trim()) || `acct-${idx + 1}`,
+        platform: typeof e.platform === "string" ? e.platform : "",
+        email: e.email ?? "",
+        password: e.password ?? "",
+        totp: e.totp ?? "",
+        rt: e.rt ?? "",
+        ...(e.has_password !== undefined ? { has_password: e.has_password } : {}),
+        ...(e.has_totp !== undefined ? { has_totp: e.has_totp } : {}),
+        ...(e.has_rt !== undefined ? { has_rt: e.has_rt } : {}),
+      }));
+  }
+  if (p.account_email || p.account_password || p.account_totp || p.account_rt) {
+    return [
+      {
+        id: "primary",
+        platform: "",
+        email: p.account_email ?? "",
+        password: p.account_password ?? "",
+        totp: p.account_totp ?? "",
+        rt: p.account_rt ?? "",
+      },
+    ];
+  }
+  return [];
+}
+
+export interface ParsedSmartAccountEntry {
+  raw: string;
+  platform: string;
+  email: string;
+  password: string;
+  totp: string;
+  rt: string;
+  proxyLine: string;
+}
+
+function isEmailToken(token: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(token.trim());
+}
+
+function isProxyToken(token: string): boolean {
+  const s = token.trim();
+  if (!s) return false;
+  if (/^(?:socks5h?|socks4a?|https?):\/\/[^\s]+$/i.test(s)) return true;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}(?::[^\s:]+:[^\s:]+|@[^\s]+)?$/.test(s)) return true;
+  if (/^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,15}:\d{2,5}(?::[^\s:]+:[^\s:]+|@[^\s]+)?$/.test(s)) return true;
+  return false;
+}
+
+function isTotpToken(token: string): boolean {
+  const raw = token.trim();
+  if (!raw) return false;
+  if (raw.toLowerCase().startsWith("otpauth://")) return true;
+  const cleaned = raw.toUpperCase().replace(/[\s-]+/g, "");
+  return /^[A-Z2-7]{12,64}=*$/.test(cleaned) && /[A-Z]/.test(cleaned) && !raw.includes("@") && !raw.includes(":");
+}
+
+function isLikelyRtOnlyToken(token: string): boolean {
+  const raw = token.trim();
+  if (!raw || isEmailToken(raw) || isProxyToken(raw) || isTotpToken(raw)) return false;
+  if (/^(?:1\/\/|sk-ant-|eyJ[A-Za-z0-9_-]+\.|rt_|sess-|refresh_)/i.test(raw)) return true;
+  return raw.length >= 44 && /[/_.-]/.test(raw);
+}
+
+/**
+ * Smart single-line parser supporting:
+ * - `邮箱----密码----2FA----VT [可选代理]`
+ * - `[平台] 邮箱----密码----2FA----VT` or `平台----邮箱----密码----2FA----VT`
+ * - Tab / `|` / `,` / `;` / space / `:` separated lines, plus empty slot preservation (`email----pass--------vt`).
+ */
+export function parseSmartAccountEntryLine(rawLine: string): ParsedSmartAccountEntry | null {
+  let line = String(rawLine ?? "").replace(/\0/g, "").trim();
+  if (!line || line.startsWith("#")) return null;
+
+  let platform = "";
+  const bracketMatch = /^\[\s*([^\]]{1,40})\s*\]\s*(.+)$/.exec(line);
+  if (bracketMatch) {
+    platform = normalizeAccountPlatform(bracketMatch[1]);
+    line = bracketMatch[2].trim();
+  }
+
+  let rawSlots: string[];
+  let structured = false;
+  if (line.includes("----")) {
+    rawSlots = line.split("----").map((x) => x.trim());
+    structured = true;
+  } else if (line.includes("\t")) {
+    rawSlots = line.split("\t").map((x) => x.trim());
+    structured = true;
+  } else if (line.includes("|")) {
+    rawSlots = line.split("|").map((x) => x.trim());
+    structured = true;
+  } else if (line.includes(",") && !line.includes(" ")) {
+    rawSlots = line.split(",").map((x) => x.trim());
+    structured = true;
+  } else if (line.includes(";") && !line.includes(" ")) {
+    rawSlots = line.split(";").map((x) => x.trim());
+    structured = true;
+  } else if (/\s+/.test(line)) {
+    const words = line.split(/\s+/).filter(Boolean);
+    // Merge spaced 4-char Base32 TOTP groups (e.g. "JBSW Y3DP EHPK 3PXP") in whitespace-delimited lines
+    const merged: string[] = [];
+    for (let i = 0; i < words.length; i++) {
+      if (i >= 2 && /^[A-Z2-7]{4}$/i.test(words[i])) {
+        let j = i;
+        while (j < words.length && /^[A-Z2-7]{4}$/i.test(words[j]) && j - i < 8) j++;
+        if (j - i >= 4) {
+          merged.push(words.slice(i, j).join(" "));
+          i = j - 1;
+          continue;
+        }
+      }
+      merged.push(words[i]);
+    }
+    rawSlots = merged;
+  } else if (line.includes(":") && !line.toLowerCase().startsWith("otpauth://")) {
+    if (isProxyToken(line)) {
+      return { raw: rawLine.trim(), platform, email: "", password: "", totp: "", rt: "", proxyLine: line };
+    }
+    const otpIdx = line.toLowerCase().indexOf(":otpauth://");
+    if (otpIdx > 0) {
+      const head = line.slice(0, otpIdx).split(":").map((x) => x.trim());
+      const tail = line.slice(otpIdx + 1).trim();
+      rawSlots = [...head, tail];
+    } else {
+      rawSlots = line.split(":").map((x) => x.trim());
+    }
+    structured = true;
+  } else {
+    rawSlots = [line];
+  }
+
+  let proxyLine = "";
+  const slots: string[] = [];
+  for (const tok of rawSlots) {
+    if (tok && !proxyLine && isProxyToken(tok)) {
+      proxyLine = tok;
+    } else {
+      slots.push(tok);
+    }
+  }
+
+  // Detect leading platform column when followed by an email column (e.g. "Claude----user@x.com----pass...")
+  if (
+    !platform &&
+    slots.length >= 2 &&
+    slots[0] &&
+    !isEmailToken(slots[0]) &&
+    !isTotpToken(slots[0]) &&
+    !isLikelyRtOnlyToken(slots[0]) &&
+    slots[0].length <= 32 &&
+    (isEmailToken(slots[1]) || KNOWN_PLATFORM_ALIASES[slots[0].toLowerCase()] !== undefined)
+  ) {
+    if (isEmailToken(slots[1])) {
+      platform = normalizeAccountPlatform(slots.shift()!);
+    }
+  }
+
+  let email = "";
+  let password = "";
+  let totp = "";
+  let rt = "";
+
+  if (structured) {
+    const emailIdx = slots.findIndex((s) => Boolean(s && isEmailToken(s)));
+    if (emailIdx >= 0) {
+      email = slots[emailIdx];
+      const after = slots.slice(emailIdx + 1);
+      password = after[0] ?? "";
+      const rest = after.slice(1);
+      // Skip optional recovery email column if followed by TOTP or RT (e.g. email----pass----recovery@x.com----totp----rt)
+      if (rest.length >= 2 && rest[0] && isEmailToken(rest[0])) {
+        rest.shift();
+      }
+      if (rest.length === 1) {
+        const only = rest[0] ?? "";
+        if (isLikelyRtOnlyToken(only)) {
+          rt = only;
+        } else {
+          totp = only;
+        }
+      } else if (rest.length >= 2) {
+        const c1 = rest[0] ?? "";
+        const c2 = rest.slice(1).find((x) => x.length > 0) ?? "";
+        if (!c1 && c2) {
+          rt = c2;
+        } else if (c1 && !c2 && isLikelyRtOnlyToken(c1)) {
+          rt = c1;
+        } else {
+          totp = c1;
+          rt = c2;
+        }
+      }
+    } else {
+      email = slots[0] ?? "";
+      password = slots[1] ?? "";
+      const c1 = slots[2] ?? "";
+      const c2 = slots.slice(3).find((x) => x.length > 0) ?? "";
+      if (!c1 && c2) {
+        rt = c2;
+      } else if (c1 && !c2 && isLikelyRtOnlyToken(c1)) {
+        rt = c1;
+      } else {
+        totp = c1;
+        rt = c2;
+      }
+    }
+  } else {
+    const remaining: string[] = [];
+    for (const tok of slots) {
+      if (!tok) continue;
+      if (!email && isEmailToken(tok)) {
+        email = tok;
+      } else {
+        remaining.push(tok);
+      }
+    }
+    if (!email && remaining.length > 0 && !isTotpToken(remaining[0]) && !isLikelyRtOnlyToken(remaining[0])) {
+      email = remaining.shift()!;
+    }
+    if (remaining.length > 0) {
+      if (remaining.length === 1 && (isTotpToken(remaining[0]) || isLikelyRtOnlyToken(remaining[0]))) {
+        const single = remaining.shift()!;
+        if (isLikelyRtOnlyToken(single)) rt = single;
+        else totp = single;
+      } else {
+        password = remaining.shift()!;
+      }
+    }
+    for (const tok of remaining) {
+      if (isEmailToken(tok) && remaining.length > 1) continue;
+      if (!totp && isTotpToken(tok)) {
+        totp = tok;
+      } else if (!rt && isLikelyRtOnlyToken(tok)) {
+        rt = tok;
+      } else if (!totp) {
+        totp = tok;
+      } else if (!rt) {
+        rt = tok;
+      }
+    }
+  }
+
+  if (!email && !password && !totp && !rt && !proxyLine) return null;
+  return {
+    raw: rawLine.trim(),
+    platform,
+    email,
+    password,
+    totp,
+    rt,
+    proxyLine,
+  };
+}
+
+export function parseSmartAccountEntryBatch(text: string): ParsedSmartAccountEntry[] {
+  const out: ParsedSmartAccountEntry[] = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const parsed = parseSmartAccountEntryLine(line);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
 
 export type SortDirection = "asc" | "desc";
 export interface SortOrder<K extends string> {
@@ -131,16 +440,27 @@ export function filterProfiles<T extends Row>(
   profiles: T[], query: string, tag: string, stage: string, openOnly: boolean,
 ): T[] {
   const q = query.trim().toLowerCase();
+  const qTerms = q ? q.split(/\s+/).filter(Boolean) : [];
   return profiles.filter(p => {
     if (openOnly && !isProfileActive(p)) return false;
     if (tag && (tag === "\u0000none" ? p.tags.length > 0 : !p.tags.includes(tag))) return false;
     if (stage && (stage === "\u0000none" ? !!p.status : (p.status ?? "").trim().toLowerCase() !== stage)) return false;
-    return !q || [
+    if (!q) return true;
+    const entryTokens: string[] = [];
+    if (Array.isArray(p.account_entries)) {
+      for (const entry of p.account_entries) {
+        if (!entry) continue;
+        if (entry.platform) entryTokens.push(entry.platform);
+        if (entry.email) entryTokens.push(entry.email);
+      }
+    }
+    const haystack = [
       p.serial_number != null ? `#${p.serial_number}` : "",
-      p.name, p.account_email, p.project_name,
+      p.name, p.account_email, ...entryTokens, p.project_name,
       p.origin === "cloud" ? p.proxy_label : p.proxy?.display,
       p.origin === "cloud" ? "" : p.persona_id,
       ...p.tags,
-    ].join(" ").toLowerCase().includes(q);
+    ].join(" ").toLowerCase();
+    return haystack.includes(q) || (qTerms.length > 1 && qTerms.every((term) => haystack.includes(term)));
   });
 }

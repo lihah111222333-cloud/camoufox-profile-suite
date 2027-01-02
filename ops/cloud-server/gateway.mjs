@@ -315,15 +315,241 @@ const SYNC_MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 const SYNC_RPC_TIMEOUT_MS = 120_000;
 
 const EDIT_PROFILE_FIELDS = ['name', 'notes', 'status', 'tags', 'account_email'];
-const REVEAL_SECRET_FIELDS = ['account_password', 'account_totp'];
+const REVEAL_SECRET_FIELDS = ['account_password', 'account_totp', 'account_rt'];
 const EDIT_FINGERPRINT_FIELDS = ['persona_id', 'overrides', 'fp_seed', 'timezone', 'languages', 'start_urls', 'blocklists'];
 const EDIT_PROXY_FIELDS = ['proxy_id'];
 
 const PROFILE_SECRET_MASK = '••••••••';
-const PROFILE_REVEAL_SUPPORTED_FIELDS = new Set(['password', 'totp_code', 'totp_secret', 'otpauth_uri']);
+const PROFILE_MAX_ACCOUNT_ENTRIES = 50;
+const PROFILE_REVEAL_SUPPORTED_FIELDS = new Set([
+    'password',
+    'totp_code',
+    'totp_secret',
+    'otpauth_uri',
+    'rt',
+    'refresh_token',
+    'vt'
+]);
 const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const TOTP_INVALID_FORMAT_ERROR = '2FA 密钥格式无效，请输入有效的 Base32 种子或 otpauth:// 链接';
 const TOTP_CORRUPT_SAVED_ERROR = '该环境保存的 2FA 密钥格式无效，请重新编辑保存';
+
+function cleanProfileEntryText(raw, maxLen = 320, { trim = true } = {}) {
+    if (raw === null || raw === undefined) return '';
+    const stripped = String(raw).replace(/\0/g, '');
+    const normalized = trim ? stripped.trim() : stripped;
+    return normalized.slice(0, maxLen);
+}
+
+function extractProfileAccountEntries(profile) {
+    if (!profile || typeof profile !== 'object') return [];
+    const usedIds = new Set();
+    const allocEntryId = (rawId, idx) => {
+        const fallback = idx === 0 ? 'primary' : `acct-${idx + 1}`;
+        let base = cleanProfileEntryText(rawId, 64) || fallback;
+        let candidate = base;
+        let suffix = 2;
+        while (usedIds.has(candidate)) {
+            candidate = `${base.slice(0, 56)}-${suffix}`;
+            suffix += 1;
+        }
+        usedIds.add(candidate);
+        return candidate;
+    };
+
+    if (Array.isArray(profile.account_entries) && profile.account_entries.length > 0) {
+        const normalized = [];
+        for (let i = 0; i < profile.account_entries.length; i += 1) {
+            const item = profile.account_entries[i];
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const platform = cleanProfileEntryText(item.platform, 64);
+            const email = cleanProfileEntryText(item.email, 320);
+            const password = item.password === PROFILE_SECRET_MASK
+                ? ''
+                : cleanProfileEntryText(item.password, 2048, { trim: false });
+            const totp = item.totp === PROFILE_SECRET_MASK
+                ? ''
+                : cleanProfileEntryText(item.totp, 2048);
+            const rt = item.rt === PROFILE_SECRET_MASK
+                ? ''
+                : cleanProfileEntryText(item.rt, 16384);
+            if (!email && !password && !totp && !rt) continue;
+            const id = allocEntryId(item.id || (i === 0 ? 'acct-1' : `acct-${i + 1}`), normalized.length);
+            normalized.push({ id, platform, email, password, totp, rt });
+        }
+        if (normalized.length > 0) {
+            return normalized;
+        }
+    }
+
+    const legacyEmail = cleanProfileEntryText(profile.account_email, 320);
+    const legacyPassword = profile.account_password === PROFILE_SECRET_MASK
+        ? ''
+        : cleanProfileEntryText(profile.account_password, 2048, { trim: false });
+    const legacyTotp = profile.account_totp === PROFILE_SECRET_MASK
+        ? ''
+        : cleanProfileEntryText(profile.account_totp, 2048);
+    const legacyRt = profile.account_rt === PROFILE_SECRET_MASK
+        ? ''
+        : cleanProfileEntryText(profile.account_rt, 16384);
+    if (legacyEmail || legacyPassword || legacyTotp || legacyRt) {
+        return [{
+            id: 'primary',
+            platform: '',
+            email: legacyEmail,
+            password: legacyPassword,
+            totp: legacyTotp,
+            rt: legacyRt
+        }];
+    }
+    return [];
+}
+
+function matchExistingProfileAccountEntry(existingEntries, rawId, idx) {
+    if (!Array.isArray(existingEntries) || existingEntries.length === 0) return null;
+    const cleanId = cleanProfileEntryText(rawId, 64);
+    if (cleanId) {
+        const direct = existingEntries.find((e) => e.id === cleanId);
+        if (direct) return direct;
+        if (cleanId === 'primary' && existingEntries[0]) return existingEntries[0];
+    }
+    if (idx === 0 && existingEntries.length === 1 && existingEntries[0].id === 'primary') {
+        return existingEntries[0];
+    }
+    return null;
+}
+
+function stripProfileBundleSecrets(profileObj) {
+    if (!profileObj || typeof profileObj !== 'object') return profileObj;
+    const next = {
+        ...profileObj,
+        account_password: '',
+        account_totp: '',
+        account_rt: ''
+    };
+    if (Array.isArray(profileObj.account_entries)) {
+        next.account_entries = profileObj.account_entries.map((entry) => (
+            entry && typeof entry === 'object' && !Array.isArray(entry)
+                ? { ...entry, password: '', totp: '', rt: '' }
+                : entry
+        ));
+    }
+    return next;
+}
+
+function mergeSyncPushProfileCredentials(incomingProfile, existingProfile, { canEditProfile = true, canRevealSecrets = true } = {}) {
+    const incoming = (incomingProfile && typeof incomingProfile === 'object') ? incomingProfile : {};
+    if (!existingProfile) {
+        const baseEntries = extractProfileAccountEntries(incoming);
+        const finalEntries = canRevealSecrets
+            ? baseEntries
+            : baseEntries
+                .map((e) => ({ ...e, password: '', totp: '', rt: '' }))
+                .filter((e) => Boolean(e.email));
+        const first = finalEntries[0] || null;
+        return {
+            account_email: first ? first.email : cleanProfileEntryText(incoming.account_email, 320),
+            account_password: canRevealSecrets ? (first ? first.password : '') : '',
+            account_totp: canRevealSecrets ? (first ? first.totp : '') : '',
+            account_rt: canRevealSecrets ? (first ? first.rt : '') : '',
+            account_entries: finalEntries
+        };
+    }
+
+    const existingEntries = extractProfileAccountEntries(existingProfile);
+    if (!canEditProfile) {
+        const first = existingEntries[0] || null;
+        return {
+            account_email: existingProfile.account_email ?? (first ? first.email : ''),
+            account_password: existingProfile.account_password ?? (first ? first.password : ''),
+            account_totp: existingProfile.account_totp ?? (first ? first.totp : ''),
+            account_rt: existingProfile.account_rt ?? (first ? first.rt : ''),
+            account_entries: existingEntries
+        };
+    }
+
+    if (Array.isArray(incoming.account_entries)) {
+        const usedIds = new Set();
+        const mergedEntries = [];
+        const matchedExistingIds = new Set();
+        for (let i = 0; i < Math.min(incoming.account_entries.length, PROFILE_MAX_ACCOUNT_ENTRIES); i += 1) {
+            const rawItem = incoming.account_entries[i];
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+            const matched = matchExistingProfileAccountEntry(existingEntries, rawItem.id, i);
+            if (matched) matchedExistingIds.add(matched.id);
+            let id = cleanProfileEntryText(rawItem.id, 64) || matched?.id || `acct-${i + 1}`;
+            if (usedIds.has(id)) id = `${id.slice(0, 56)}-${i + 1}`;
+            usedIds.add(id);
+            const platform = cleanProfileEntryText(rawItem.platform, 64);
+            const email = cleanProfileEntryText(rawItem.email, 320);
+            const rawPw = rawItem.password === PROFILE_SECRET_MASK ? '' : cleanProfileEntryText(rawItem.password, 2048, { trim: false });
+            const rawTotp = rawItem.totp === PROFILE_SECRET_MASK ? '' : cleanProfileEntryText(rawItem.totp, 2048);
+            const rawRt = rawItem.rt === PROFILE_SECRET_MASK ? '' : cleanProfileEntryText(rawItem.rt, 16384);
+            const password = canRevealSecrets
+                ? (rawItem.password === PROFILE_SECRET_MASK ? (matched?.password || '') : (rawPw || matched?.password || ''))
+                : (matched?.password || '');
+            const totp = canRevealSecrets
+                ? (rawItem.totp === PROFILE_SECRET_MASK ? (matched?.totp || '') : (rawTotp || matched?.totp || ''))
+                : (matched?.totp || '');
+            const rt = canRevealSecrets
+                ? (rawItem.rt === PROFILE_SECRET_MASK ? (matched?.rt || '') : (rawRt || matched?.rt || ''))
+                : (matched?.rt || '');
+            if (!email && !password && !totp && !rt) continue;
+            mergedEntries.push({ id, platform, email, password, totp, rt });
+        }
+        if (!canRevealSecrets) {
+            for (const oldEntry of existingEntries) {
+                if (!matchedExistingIds.has(oldEntry.id) && (oldEntry.password || oldEntry.totp || oldEntry.rt)) {
+                    let id = oldEntry.id;
+                    if (usedIds.has(id)) id = `${id.slice(0, 56)}-keep`;
+                    usedIds.add(id);
+                    mergedEntries.push({ ...oldEntry, id });
+                }
+            }
+        }
+        const first = mergedEntries[0] || null;
+        return {
+            account_email: first ? first.email : '',
+            account_password: first ? first.password : '',
+            account_totp: first ? first.totp : '',
+            account_rt: first ? first.rt : '',
+            account_entries: mergedEntries
+        };
+    }
+
+    const nextEmail = incoming.account_email !== undefined
+        ? cleanProfileEntryText(incoming.account_email, 320)
+        : (existingProfile.account_email ?? existingEntries[0]?.email ?? '');
+    const inPw = incoming.account_password === PROFILE_SECRET_MASK ? '' : cleanProfileEntryText(incoming.account_password, 2048, { trim: false });
+    const inTotp = incoming.account_totp === PROFILE_SECRET_MASK ? '' : cleanProfileEntryText(incoming.account_totp, 2048);
+    const inRt = incoming.account_rt === PROFILE_SECRET_MASK ? '' : cleanProfileEntryText(incoming.account_rt, 16384);
+    const prevPw = existingProfile.account_password ?? existingEntries[0]?.password ?? '';
+    const prevTotp = existingProfile.account_totp ?? existingEntries[0]?.totp ?? '';
+    const prevRt = existingProfile.account_rt ?? existingEntries[0]?.rt ?? '';
+    const nextPassword = canRevealSecrets && inPw ? inPw : prevPw;
+    const nextTotp = canRevealSecrets && inTotp ? inTotp : prevTotp;
+    const nextRt = canRevealSecrets && inRt ? inRt : prevRt;
+
+    const restEntries = existingEntries.slice(1);
+    const mergedEntries = (nextEmail || nextPassword || nextTotp || nextRt)
+        ? [{
+            id: existingEntries[0]?.id || 'primary',
+            platform: existingEntries[0]?.platform || '',
+            email: nextEmail,
+            password: nextPassword,
+            totp: nextTotp,
+            rt: nextRt
+        }, ...restEntries]
+        : restEntries;
+    const first = mergedEntries[0] || null;
+    return {
+        account_email: first ? first.email : '',
+        account_password: first ? first.password : '',
+        account_totp: first ? first.totp : '',
+        account_rt: first ? first.rt : '',
+        account_entries: mergedEntries
+    };
+}
 
 function decodeProfileBase32Seed(rawSeed) {
     if (typeof rawSeed !== 'string') return null;
@@ -1293,10 +1519,36 @@ function clearLoginFailure(key) {
 
 function redactProfileForUser(profile, perms, activeSession, { redactProxy = true, localLease = null, allowRawSecretReveal = true } = {}) {
     const canReveal = Boolean(allowRawSecretReveal) && perms.includes('reveal_secrets');
+    const entries = extractProfileAccountEntries(profile);
+    const firstEntry = entries[0] || null;
+    const rawAccountEmail = profile.account_email || (firstEntry ? firstEntry.email : '') || '';
+    const rawAccountPassword = profile.account_password || (firstEntry ? firstEntry.password : '') || '';
+    const rawAccountTotp = profile.account_totp || (firstEntry ? firstEntry.totp : '') || '';
+    const rawAccountRt = profile.account_rt || (firstEntry ? firstEntry.rt : '') || '';
+    const hasPassword = Boolean(rawAccountPassword || entries.some((e) => Boolean(e.password)));
+    const hasTotp = Boolean(rawAccountTotp || entries.some((e) => Boolean(e.totp)));
+    const hasRt = Boolean(rawAccountRt || entries.some((e) => Boolean(e.rt)));
+
     const copy = {
         ...profile,
-        has_password: Boolean(profile.account_password),
-        has_totp: Boolean(profile.account_totp),
+        account_email: rawAccountEmail,
+        account_password: rawAccountPassword,
+        account_totp: rawAccountTotp,
+        account_rt: rawAccountRt,
+        has_password: hasPassword,
+        has_totp: hasTotp,
+        has_rt: hasRt,
+        account_entries: entries.map((e) => ({
+            id: e.id,
+            platform: e.platform,
+            email: e.email,
+            has_password: Boolean(e.password),
+            has_totp: Boolean(e.totp),
+            has_rt: Boolean(e.rt),
+            password: canReveal ? (e.password || '') : (e.password ? PROFILE_SECRET_MASK : ''),
+            totp: canReveal ? (e.totp || '') : (e.totp ? PROFILE_SECRET_MASK : ''),
+            rt: canReveal ? (e.rt || '') : (e.rt ? PROFILE_SECRET_MASK : '')
+        })),
         permissions: perms,
         allow_no_proxy: false,
         cloud_session: activeSession
@@ -1320,8 +1572,9 @@ function redactProfileForUser(profile, perms, activeSession, { redactProxy = tru
             : null
     };
     if (!canReveal) {
-        copy.account_password = copy.account_password ? '••••••••' : '';
-        copy.account_totp = copy.account_totp ? '••••••••' : '';
+        copy.account_password = copy.account_password ? PROFILE_SECRET_MASK : '';
+        copy.account_totp = copy.account_totp ? PROFILE_SECRET_MASK : '';
+        copy.account_rt = copy.account_rt ? PROFILE_SECRET_MASK : '';
         if ((redactProxy || !allowRawSecretReveal) && copy.proxy && typeof copy.proxy === 'object') {
             copy.proxy = {
                 ...copy.proxy,
@@ -7240,6 +7493,7 @@ export function createCloudGateway({
             let sanitizedPayload;
             let effectivePerms;
             let isCredentialOnlyUpdate = false;
+            let isNoteOnlyUpdate = false;
             let canManageCredentials = false;
 
             if (existing) {
@@ -7250,7 +7504,7 @@ export function createCloudGateway({
                     && (perms.includes('view') || perms.includes('launch'))
                     && body.notes !== undefined
                     && [
-                        'name', 'status', 'tags', 'account_email',
+                        'name', 'status', 'tags', 'account_email', 'account_entries',
                         ...REVEAL_SECRET_FIELDS,
                         ...EDIT_FINGERPRINT_FIELDS,
                         ...EDIT_PROXY_FIELDS,
@@ -7258,6 +7512,7 @@ export function createCloudGateway({
                     ].every((f) => body[f] === undefined || JSON.stringify(body[f]) === JSON.stringify(existing[f]));
 
                 if (canNoteOnly) {
+                    isNoteOnlyUpdate = true;
                     const cleanNotes = body.notes === null
                         ? ''
                         : String(body.notes).replace(/\0/g, '').trim().slice(0, 2000);
@@ -7281,8 +7536,18 @@ export function createCloudGateway({
                     canManageCredentials = hasRevealPerm;
 
                     const bodyKeys = Object.keys(body);
-                    const credOnlyAllowedKeys = new Set(['id', 'account_email', 'account_password', 'account_totp']);
-                    const touchesSecretField = body.account_password !== undefined || body.account_totp !== undefined;
+                    const credOnlyAllowedKeys = new Set([
+                        'id',
+                        'account_email',
+                        'account_password',
+                        'account_totp',
+                        'account_rt',
+                        'account_entries'
+                    ]);
+                    const touchesSecretField = body.account_password !== undefined
+                        || body.account_totp !== undefined
+                        || body.account_rt !== undefined
+                        || body.account_entries !== undefined;
                     isCredentialOnlyUpdate = bodyKeys.length > 0 && bodyKeys.every((k) => credOnlyAllowedKeys.has(k));
                     if (isCredentialOnlyUpdate && touchesSecretField && !hasRevealPerm) {
                         sendJson(res, 403, { error: '无权修改此环境的账号凭据' });
@@ -7328,6 +7593,9 @@ export function createCloudGateway({
                         for (const f of EDIT_PROFILE_FIELDS) {
                             if (body[f] !== undefined) sanitizedPayload[f] = body[f];
                         }
+                        if (body.account_entries !== undefined) {
+                            sanitizedPayload.account_entries = body.account_entries;
+                        }
                         if (hasRevealPerm) {
                             for (const f of REVEAL_SECRET_FIELDS) {
                                 if (body[f] !== undefined) sanitizedPayload[f] = body[f];
@@ -7335,6 +7603,7 @@ export function createCloudGateway({
                         } else {
                             sanitizedPayload.account_password = existing.account_password;
                             sanitizedPayload.account_totp = existing.account_totp;
+                            sanitizedPayload.account_rt = existing.account_rt;
                         }
                         if (hasFingerprintPerm) {
                             for (const f of EDIT_FINGERPRINT_FIELDS) {
@@ -7361,6 +7630,7 @@ export function createCloudGateway({
                     const allowedOnCreate = new Set([
                         'project_id',
                         'preferred_os',
+                        'account_entries',
                         ...EDIT_PROFILE_FIELDS,
                         ...EDIT_PROXY_FIELDS,
                         ...EDIT_FINGERPRINT_FIELDS,
@@ -7393,78 +7663,258 @@ export function createCloudGateway({
                 }
             }
 
-            if (sanitizedPayload.account_email !== undefined) {
-                sanitizedPayload.account_email = sanitizedPayload.account_email === null
-                    ? ''
-                    : String(sanitizedPayload.account_email).replace(/\0/g, '').trim();
-            }
+            const existingEntries = existing ? extractProfileAccountEntries(existing) : [];
+            let normalizedEntries = existingEntries;
 
-            if (existing) {
-                if (!canManageCredentials) {
-                    sanitizedPayload.account_password = existing.account_password ?? '';
-                    sanitizedPayload.account_totp = existing.account_totp ?? '';
-                } else {
-                    if (body.account_password === undefined || body.account_password === PROFILE_SECRET_MASK) {
-                        sanitizedPayload.account_password = existing.account_password ?? '';
-                    } else if (body.account_password === null || body.account_password === '') {
-                        sanitizedPayload.account_password = '';
+            if (existing && isNoteOnlyUpdate) {
+                // canNoteOnly path: keep existing credentials untouched
+                sanitizedPayload.account_email = existing.account_email ?? (existingEntries[0]?.email || '');
+                sanitizedPayload.account_password = existing.account_password ?? (existingEntries[0]?.password || '');
+                sanitizedPayload.account_totp = existing.account_totp ?? (existingEntries[0]?.totp || '');
+                sanitizedPayload.account_rt = existing.account_rt ?? (existingEntries[0]?.rt || '');
+                if (existing.account_entries !== undefined || existingEntries.length > 0) {
+                    sanitizedPayload.account_entries = existingEntries;
+                }
+            } else if (body.account_entries !== undefined) {
+                if (body.account_entries !== null && !Array.isArray(body.account_entries)) {
+                    sendJson(res, 400, { error: 'account_entries 格式无效，必须为数组' });
+                    return;
+                }
+                const rawList = Array.isArray(body.account_entries) ? body.account_entries : [];
+                if (rawList.length > PROFILE_MAX_ACCOUNT_ENTRIES) {
+                    sendJson(res, 400, { error: `单个环境最多支持绑定 ${PROFILE_MAX_ACCOUNT_ENTRIES} 组平台账号` });
+                    return;
+                }
+                const usedIds = new Set();
+                const matchedExistingIds = new Set();
+                const builtEntries = [];
+
+                for (let idx = 0; idx < rawList.length; idx += 1) {
+                    const item = rawList[idx];
+                    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                        sendJson(res, 400, { error: '平台账号条目格式无效' });
+                        return;
+                    }
+                    const matchedExisting = existing
+                        ? matchExistingProfileAccountEntry(existingEntries, item.id, idx)
+                        : null;
+                    if (matchedExisting) {
+                        matchedExistingIds.add(matchedExisting.id);
+                    }
+                    const rawId = typeof item.id === 'string' ? cleanProfileEntryText(item.id, 64) : '';
+                    let entryId = rawId || matchedExisting?.id || `acct-${idx + 1}`;
+                    if (usedIds.has(entryId)) {
+                        entryId = `${entryId.slice(0, 56)}-${idx + 1}`;
+                    }
+                    usedIds.add(entryId);
+
+                    const platform = cleanProfileEntryText(item.platform, 64);
+                    const email = cleanProfileEntryText(item.email, 320);
+                    let password = '';
+                    let totp = '';
+                    let rt = '';
+
+                    if (!canManageCredentials) {
+                        password = matchedExisting ? String(matchedExisting.password || '') : '';
+                        totp = matchedExisting ? String(matchedExisting.totp || '') : '';
+                        rt = matchedExisting ? String(matchedExisting.rt || '') : '';
+                    } else {
+                        if (item.password === undefined || item.password === PROFILE_SECRET_MASK) {
+                            password = matchedExisting ? String(matchedExisting.password || '') : '';
+                        } else if (item.password === null || item.password === '') {
+                            password = '';
+                        } else if (typeof item.password !== 'string') {
+                            sendJson(res, 400, { error: '登录密码格式无效' });
+                            return;
+                        } else {
+                            password = cleanProfileEntryText(item.password, 2048, { trim: false });
+                        }
+
+                        if (item.totp === undefined || item.totp === PROFILE_SECRET_MASK) {
+                            totp = matchedExisting ? String(matchedExisting.totp || '') : '';
+                        } else if (item.totp === null || item.totp === '') {
+                            totp = '';
+                        } else if (typeof item.totp !== 'string') {
+                            const entryPrefix = platform
+                                ? `平台「${platform}」`
+                                : (rawList.length > 1 ? `账号 #${idx + 1} ` : '');
+                            sendJson(res, 400, { error: `${entryPrefix}${TOTP_INVALID_FORMAT_ERROR}` });
+                            return;
+                        } else {
+                            const trimmedTotp = cleanProfileEntryText(item.totp, 2048);
+                            if (!trimmedTotp) {
+                                totp = '';
+                            } else if (matchedExisting && trimmedTotp === matchedExisting.totp) {
+                                totp = matchedExisting.totp;
+                            } else {
+                                const labelFallback = [platform, email || sanitizedPayload.name || existing?.id || 'Account']
+                                    .filter(Boolean)
+                                    .join(':');
+                                const parsedTotp = parseAndValidateProfileTotp(trimmedTotp, { labelFallback });
+                                if (!parsedTotp.ok) {
+                                    const entryPrefix = platform
+                                        ? `平台「${platform}」`
+                                        : (rawList.length > 1 ? `账号 #${idx + 1} ` : '');
+                                    sendJson(res, 400, { error: `${entryPrefix}${parsedTotp.error}` });
+                                    return;
+                                }
+                                totp = parsedTotp.normalized;
+                            }
+                        }
+
+                        if (item.rt === undefined || item.rt === PROFILE_SECRET_MASK) {
+                            rt = matchedExisting ? String(matchedExisting.rt || '') : '';
+                        } else if (item.rt === null || item.rt === '') {
+                            rt = '';
+                        } else if (typeof item.rt !== 'string') {
+                            sendJson(res, 400, { error: 'VT / RT Token 格式无效' });
+                            return;
+                        } else {
+                            rt = cleanProfileEntryText(item.rt, 16384);
+                        }
+                    }
+
+                    if (!email && !password && !totp && !rt) continue;
+                    builtEntries.push({ id: entryId, platform, email, password, totp, rt });
+                }
+
+                if (existing && !canManageCredentials) {
+                    for (const oldEntry of existingEntries) {
+                        if (!matchedExistingIds.has(oldEntry.id) && (oldEntry.password || oldEntry.totp || oldEntry.rt)) {
+                            let keepId = oldEntry.id;
+                            if (usedIds.has(keepId)) keepId = `${keepId.slice(0, 56)}-keep`;
+                            usedIds.add(keepId);
+                            builtEntries.push({ ...oldEntry, id: keepId });
+                        }
+                    }
+                }
+
+                normalizedEntries = builtEntries;
+                const first = normalizedEntries[0] || null;
+                sanitizedPayload.account_entries = normalizedEntries;
+                sanitizedPayload.account_email = first ? first.email : '';
+                sanitizedPayload.account_password = first ? first.password : '';
+                sanitizedPayload.account_totp = first ? first.totp : '';
+                sanitizedPayload.account_rt = first ? first.rt : '';
+            } else {
+                const nextEmail = sanitizedPayload.account_email !== undefined
+                    ? cleanProfileEntryText(sanitizedPayload.account_email, 320)
+                    : (existing ? cleanProfileEntryText(existing.account_email || existingEntries[0]?.email, 320) : '');
+                let nextPassword = '';
+                let nextTotp = '';
+                let nextRt = '';
+
+                if (existing) {
+                    const prevPw = String(existing.account_password ?? existingEntries[0]?.password ?? '');
+                    const prevTotp = String(existing.account_totp ?? existingEntries[0]?.totp ?? '');
+                    const prevRt = String(existing.account_rt ?? existingEntries[0]?.rt ?? '');
+                    if (!canManageCredentials) {
+                        nextPassword = prevPw;
+                        nextTotp = prevTotp;
+                        nextRt = prevRt;
+                    } else {
+                        if (body.account_password === undefined || body.account_password === PROFILE_SECRET_MASK) {
+                            nextPassword = prevPw;
+                        } else if (body.account_password === null || body.account_password === '') {
+                            nextPassword = '';
+                        } else if (typeof body.account_password !== 'string') {
+                            sendJson(res, 400, { error: '登录密码格式无效' });
+                            return;
+                        } else {
+                            nextPassword = body.account_password.replace(/\0/g, '').trim().slice(0, 2048);
+                        }
+
+                        if (body.account_totp === undefined || body.account_totp === PROFILE_SECRET_MASK) {
+                            nextTotp = prevTotp;
+                        } else if (body.account_totp === null || body.account_totp === '') {
+                            nextTotp = '';
+                        } else {
+                            const parsedTotp = parseAndValidateProfileTotp(body.account_totp, {
+                                labelFallback: nextEmail || sanitizedPayload.name || existing.id
+                            });
+                            if (!parsedTotp.ok) {
+                                sendJson(res, 400, { error: parsedTotp.error });
+                                return;
+                            }
+                            nextTotp = parsedTotp.normalized;
+                        }
+
+                        if (body.account_rt === undefined || body.account_rt === PROFILE_SECRET_MASK) {
+                            nextRt = prevRt;
+                        } else if (body.account_rt === null || body.account_rt === '') {
+                            nextRt = '';
+                        } else if (typeof body.account_rt !== 'string') {
+                            sendJson(res, 400, { error: 'VT / RT Token 格式无效' });
+                            return;
+                        } else {
+                            nextRt = cleanProfileEntryText(body.account_rt, 16384);
+                        }
+                    }
+                } else if (canManageCredentials) {
+                    if (
+                        body.account_password === undefined
+                        || body.account_password === null
+                        || body.account_password === ''
+                        || body.account_password === PROFILE_SECRET_MASK
+                    ) {
+                        nextPassword = '';
                     } else if (typeof body.account_password !== 'string') {
                         sendJson(res, 400, { error: '登录密码格式无效' });
                         return;
                     } else {
-                        sanitizedPayload.account_password = body.account_password.replace(/\0/g, '').trim();
+                        nextPassword = body.account_password.replace(/\0/g, '').trim().slice(0, 2048);
                     }
 
-                    if (body.account_totp === undefined || body.account_totp === PROFILE_SECRET_MASK) {
-                        sanitizedPayload.account_totp = existing.account_totp ?? '';
-                    } else if (body.account_totp === null || body.account_totp === '') {
-                        sanitizedPayload.account_totp = '';
+                    if (
+                        body.account_totp === undefined
+                        || body.account_totp === null
+                        || body.account_totp === ''
+                        || body.account_totp === PROFILE_SECRET_MASK
+                    ) {
+                        nextTotp = '';
                     } else {
                         const parsedTotp = parseAndValidateProfileTotp(body.account_totp, {
-                            labelFallback: sanitizedPayload.account_email || sanitizedPayload.name || existing.id
+                            labelFallback: nextEmail || sanitizedPayload.name || 'Account'
                         });
                         if (!parsedTotp.ok) {
                             sendJson(res, 400, { error: parsedTotp.error });
                             return;
                         }
-                        sanitizedPayload.account_totp = parsedTotp.normalized;
+                        nextTotp = parsedTotp.normalized;
                     }
-                }
-            } else if (canManageCredentials) {
-                if (
-                    body.account_password === undefined
-                    || body.account_password === null
-                    || body.account_password === ''
-                    || body.account_password === PROFILE_SECRET_MASK
-                ) {
-                    sanitizedPayload.account_password = '';
-                } else if (typeof body.account_password !== 'string') {
-                    sendJson(res, 400, { error: '登录密码格式无效' });
-                    return;
-                } else {
-                    sanitizedPayload.account_password = body.account_password.replace(/\0/g, '').trim();
+
+                    if (
+                        body.account_rt === undefined
+                        || body.account_rt === null
+                        || body.account_rt === ''
+                        || body.account_rt === PROFILE_SECRET_MASK
+                    ) {
+                        nextRt = '';
+                    } else if (typeof body.account_rt !== 'string') {
+                        sendJson(res, 400, { error: 'VT / RT Token 格式无效' });
+                        return;
+                    } else {
+                        nextRt = cleanProfileEntryText(body.account_rt, 16384);
+                    }
                 }
 
-                if (
-                    body.account_totp === undefined
-                    || body.account_totp === null
-                    || body.account_totp === ''
-                    || body.account_totp === PROFILE_SECRET_MASK
-                ) {
-                    sanitizedPayload.account_totp = '';
-                } else {
-                    const parsedTotp = parseAndValidateProfileTotp(body.account_totp, {
-                        labelFallback: sanitizedPayload.account_email || sanitizedPayload.name || 'Account'
-                    });
-                    if (!parsedTotp.ok) {
-                        sendJson(res, 400, { error: parsedTotp.error });
-                        return;
-                    }
-                    sanitizedPayload.account_totp = parsedTotp.normalized;
-                }
-            } else {
-                delete sanitizedPayload.account_password;
-                delete sanitizedPayload.account_totp;
+                const restEntries = existingEntries.slice(1);
+                normalizedEntries = (nextEmail || nextPassword || nextTotp || nextRt)
+                    ? [{
+                        id: existingEntries[0]?.id || 'primary',
+                        platform: existingEntries[0]?.platform || '',
+                        email: nextEmail,
+                        password: nextPassword,
+                        totp: nextTotp,
+                        rt: nextRt
+                    }, ...restEntries]
+                    : restEntries;
+                const first = normalizedEntries[0] || null;
+                sanitizedPayload.account_entries = normalizedEntries;
+                sanitizedPayload.account_email = first ? first.email : '';
+                sanitizedPayload.account_password = first ? first.password : '';
+                sanitizedPayload.account_totp = first ? first.totp : '';
+                sanitizedPayload.account_rt = first ? first.rt : '';
             }
 
             // Enforce no-direct-egress policy: proxy_id is mandatory on server and must exist & be non-wireguard
@@ -7488,11 +7938,22 @@ export function createCloudGateway({
             }
             sanitizedPayload.allow_no_proxy = false;
 
+            const prevSecretVector = JSON.stringify(
+                existingEntries.map((e) => [e.password || '', e.totp || '', e.rt || ''])
+            );
+            const nextSecretVector = JSON.stringify(
+                normalizedEntries.map((e) => [e.password || '', e.totp || '', e.rt || ''])
+            );
             const prevPassword = existing ? String(existing.account_password || '') : '';
             const prevTotp = existing ? String(existing.account_totp || '') : '';
+            const prevRt = existing ? String(existing.account_rt || '') : '';
             const nextPassword = String(sanitizedPayload.account_password || '');
             const nextTotp = String(sanitizedPayload.account_totp || '');
-            const credentialsUpdated = nextPassword !== prevPassword || nextTotp !== prevTotp;
+            const nextRt = String(sanitizedPayload.account_rt || '');
+            const credentialsUpdated = prevSecretVector !== nextSecretVector
+                || nextPassword !== prevPassword
+                || nextTotp !== prevTotp
+                || nextRt !== prevRt;
 
             const saved = await callStudioRpc('save_profile', { profile: sanitizedPayload });
             invalidateProfileCache();
@@ -7575,29 +8036,83 @@ export function createCloudGateway({
                 }
             }
 
+            let requestedEntryId = '';
+            if (body?.entryId !== undefined && body?.entryId !== null && body?.entryId !== '') {
+                if (typeof body.entryId !== 'string') {
+                    sendJson(res, 400, { error: 'entryId 格式无效' });
+                    return;
+                }
+                requestedEntryId = cleanProfileEntryText(body.entryId, 64);
+            }
+            const targetEntries = extractProfileAccountEntries(target);
+            let matchedEntry = null;
+            let resolvedEntryId = 'primary';
+            if (requestedEntryId) {
+                matchedEntry = targetEntries.find((e) => e.id === requestedEntryId)
+                    || (requestedEntryId === 'primary' && targetEntries[0] ? targetEntries[0] : null);
+                if (!matchedEntry) {
+                    sendJson(res, 404, { error: '未找到指定的平台账号条目' });
+                    return;
+                }
+                resolvedEntryId = matchedEntry.id;
+            } else if (targetEntries.length > 0) {
+                matchedEntry = targetEntries[0];
+                resolvedEntryId = matchedEntry.id;
+            }
+
+            const rawTargetEmail = matchedEntry ? matchedEntry.email : String(target.account_email || '').trim();
+            const rawTargetPassword = matchedEntry
+                ? matchedEntry.password
+                : (target.account_password === PROFILE_SECRET_MASK ? '' : String(target.account_password || ''));
+            const rawTargetTotp = matchedEntry
+                ? matchedEntry.totp
+                : (target.account_totp === PROFILE_SECRET_MASK ? '' : String(target.account_totp || '').replace(/\0/g, '').trim());
+            const rawTargetRt = matchedEntry
+                ? matchedEntry.rt
+                : (target.account_rt === PROFILE_SECRET_MASK ? '' : String(target.account_rt || '').replace(/\0/g, '').trim());
+
             const fields = {};
             let totpSecondsRemaining = null;
 
             if (requestedFields.includes('password')) {
-                fields.password = target.account_password === PROFILE_SECRET_MASK
+                fields.password = rawTargetPassword === PROFILE_SECRET_MASK
                     ? ''
-                    : String(target.account_password || '');
+                    : String(rawTargetPassword || '');
+            }
+
+            if (
+                requestedFields.includes('rt')
+                || requestedFields.includes('refresh_token')
+                || requestedFields.includes('vt')
+            ) {
+                const cleanRt = rawTargetRt === PROFILE_SECRET_MASK ? '' : String(rawTargetRt || '');
+                fields.rt = cleanRt;
+                if (requestedFields.includes('refresh_token')) {
+                    fields.refresh_token = cleanRt;
+                }
+                if (requestedFields.includes('vt')) {
+                    fields.vt = cleanRt;
+                }
             }
 
             const wantsTotpField = requestedFields.includes('totp_code')
                 || requestedFields.includes('totp_secret')
                 || requestedFields.includes('otpauth_uri');
             if (wantsTotpField) {
-                const rawTotp = target.account_totp === PROFILE_SECRET_MASK
+                const rawTotp = rawTargetTotp === PROFILE_SECRET_MASK
                     ? ''
-                    : String(target.account_totp || '').replace(/\0/g, '').trim();
+                    : String(rawTargetTotp || '').replace(/\0/g, '').trim();
                 if (!rawTotp) {
                     if (requestedFields.includes('totp_code')) fields.totp_code = '';
                     if (requestedFields.includes('totp_secret')) fields.totp_secret = '';
                     if (requestedFields.includes('otpauth_uri')) fields.otpauth_uri = '';
                 } else {
+                    const labelFallback = [
+                        matchedEntry?.platform || '',
+                        rawTargetEmail || target.account_email || target.name || target.id
+                    ].filter(Boolean).join(':');
                     const parsedTotp = parseAndValidateProfileTotp(rawTotp, {
-                        labelFallback: target.account_email || target.name || target.id
+                        labelFallback
                     });
                     if (!parsedTotp.ok) {
                         if (requestedFields.includes('totp_code')) {
@@ -7634,6 +8149,7 @@ export function createCloudGateway({
                 target: target.id,
                 detail: {
                     profileId: target.id,
+                    entryId: resolvedEntryId,
                     fields: requestedFields
                 }
             });
@@ -7644,6 +8160,7 @@ export function createCloudGateway({
                 {
                     ok: true,
                     profileId: target.id,
+                    entryId: resolvedEntryId,
                     fields,
                     totpSecondsRemaining
                 },
@@ -8776,16 +9293,13 @@ export function createCloudGateway({
                     }
 
                     const canRevealSecrets = effectiveAllowRawSecretReveal && (isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets'));
+                    const baseStreamPullProfile = rawBundle.profile && typeof rawBundle.profile === 'object'
+                        ? { ...rawBundle.profile, allow_no_proxy: false }
+                        : rawBundle.profile;
                     const bundle = {
                         ...rawBundle,
                         dataArchiveBase64: null,
-                        profile: rawBundle.profile && typeof rawBundle.profile === 'object'
-                            ? {
-                                ...rawBundle.profile,
-                                allow_no_proxy: false,
-                                ...(canRevealSecrets ? {} : { account_password: '', account_totp: '' })
-                            }
-                            : rawBundle.profile
+                        profile: canRevealSecrets ? baseStreamPullProfile : stripProfileBundleSecrets(baseStreamPullProfile)
                     };
 
                     const serverArchiveSha256 = String(bundle.dataArchiveSha256 || '').trim().toLowerCase();
@@ -8936,15 +9450,12 @@ export function createCloudGateway({
             }
 
             const canRevealSecrets = effectiveAllowRawSecretReveal && (isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets'));
+            const baseJsonPullProfile = rawBundle.profile && typeof rawBundle.profile === 'object'
+                ? { ...rawBundle.profile, allow_no_proxy: false }
+                : rawBundle.profile;
             const bundle = {
                 ...rawBundle,
-                profile: rawBundle.profile && typeof rawBundle.profile === 'object'
-                    ? {
-                        ...rawBundle.profile,
-                        allow_no_proxy: false,
-                        ...(canRevealSecrets ? {} : { account_password: '', account_totp: '' })
-                    }
-                    : rawBundle.profile
+                profile: canRevealSecrets ? baseJsonPullProfile : stripProfileBundleSecrets(baseJsonPullProfile)
             };
 
             const serverArchiveSha256 = String(bundle.dataArchiveSha256 || '').trim().toLowerCase();
@@ -9463,6 +9974,11 @@ export function createCloudGateway({
                         }
                     }
 
+                    const mergedCreds = mergeSyncPushProfileCredentials(incomingProfile, existing, {
+                        canEditProfile,
+                        canRevealSecrets: canRevealAndEdit
+                    });
+
                     const mergedProfile = {
                         ...incomingProfile,
                         id: existing.id,
@@ -9473,15 +9989,11 @@ export function createCloudGateway({
                         notes: canEditNotes && incomingProfile.notes !== undefined ? incomingProfile.notes : (existing.notes ?? ''),
                         status: canEditProfile && incomingProfile.status !== undefined ? incomingProfile.status : (existing.status ?? ''),
                         tags: canEditProfile && Array.isArray(incomingProfile.tags) ? incomingProfile.tags : (existing.tags ?? []),
-                        account_email: canEditProfile && incomingProfile.account_email !== undefined
-                            ? incomingProfile.account_email
-                            : (existing.account_email ?? ''),
-                        account_password: canRevealAndEdit && incomingProfile.account_password
-                            ? incomingProfile.account_password
-                            : (existing.account_password ?? ''),
-                        account_totp: canRevealAndEdit && incomingProfile.account_totp
-                            ? incomingProfile.account_totp
-                            : (existing.account_totp ?? ''),
+                        account_email: mergedCreds.account_email,
+                        account_password: mergedCreds.account_password,
+                        account_totp: mergedCreds.account_totp,
+                        account_rt: mergedCreds.account_rt,
+                        account_entries: mergedCreds.account_entries,
                         persona_id: canEditFp && incomingProfile.persona_id !== undefined
                             ? incomingProfile.persona_id
                             : (existing.persona_id ?? null),
@@ -9514,10 +10026,15 @@ export function createCloudGateway({
                         proxy: resolvedProxy
                     };
                 } else {
+                    const adminMergedCreds = mergeSyncPushProfileCredentials(incomingProfile, existing, {
+                        canEditProfile: true,
+                        canRevealSecrets: true
+                    });
                     sanitizedBundle = {
                         ...incomingBundle,
                         profile: {
                             ...incomingProfile,
+                            ...adminMergedCreds,
                             allow_no_proxy: false
                         }
                     };
@@ -9559,14 +10076,18 @@ export function createCloudGateway({
                 }
 
                 const canRevealOnCreate = isAdminUser || cloudDb.hasProjectPerm(user, projId, 'reveal_secrets');
+                const createCreds = mergeSyncPushProfileCredentials(incomingProfile, null, {
+                    canEditProfile: true,
+                    canRevealSecrets: canRevealOnCreate
+                });
                 targetProjectId = projId;
                 sanitizedBundle = {
                     ...incomingBundle,
                     profile: {
                         ...incomingProfile,
+                        ...createCreds,
                         project_id: projId,
-                        allow_no_proxy: false,
-                        ...(canRevealOnCreate ? {} : { account_password: '', account_totp: '' })
+                        allow_no_proxy: false
                     },
                     project: matchedProj ? { id: matchedProj.id, name: matchedProj.name } : (isAdminUser ? incomingBundle.project : null),
                     proxy: resolvedCreateProxy
@@ -10126,7 +10647,10 @@ export function createCloudGateway({
                     dictSha256: chosenDict ? chosenDict.sha256 : null,
                     timeoutMs: SYNC_RPC_TIMEOUT_MS
                 });
-                const bundle = exported?.bundle ? { ...exported.bundle, dataArchiveBase64: null } : null;
+                const rawAdminStreamBundle = exported?.bundle ? { ...exported.bundle, dataArchiveBase64: null } : null;
+                const bundle = (rawAdminStreamBundle && typeof rawAdminStreamBundle === 'object' && !effectiveAllowRawSecretReveal)
+                    ? { ...rawAdminStreamBundle, profile: stripProfileBundleSecrets(rawAdminStreamBundle.profile) }
+                    : rawAdminStreamBundle;
                 if (!bundle || typeof bundle !== 'object') {
                     if (exported?.payloadStream && !exported.payloadStream.destroyed) {
                         try { exported.payloadStream.destroy(); } catch {}
@@ -10199,7 +10723,7 @@ export function createCloudGateway({
                 { profileId },
                 { timeoutMs: SYNC_RPC_TIMEOUT_MS }
             );
-            const bundle = (
+            const rawAdminJsonBundle = (
                 rpcResult &&
                 typeof rpcResult === 'object' &&
                 rpcResult.bundle &&
@@ -10208,6 +10732,9 @@ export function createCloudGateway({
             )
                 ? rpcResult.bundle
                 : rpcResult;
+            const bundle = (rawAdminJsonBundle && typeof rawAdminJsonBundle === 'object' && !effectiveAllowRawSecretReveal)
+                ? { ...rawAdminJsonBundle, profile: stripProfileBundleSecrets(rawAdminJsonBundle.profile) }
+                : rawAdminJsonBundle;
             const resolvedProfileId = bundle?.profile?.id || profileId;
             const profileName = bundle?.profile?.name || null;
             const dataBytes = Number.isFinite(Number(bundle?.dataArchiveBytes))

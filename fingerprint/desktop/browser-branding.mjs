@@ -344,6 +344,65 @@ export function buildHardwareCoherenceAuditMeta({ profile = null, preset = null,
     };
 }
 
+export const BRANDING_REDACTED_SECRET_KEYS = Object.freeze([
+    'account_password',
+    'account_totp',
+    'account_rt',
+    'password',
+    'totp',
+    'rt',
+    'vt',
+    'refresh_token',
+    'secret',
+    'rpcToken',
+    'knockToken'
+]);
+
+const BRANDING_REDACTED_SECRET_KEY_SET = new Set(BRANDING_REDACTED_SECRET_KEYS);
+
+/**
+ * Redact sensitive account credentials (`password`, `totp`, `rt`, `vt`, `refresh_token`,
+ * `account_password`, `account_totp`, `account_rt`, and per-entry secrets inside `account_entries`)
+ * from any diagnostic branding or telemetry snapshot object before serialization.
+ */
+export function redactBrandingSnapshotSecrets(value, { stripTopLevel = false, depth = 0 } = {}) {
+    if (value === null || value === undefined) return value;
+    if (typeof value !== 'object') return value;
+    if (depth > 6) return '[REDACTED]';
+    if (Array.isArray(value)) {
+        return value.map((item) => redactBrandingSnapshotSecrets(item, { stripTopLevel: false, depth: depth + 1 }));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+        if (BRANDING_REDACTED_SECRET_KEY_SET.has(k)) {
+            if (!stripTopLevel) {
+                out[k] = v ? '[REDACTED]' : '';
+            }
+            continue;
+        }
+        if (k === 'account_entries' && Array.isArray(v)) {
+            out.account_entries = v
+                .filter((entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry))
+                .map((entry) => {
+                    const cleanEntry = {};
+                    for (const [ek, ev] of Object.entries(entry)) {
+                        if (BRANDING_REDACTED_SECRET_KEY_SET.has(ek)) {
+                            if (ek === 'password' || ek === 'totp' || ek === 'rt') {
+                                cleanEntry[ek] = ev ? '[REDACTED]' : '';
+                            }
+                            continue;
+                        }
+                        cleanEntry[ek] = redactBrandingSnapshotSecrets(ev, { stripTopLevel: false, depth: depth + 2 });
+                    }
+                    return cleanEntry;
+                });
+            continue;
+        }
+        out[k] = redactBrandingSnapshotSecrets(v, { stripTopLevel: false, depth: depth + 1 });
+    }
+    return out;
+}
+
 /**
  * Write local startup dashboard `start.html` (AdsPower-style) inside `<profileRoot>/start.html`.
  * Loaded via `file://` so it opens instantaneously with zero proxy/network dependency.
@@ -351,9 +410,15 @@ export function buildHardwareCoherenceAuditMeta({ profile = null, preset = null,
 export function writeProfileStartPage(profileRoot, { profile, preset, proxy, relay, projectName, ipReputation = null, browserKind = 'camoufox', browserVersion = '', expectedSpec = null }) {
     const serial = profile?.serial_number ? String(profile.serial_number) : '—';
     const displayName = String(profile?.name || preset?.deviceModel || profile?.id || 'Profile');
-    const accountEmail = String(profile?.account_email || '').trim();
-    const hasAccountPassword = Boolean(String(profile?.account_password || ''));
-    const hasAccountTotp = Boolean(String(profile?.account_totp || '').trim());
+    const rawAccountEntries = Array.isArray(profile?.account_entries)
+        ? profile.account_entries.filter((e) => Boolean(e) && typeof e === 'object' && (e.email || e.password || e.totp || e.rt))
+        : [];
+    const primaryEntry = rawAccountEntries[0] || null;
+    const accountEmail = String(profile?.account_email || primaryEntry?.email || '').trim();
+    const hasAccountPassword = Boolean(String(profile?.account_password || primaryEntry?.password || ''))
+        || rawAccountEntries.some((e) => Boolean(String(e?.password || '')));
+    const hasAccountTotp = Boolean(String(profile?.account_totp || primaryEntry?.totp || '').trim())
+        || rawAccountEntries.some((e) => Boolean(String(e?.totp || '').trim()));
     const groupLabel = projectName || '未分组';
     const exitIp = proxy?.last_ip || proxy?.host || '本机直连 (Direct)';
     const country = proxy?.last_country || (Array.isArray(profile?.languages) && profile.languages[0]?.startsWith('ja') ? 'JP' : '');
@@ -387,7 +452,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const notes = String(profile?.notes || '').split('\n')[0] || '—';
     const hwAuditMeta = buildHardwareCoherenceAuditMeta({ profile, preset, expectedSpec });
     const canonicalAuditOs = normalizeAuditCanonicalOs(expectedSpec?.os ?? preset?.os ?? 'macos');
-    const baseSpecForAudit = expectedSpec ? { ...expectedSpec, os: canonicalAuditOs } : {
+    const rawBaseSpecForAudit = expectedSpec ? { ...expectedSpec, os: canonicalAuditOs } : {
         browserKind,
         uaMajor: browserVersion ? String(browserVersion).split('.')[0] : null,
         os: canonicalAuditOs,
@@ -400,9 +465,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         timezone: tz,
         primaryLang
     };
-    for (const secretKey of ['account_password', 'account_totp', 'password', 'totp', 'secret', 'rpcToken', 'knockToken']) {
-        delete baseSpecForAudit[secretKey];
+    for (const secretKey of ['account_password', 'account_totp', 'account_rt', 'password', 'totp', 'rt', 'vt', 'refresh_token', 'secret', 'rpcToken', 'knockToken']) {
+        delete rawBaseSpecForAudit[secretKey];
     }
+    const baseSpecForAudit = redactBrandingSnapshotSecrets(rawBaseSpecForAudit, { stripTopLevel: true });
     const normalizedAuditStunServers = Array.isArray(baseSpecForAudit.webrtcStunServers)
         ? baseSpecForAudit.webrtcStunServers
             .map((item) => (typeof item === 'string'

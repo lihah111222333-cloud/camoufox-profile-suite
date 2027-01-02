@@ -748,10 +748,20 @@ import {
     streamCloudGatewayRequest
 } from './cloud-bridge.mjs';
 import {
+    computePortableProfileMetadataDigest,
     exportProfileSyncBundle,
     exportProfileSyncStream,
+    extractPortableProfileMetadata,
     importProfileSyncBundle,
-    importProfileSyncStream
+    importProfileSyncStream,
+    normalizeAccountEmailValue,
+    normalizeAccountPasswordValue,
+    normalizeAccountPlatformValue,
+    normalizeAccountRtValue,
+    normalizeAccountTotpValue,
+    normalizeProfileAccountEntries,
+    normalizeProfileAccountEntry,
+    normalizeProfileAccountFields
 } from './profile-sync.mjs';
 import {
     SYNC_FRAME_CONTENT_TYPE,
@@ -1609,6 +1619,12 @@ const STUDIO_AUDIT_REDACTED_KEYS = new Set([
     'passwd',
     'proxypassword',
     'accountpassword',
+    'accountrt',
+    'rt',
+    'vt',
+    'refreshtoken',
+    'accesstoken',
+    'sessiontoken',
     'secret',
     'token',
     'rpctoken',
@@ -14791,6 +14807,29 @@ function loadState() {
                 }
             }
         }
+        // Normalize bidirectional account_rt & account_entries <-> legacy account_* fields
+        for (const list of [merged.profiles, merged.trash]) {
+            if (!Array.isArray(list)) continue;
+            for (const p of list) {
+                if (!p || typeof p !== 'object') continue;
+                const norm = normalizeProfileAccountFields(p);
+                if (
+                    p.account_email !== norm.account_email
+                    || p.account_password !== norm.account_password
+                    || p.account_totp !== norm.account_totp
+                    || p.account_rt !== norm.account_rt
+                    || !Array.isArray(p.account_entries)
+                    || JSON.stringify(p.account_entries) !== JSON.stringify(norm.account_entries)
+                ) {
+                    p.account_email = norm.account_email;
+                    p.account_password = norm.account_password;
+                    p.account_totp = norm.account_totp;
+                    p.account_rt = norm.account_rt;
+                    p.account_entries = norm.account_entries;
+                    dirty = true;
+                }
+            }
+        }
         cachedStateSingleton = merged;
         cachedStateFileSig = readFileStatSig(file);
         if (dirty) saveState(merged, { immediate: true });
@@ -14910,6 +14949,11 @@ function hydrateFromDisk(state) {
                 shared_with: 0,
                 project_id: null,
                 name: dp.name || dp.id,
+                account_email: '',
+                account_password: '',
+                account_totp: '',
+                account_rt: '',
+                account_entries: [],
                 notes: '',
                 start_urls: [],
                 status: '',
@@ -15429,6 +15473,7 @@ function proxySummaryOf(proxy) {
 function serializeProfile(state, p, activeSet) {
     const project = p.project_id ? state.projects.find((x) => x.id === p.project_id) : null;
     const proxy = p.proxy_id ? state.proxies.find((x) => x.id === p.proxy_id) : null;
+    const normalizedAccounts = normalizeProfileAccountFields(p);
     return {
         id: p.id,
         origin: 'local',
@@ -15438,9 +15483,11 @@ function serializeProfile(state, p, activeSet) {
         project_name: project ? project.name : null,
         serial_number: Number.isInteger(p.serial_number) ? p.serial_number : undefined,
         name: p.name,
-        account_email: p.account_email ?? '',
-        account_password: p.account_password ?? '',
-        account_totp: p.account_totp ?? '',
+        account_email: normalizedAccounts.account_email,
+        account_password: normalizedAccounts.account_password,
+        account_totp: normalizedAccounts.account_totp,
+        account_rt: normalizedAccounts.account_rt,
+        account_entries: normalizedAccounts.account_entries,
         notes: p.notes ?? '',
         start_urls: p.start_urls ?? [],
         status: p.status ?? '',
@@ -16216,7 +16263,7 @@ function base32Decode(input) {
 
 function generateTotp(secretOrUri, stepOffset = 0) {
     let secret = String(secretOrUri || '').trim();
-    if (secret.startsWith('otpauth://')) {
+    if (/^otpauth:\/\//i.test(secret)) {
         try {
             secret = new URL(secret).searchParams.get('secret') || '';
         } catch {
@@ -16236,6 +16283,222 @@ function generateTotp(secretOrUri, stepOffset = 0) {
         ((hmac[offset + 2] & 0xff) << 8) |
         (hmac[offset + 3] & 0xff);
     return String(binary % 1_000_000).padStart(6, '0');
+}
+
+function resolveProfileAutofillTarget(profile, params = {}) {
+    if (!profile || typeof profile !== 'object') {
+        throw new RpcError(404, 'Profile not found.');
+    }
+    const norm = normalizeProfileAccountFields(profile);
+    const entries = norm.account_entries;
+    const requestedEntryId = String(params?.entryId || '').trim();
+    let matchedExplicitSecondary = false;
+    let entry = null;
+    if (requestedEntryId && requestedEntryId !== 'primary') {
+        const foundIdx = entries.findIndex((e) => e.id === requestedEntryId);
+        if (foundIdx >= 0) {
+            entry = entries[foundIdx];
+            matchedExplicitSecondary = foundIdx > 0;
+        }
+    }
+    if (!entry) {
+        entry = entries[0] || null;
+    }
+
+    const field = String(params?.field || 'email').trim();
+    let value = '';
+    if (field === 'email') {
+        value = String(entry ? entry.email : (norm.account_email || '')).trim();
+    } else if (field === 'password') {
+        value = String(entry ? entry.password : (norm.account_password || ''));
+    } else if (field === 'totp') {
+        const secret = String(entry ? entry.totp : (norm.account_totp || '')).trim();
+        if (!secret) throw new RpcError(400, '该环境未配置 2FA 密钥');
+        value = generateTotp(secret, 0);
+    } else if (field === 'rt') {
+        value = matchedExplicitSecondary
+            ? String(entry?.rt || '').trim()
+            : String((entry && entry.rt) || norm.account_rt || profile.account_rt || '').trim();
+    } else {
+        throw new RpcError(400, `Unsupported autofill field: ${field}`);
+    }
+    if (!value) {
+        throw new RpcError(400, `该环境未填写对应的 ${field} 字段`);
+    }
+    return {
+        field,
+        entryId: entry?.id || 'primary',
+        platform: entry?.platform || '',
+        value
+    };
+}
+
+function isLikelyBulkImportProxyToken(token) {
+    const s = String(token || '').trim();
+    if (!s) return false;
+    if (/^(?:socks5h?|socks4a?|https?):\/\//i.test(s)) return true;
+    if (/^(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}(?::[^:\s]+:[^:\s]+)?$/.test(s)) return true;
+    if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}:\d{2,5}(?::[^:\s]+:[^:\s]+)?$/.test(s)) return true;
+    return false;
+}
+
+function isLikelyBulkImportTotpToken(token) {
+    const raw = String(token || '').trim();
+    if (!raw) return false;
+    if (/^otpauth:\/\//i.test(raw)) return true;
+    const cleaned = raw.toUpperCase().replace(/[\s-]+/g, '');
+    return /^[A-Z2-7]{16,64}=*$/.test(cleaned) && /[A-Z]/.test(cleaned) && !raw.includes('@') && !raw.includes(':');
+}
+
+function parseBulkAccountImportLine(rawLine) {
+    let line = String(rawLine || '').replace(/\0/g, '').trim();
+    if (!line || line.startsWith('#')) return null;
+
+    let platform = '';
+    const platformPrefixMatch = /^\[([^\]]{1,64})\]\s*(.+)$/.exec(line);
+    if (platformPrefixMatch) {
+        platform = normalizeAccountPlatformValue(platformPrefixMatch[1]);
+        line = platformPrefixMatch[2].trim();
+    }
+
+    if (line.includes('----')) {
+        const rawParts = line.split('----');
+        const parts = rawParts.map((part, idx) => (idx === 1 ? part.replace(/^\s+|\s+$/g, '') : part.trim()));
+        let proxyLine = '';
+        if (parts.length >= 2 && isLikelyBulkImportProxyToken(parts[parts.length - 1])) {
+            proxyLine = parts.pop().trim();
+        } else if (parts.length >= 2 && isLikelyBulkImportProxyToken(parts[0])) {
+            proxyLine = parts.shift().trim();
+        }
+        const email = normalizeAccountEmailValue(parts[0] || '');
+        const password = normalizeAccountPasswordValue(parts[1] || '');
+        const totp = normalizeAccountTotpValue(parts[2] || '');
+        const rt = normalizeAccountRtValue(parts.slice(3).join('----'));
+        if (!email && !password && !totp && !rt && !proxyLine) return null;
+        return { platform, email, password, totp, rt, proxyLine };
+    }
+
+    let tokens;
+    if (line.includes('\t')) {
+        tokens = line.split(/\t+/).map((x) => x.trim()).filter(Boolean);
+    } else if (line.includes('|')) {
+        tokens = line.split(/\s*\|\s*/).filter(Boolean);
+    } else if (line.includes(',') && !line.includes(' ')) {
+        tokens = line.split(',').map((x) => x.trim()).filter(Boolean);
+    } else if (line.includes(';') && !line.includes(' ')) {
+        tokens = line.split(';').map((x) => x.trim()).filter(Boolean);
+    } else if (/\s+/.test(line)) {
+        tokens = line.split(/\s+/).filter(Boolean);
+    } else if (line.includes(':') && !isLikelyBulkImportProxyToken(line)) {
+        tokens = line.split(':').map((x) => x.trim()).filter(Boolean);
+    } else {
+        tokens = [line];
+    }
+
+    let proxyLine = '';
+    let email = '';
+    let totp = '';
+    const rest = [];
+    for (const tok of tokens) {
+        if (!proxyLine && isLikelyBulkImportProxyToken(tok)) {
+            proxyLine = tok;
+        } else if (!email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(tok)) {
+            email = tok;
+        } else if (!totp && isLikelyBulkImportTotpToken(tok)) {
+            totp = tok;
+        } else {
+            rest.push(tok);
+        }
+    }
+    if (!email && rest.length > 0) {
+        email = rest.shift() || '';
+    }
+    const password = rest.shift() || '';
+    if (!totp && rest.length > 0) {
+        const candidate = rest.shift() || '';
+        if (!proxyLine && isLikelyBulkImportProxyToken(candidate)) proxyLine = candidate;
+        else if (isLikelyBulkImportTotpToken(candidate) || rest.length > 0) totp = candidate;
+        else return {
+            platform,
+            email: normalizeAccountEmailValue(email),
+            password: normalizeAccountPasswordValue(password),
+            totp: '',
+            rt: normalizeAccountRtValue(candidate),
+            proxyLine
+        };
+    }
+    const rt = rest.length > 0 ? rest.join(' ') : '';
+    const normEmail = normalizeAccountEmailValue(email);
+    const normPassword = normalizeAccountPasswordValue(password);
+    const normTotp = normalizeAccountTotpValue(totp);
+    const normRt = normalizeAccountRtValue(rt);
+    if (!normEmail && !normPassword && !normTotp && !normRt && !proxyLine) return null;
+    return {
+        platform,
+        email: normEmail,
+        password: normPassword,
+        totp: normTotp,
+        rt: normRt,
+        proxyLine
+    };
+}
+
+function parseBulkAccountImportItem(rawItem) {
+    if (typeof rawItem === 'string') {
+        return parseBulkAccountImportLine(rawItem);
+    }
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        return null;
+    }
+    const hasStructuredCreds = (
+        rawItem.email !== undefined
+        || rawItem.account_email !== undefined
+        || rawItem.password !== undefined
+        || rawItem.account_password !== undefined
+        || rawItem.totp !== undefined
+        || rawItem.account_totp !== undefined
+        || rawItem.rt !== undefined
+        || rawItem.account_rt !== undefined
+        || rawItem.vt !== undefined
+        || rawItem.refresh_token !== undefined
+        || Array.isArray(rawItem.account_entries)
+    );
+    const parsedFromRaw = typeof (rawItem.raw ?? rawItem.line) === 'string'
+        ? parseBulkAccountImportLine(rawItem.raw ?? rawItem.line)
+        : null;
+    if (!hasStructuredCreds && parsedFromRaw) {
+        return {
+            ...parsedFromRaw,
+            name: String(rawItem.name || '').trim()
+        };
+    }
+
+    const platform = normalizeAccountPlatformValue(rawItem.platform ?? parsedFromRaw?.platform ?? '');
+    const email = normalizeAccountEmailValue(rawItem.email ?? rawItem.account_email ?? '');
+    const password = normalizeAccountPasswordValue(rawItem.password ?? rawItem.account_password ?? '');
+    const totp = normalizeAccountTotpValue(rawItem.totp ?? rawItem.account_totp ?? '');
+    const explicitRt = rawItem.rt ?? rawItem.account_rt ?? rawItem.vt ?? rawItem.refresh_token;
+    const rt = explicitRt !== undefined
+        ? normalizeAccountRtValue(explicitRt)
+        : normalizeAccountRtValue(parsedFromRaw?.rt ?? '');
+    const proxyLine = String(rawItem.proxyLine ?? parsedFromRaw?.proxyLine ?? '').trim();
+    const accountEntries = Array.isArray(rawItem.account_entries)
+        ? normalizeProfileAccountEntries(rawItem.account_entries)
+        : null;
+
+    if (!email && !password && !totp && !rt && (!accountEntries || accountEntries.length === 0)) {
+        return null;
+    }
+    return {
+        name: String(rawItem.name || '').trim(),
+        platform,
+        email: email || accountEntries?.[0]?.email || '',
+        password: password || accountEntries?.[0]?.password || '',
+        totp: totp || accountEntries?.[0]?.totp || '',
+        rt: rt || accountEntries?.[0]?.rt || '',
+        proxyLine,
+        account_entries: accountEntries
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -23278,15 +23541,12 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                 }
                 resolvedProjectId = proj.id;
             }
-            const accountEmail = incoming.account_email !== undefined
-                ? String(incoming.account_email || '').trim()
-                : (existing?.account_email ?? '');
-            const accountPassword = incoming.account_password !== undefined
-                ? String(incoming.account_password || '')
-                : (existing?.account_password ?? '');
-            const accountTotp = incoming.account_totp !== undefined
-                ? String(incoming.account_totp || '').replace(/\s+/g, '').trim()
-                : (existing?.account_totp ?? '');
+            const normalizedAccounts = normalizeProfileAccountFields(incoming, existing);
+            const accountEmail = normalizedAccounts.account_email;
+            const accountPassword = normalizedAccounts.account_password;
+            const accountTotp = normalizedAccounts.account_totp;
+            const accountRt = normalizedAccounts.account_rt;
+            const accountEntries = normalizedAccounts.account_entries;
             const typedName = String(incoming.name || '').trim();
             const existingMaxSerial = state.profiles.reduce(
                 (max, x) => Math.max(max, Number.isInteger(x.serial_number) ? x.serial_number : 0),
@@ -23302,6 +23562,8 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                 account_email: accountEmail,
                 account_password: accountPassword,
                 account_totp: accountTotp,
+                account_rt: accountRt,
+                account_entries: accountEntries,
                 notes: incoming.notes ?? existing?.notes ?? '',
                 start_urls: Array.isArray(incoming.start_urls) ? incoming.start_urls : (existing?.start_urls ?? []),
                 status: incoming.status ?? existing?.status ?? '',
@@ -23422,7 +23684,15 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                     ? rawName.replace(/\{n\}/g, String(i))
                     : (params.name && count > 1 ? `${rawName} ${i}` : rawName);
                 const res = await handleRpc('save_profile', {
-                    profile: { ...src, id: undefined, name, fp_seed: crypto.randomInt(1, 0x7fffffff) }
+                    profile: {
+                        ...src,
+                        account_entries: Array.isArray(src.account_entries)
+                            ? structuredClone(src.account_entries)
+                            : undefined,
+                        id: undefined,
+                        name,
+                        fp_seed: crypto.randomInt(1, 0x7fffffff)
+                    }
                 });
                 created.push(res);
             }
@@ -24302,18 +24572,8 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
         case 'autofill_profile': {
             const p = state.profiles.find((x) => x.id === params.profileId);
             if (!p) throw new RpcError(404, 'Profile not found.');
-            const field = String(params.field || 'email');
-            let value = '';
-            if (field === 'email') value = String(p.account_email || '').trim();
-            else if (field === 'password') value = String(p.account_password || '');
-            else if (field === 'totp') {
-                const secret = String(p.account_totp || '').trim();
-                if (!secret) throw new RpcError(400, '该环境未配置 2FA 密钥');
-                value = generateTotp(secret, 0);
-            } else {
-                throw new RpcError(400, `Unsupported autofill field: ${field}`);
-            }
-            if (!value) throw new RpcError(400, `该环境未填写对应的 ${field} 字段`);
+            const resolvedAutofill = resolveProfileAutofillTarget(p, params);
+            const { field, entryId: resolvedEntryId, value } = resolvedAutofill;
 
             const entry = activeLocalProcesses.get(p.id);
             const liveMap = entry?.pid ? cachedOsProfilePids.map : await refreshRunningProfilePidsAsync(true);
@@ -24362,14 +24622,18 @@ if res.returncode != 0:
                     }
                 });
                 if (!pasteResult.ok) {
-                    return { ok: false, field, error: pasteResult.error || 'Autofill failed' };
+                    return { ok: false, field, entryId: resolvedEntryId, error: pasteResult.error || 'Autofill failed' };
                 }
             }
-            return { ok: true, field };
+            return { ok: true, field, entryId: resolvedEntryId };
         }
 
         case 'import_accounts_batch': {
-            const rawItems = Array.isArray(params.items) ? params.items : [];
+            const rawItems = Array.isArray(params.items)
+                ? params.items
+                : (typeof params.text === 'string'
+                    ? params.text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+                    : []);
             if (rawItems.length === 0) throw new RpcError(400, '没有可导入的账号条目');
 
             let targetProjectId = params.projectId || null;
@@ -24403,12 +24667,9 @@ if res.returncode != 0:
             const failed = [];
 
             for (let i = 0; i < rawItems.length; i++) {
-                const item = rawItems[i] || {};
-                const email = String(item.email || '').trim();
-                const password = String(item.password || '');
-                const totp = String(item.totp || '').replace(/\s+/g, '').trim();
-                const proxyLine = String(item.proxyLine || '').trim();
-                if (!email && !password && !totp) continue;
+                const parsedItem = parseBulkAccountImportItem(rawItems[i]);
+                if (!parsedItem) continue;
+                const { email, password, totp, rt, platform, proxyLine } = parsedItem;
 
                 try {
                     let useProxyId = params.defaultProxyId || null;
@@ -24464,12 +24725,25 @@ if res.returncode != 0:
                     if (countryCode) tags.push(countryCode.toLowerCase());
                     if (totp) tags.push('2fa');
 
+                    const entriesForSave = Array.isArray(parsedItem.account_entries) && parsedItem.account_entries.length > 0
+                        ? parsedItem.account_entries
+                        : [{
+                            id: 'acct-1',
+                            platform: platform || '',
+                            email,
+                            password,
+                            totp,
+                            rt
+                        }];
+
                     const savedProf = await handleRpc('save_profile', {
                         profile: {
-                            name: String(item.name || '').trim() || email || `Account ${i + 1}`,
+                            name: parsedItem.name || email || `Account ${i + 1}`,
                             account_email: email,
                             account_password: password,
                             account_totp: totp,
+                            account_rt: rt,
+                            account_entries: entriesForSave,
                             project_id: targetProjectId,
                             persona_id: chosen.presetId,
                             proxy_id: useProxyId,
@@ -24481,10 +24755,22 @@ if res.returncode != 0:
                             overrides: autoGeo ? {} : { ui_locale: langs[0] },
                             start_urls: defaultStartUrls,
                             tags,
-                            notes: [countryCode ? `${countryCode}${geo?.city ? ` ${geo.city}` : ''}` : null, tz, totp ? '含 2FA 密钥' : null].filter(Boolean).join(' · ')
+                            notes: [
+                                countryCode ? `${countryCode}${geo?.city ? ` ${geo.city}` : ''}` : null,
+                                tz,
+                                totp ? '含 2FA 密钥' : null,
+                                rt ? '含 VT/RT' : null
+                            ].filter(Boolean).join(' · ')
                         }
                     });
-                    created.push({ id: savedProf.id, email, country: countryCode, timezone: tz, hasTotp: Boolean(totp) });
+                    created.push({
+                        id: savedProf.id,
+                        email,
+                        country: countryCode,
+                        timezone: tz,
+                        hasTotp: Boolean(totp),
+                        hasRt: Boolean(rt)
+                    });
                 } catch (err) {
                     failed.push({ index: i + 1, email, error: err?.message || 'Import failed' });
                 }
@@ -29914,6 +30200,14 @@ export const __serverTestHooks = {
     scrubStaleManagedFirefoxPrefsInDir,
     isDynamicRotatingProxyConfig,
     sanitizeRpcParamsForTelemetry,
+    normalizeProfileAccountEntry,
+    normalizeProfileAccountEntries,
+    normalizeProfileAccountFields,
+    extractPortableProfileMetadata,
+    computePortableProfileMetadataDigest,
+    resolveProfileAutofillTarget,
+    parseBulkAccountImportLine,
+    parseBulkAccountImportItem,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,
     normalizeVaultIanaTimezone,
@@ -29946,7 +30240,7 @@ export const __serverTestHooks = {
 };
 
 const TELEMETRY_EMAIL_PARAM_KEY_RE = /^(?:email|account_?email|user_?email|login_?email)$/i;
-const TELEMETRY_SECRET_PARAM_KEY_RE = /^(?:password|passwd|pwd|secret|totp|totp_?secret|totp_?code|otpauth(?:_?uri)?|token|lease_?token|access_?token|refresh_?token|id_?token|api_?key|cookie|cookies|storage_?state|good_?storage_?state|authorization|private_?key|master_?key)$/i;
+const TELEMETRY_SECRET_PARAM_KEY_RE = /^(?:password|account_?password|passwd|pwd|secret|totp|account_?totp|totp_?secret|totp_?code|otpauth(?:_?uri)?|rt|vt|account_?rt|token|session_?token|lease_?token|access_?token|refresh_?token|id_?token|api_?key|cookie|cookies|storage_?state|good_?storage_?state|authorization|private_?key|master_?key)$/i;
 
 function hashTelemetryEmailIdentifier(rawEmail) {
     const clean = String(rawEmail || '').trim().toLowerCase();

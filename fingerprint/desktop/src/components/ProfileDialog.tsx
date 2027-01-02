@@ -8,7 +8,7 @@ import { spreadPastedProxy } from "../proxyLine";
 import { proxyUrl, wgEndpoint } from "../proxyUrl";
 import { WireGuardConf } from "./WireGuardConf";
 import { SUGGESTED } from "../status";
-import { api, type DomainList, type IpReputationReport, type LocalProxy, type MachineOverrides, type Persona, type Preview, type Profile, type Project } from "../api";
+import { api, resolveProfileAccountEntries, type DomainList, type IpReputationReport, type LocalProxy, type MachineOverrides, type Persona, type Preview, type Profile, type ProfileAccountEntry, type Project } from "../api";
 import { IpReputationPanel } from "./IpReputationBadge";
 import { Logins } from "./Logins";
 import { countryPrefix } from "../flag";
@@ -16,7 +16,80 @@ import { ProfileExtensions } from "./ProfileExtensions";
 import { ProxyPaste } from "./ProxyPaste";
 import { Select } from "./Select";
 import { SuggestInput } from "./SuggestInput";
-import { computeLiveTotp, parseAccountLine, type LiveTotp } from "../totp";
+import { computeLiveTotp, type LiveTotp } from "../totp";
+import {
+  PRESET_ACCOUNT_PLATFORMS,
+  parseSmartAccountEntryBatch,
+  parseSmartAccountEntryLine,
+} from "../profileList";
+
+interface AccountEntryDraft {
+  id: string;
+  platform: string;
+  email: string;
+  password: string;
+  totp: string;
+  rt: string;
+  quickPaste: string;
+}
+
+function platformAccentColor(platform: string): string {
+  const key = platform.trim().toLowerCase();
+  if (key === "google" || key === "gmail") return "#3b82f6";
+  if (key === "claude" || key === "anthropic") return "#d97757";
+  if (key === "gpt" || key === "chatgpt" || key === "openai") return "#10b981";
+  if (key === "proton" || key === "protonmail") return "#8b5cf6";
+  if (key === "github") return "#94a3b8";
+  if (key) return "#14b8a6";
+  return "var(--line-strong)";
+}
+
+function EntryLiveTotpButton({
+  secret,
+  copied,
+  isZh,
+  onCopy,
+}: {
+  secret: string;
+  copied: boolean;
+  isZh: boolean;
+  onCopy: (code: string) => void;
+}) {
+  const [totp, setTotp] = useState<LiveTotp | null>(null);
+  useEffect(() => {
+    const clean = secret.trim();
+    if (!clean || clean === "••••••••") {
+      setTotp(null);
+      return;
+    }
+    let alive = true;
+    const tick = () => {
+      void computeLiveTotp(clean).then((res) => {
+        if (alive) setTotp(res);
+      });
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [secret]);
+
+  if (!totp) return null;
+  return (
+    <button
+      type="button"
+      className="totpLiveBtn"
+      title={isZh ? "点击复制当前 6 位 2FA 验证码" : "Click to copy live 6-digit 2FA code"}
+      onClick={() => onCopy(totp.code)}
+    >
+      {copied
+        ? (isZh ? "已复制" : "Copied")
+        : `${totp.code.slice(0, 3)} ${totp.code.slice(3)} · ${totp.remaining}s`}
+    </button>
+  );
+}
 
 // "Logins" only exists for a profile that has been saved: a login belongs to a
 // profile id, and there is no id until the first save. Showing an empty tab on
@@ -261,12 +334,40 @@ export function ProfileDialog({
   const [name, setName] = useState(editing?.name ?? "");
   const [localProjectId, setLocalProjectId] = useState(editing?.project_id ?? projectId ?? "");
   const [newProjectName, setNewProjectName] = useState("");
-  const [accountEmail, setAccountEmail] = useState(editing?.account_email ?? "");
-  const [accountPassword, setAccountPassword] = useState(editing?.account_password ?? "");
-  const [accountTotp, setAccountTotp] = useState(editing?.account_totp ?? "");
-  const [quickPasteLine, setQuickPasteLine] = useState("");
-  const [liveTotp, setLiveTotp] = useState<LiveTotp | null>(null);
-  const [showAcctPass, setShowAcctPass] = useState(false);
+  const [accountEntries, setAccountEntries] = useState<AccountEntryDraft[]>(() => {
+    const resolvedEntries = resolveProfileAccountEntries(editing);
+    if (resolvedEntries.length > 0) {
+      return resolvedEntries.map((entry, idx) => ({
+        id: (entry.id && entry.id.trim()) || `acct-${idx + 1}`,
+        platform: entry.platform ?? "",
+        email: entry.email ?? "",
+        password: entry.password ?? "",
+        totp: entry.totp ?? "",
+        rt: entry.rt ?? "",
+        quickPaste: "",
+      }));
+    }
+    return [
+      {
+        id: "acct-1",
+        platform: "Google",
+        email: "",
+        password: "",
+        totp: "",
+        rt: "",
+        quickPaste: "",
+      },
+    ];
+  });
+  const nextAcctSeq = useRef(accountEntries.length + 1);
+  const allocAccountEntryId = (existing: AccountEntryDraft[]): string => {
+    const used = new Set(existing.map((e) => e.id));
+    let n = Math.max(nextAcctSeq.current, existing.length + 1);
+    while (used.has(`acct-${n}`)) n += 1;
+    nextAcctSeq.current = n + 1;
+    return `acct-${n}`;
+  };
+  const [revealedEntryFields, setRevealedEntryFields] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const isZh = lang.toLowerCase().startsWith("zh");
   const copyQuick = (key: string, val: string) => {
@@ -275,45 +376,125 @@ export function ProfileDialog({
     setCopiedKey(key);
     window.setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1400);
   };
-  useEffect(() => {
-    if (!accountTotp.trim()) {
-      setLiveTotp(null);
+  const toggleEntryReveal = (key: string) => {
+    setRevealedEntryFields((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+  const updateAccountEntry = (entryId: string, patch: Partial<AccountEntryDraft>) => {
+    setAccountEntries((prev) => prev.map((e) => (e.id === entryId ? { ...e, ...patch } : e)));
+  };
+  const addAccountEntry = (platform = "") => {
+    setAccountEntries((prev) => {
+      const id = allocAccountEntryId(prev);
+      return [
+        ...prev,
+        {
+          id,
+          platform,
+          email: "",
+          password: "",
+          totp: "",
+          rt: "",
+          quickPaste: "",
+        },
+      ];
+    });
+  };
+  const removeOrClearAccountEntry = (entryId: string) => {
+    setAccountEntries((prev) => {
+      if (prev.length <= 1) {
+        return prev.map((e) => ({
+          ...e,
+          email: "",
+          password: "",
+          totp: "",
+          rt: "",
+          quickPaste: "",
+        }));
+      }
+      return prev.filter((e) => e.id !== entryId);
+    });
+  };
+  const applyInlineProxyFromPaste = (proxyLine: string) => {
+    if (!proxyLine) return;
+    void api.parseProxyLine(proxyLine).then((px) => {
+      if (!px) return;
+      setProxyMode("configure");
+      setPxCheck(null);
+      if (px.kind) setPxKind(px.kind);
+      setPxHost(px.host);
+      setPxPort(String(px.port));
+      if (px.username != null) setPxUser(px.username);
+      if (px.password != null) setPxPass(px.password);
+    }).catch(() => {});
+  };
+  const applyEntryQuickPaste = (entryId: string, raw: string) => {
+    if (/\r?\n/.test(raw)) {
+      const batch = parseSmartAccountEntryBatch(raw);
+      if (batch.length > 1) {
+        const firstEmail = batch[0]?.email ?? "";
+        const firstProxy = batch.find((r) => r.proxyLine)?.proxyLine ?? "";
+        setAccountEntries((prev) => {
+          const idx = prev.findIndex((e) => e.id === entryId);
+          if (idx < 0) return prev;
+          const next = [...prev];
+          const first = batch[0];
+          next[idx] = {
+            ...next[idx],
+            platform: first.platform || next[idx].platform,
+            email: first.email || next[idx].email,
+            password: first.password || next[idx].password,
+            totp: first.totp || next[idx].totp,
+            rt: first.rt || next[idx].rt,
+            quickPaste: "",
+          };
+          const extra: AccountEntryDraft[] = [];
+          for (let i = 1; i < batch.length; i++) {
+            const row = batch[i];
+            const newId = allocAccountEntryId([...next, ...extra]);
+            extra.push({
+              id: newId,
+              platform: row.platform || "",
+              email: row.email,
+              password: row.password,
+              totp: row.totp,
+              rt: row.rt,
+              quickPaste: "",
+            });
+          }
+          next.splice(idx + 1, 0, ...extra);
+          return next;
+        });
+        if (firstEmail && !name.trim()) setName(firstEmail);
+        if (firstProxy) applyInlineProxyFromPaste(firstProxy);
+        return;
+      }
+    }
+    const parsed = parseSmartAccountEntryLine(raw);
+    if (!parsed) {
+      updateAccountEntry(entryId, { quickPaste: raw });
       return;
     }
-    let alive = true;
-    const tick = () => {
-      void computeLiveTotp(accountTotp).then((res) => {
-        if (alive) setLiveTotp(res);
-      });
-    };
-    tick();
-    const id = window.setInterval(tick, 1000);
-    return () => {
-      alive = false;
-      window.clearInterval(id);
-    };
-  }, [accountTotp]);
-  const applyQuickPaste = (raw: string) => {
-    setQuickPasteLine(raw);
-    const parsed = parseAccountLine(raw);
-    if (!parsed) return;
-    if (parsed.email) {
-      setAccountEmail(parsed.email);
-      if (!name.trim()) setName(parsed.email);
+    const entryIndex = accountEntries.findIndex((e) => e.id === entryId);
+    if (entryIndex === 0 && parsed.email && !name.trim()) {
+      setName(parsed.email);
     }
-    if (parsed.password) setAccountPassword(parsed.password);
-    if (parsed.totp) setAccountTotp(parsed.totp);
+    setAccountEntries((prev) =>
+      prev.map((cur) =>
+        cur.id !== entryId
+          ? cur
+          : {
+              ...cur,
+              quickPaste: raw,
+              ...(parsed.platform ? { platform: parsed.platform } : {}),
+              ...(parsed.email ? { email: parsed.email } : {}),
+              ...(parsed.password ? { password: parsed.password } : {}),
+              ...(parsed.totp ? { totp: parsed.totp } : {}),
+              ...(parsed.rt ? { rt: parsed.rt } : {}),
+            },
+      ),
+    );
     if (parsed.proxyLine) {
-      void api.parseProxyLine(parsed.proxyLine).then((px) => {
-        if (!px) return;
-        setProxyMode("configure");
-        setPxCheck(null);
-        if (px.kind) setPxKind(px.kind);
-        setPxHost(px.host);
-        setPxPort(String(px.port));
-        if (px.username != null) setPxUser(px.username);
-        if (px.password != null) setPxPass(px.password);
-      }).catch(() => {});
+      applyInlineProxyFromPaste(parsed.proxyLine);
     }
   };
   const [tags, setTags] = useState((editing?.tags ?? []).join(", "));
@@ -471,6 +652,26 @@ export function ProfileDialog({
         useProxyId = saved.id;
       }
 
+      const normalizeTotpValue = (raw: string): string => {
+        const trimmed = raw.replace(/\0/g, "").trim();
+        if (!trimmed) return "";
+        if (trimmed.toLowerCase().startsWith("otpauth://") || trimmed === "••••••••") return trimmed;
+        return trimmed.replace(/\s+/g, "");
+      };
+
+      const cleanedEntries: ProfileAccountEntry[] = accountEntries
+        .map((entry, idx) => ({
+          id: (entry.id && entry.id.trim()) || `acct-${idx + 1}`,
+          platform: (entry.platform ?? "").replace(/\0/g, "").trim(),
+          email: (entry.email ?? "").replace(/\0/g, "").trim(),
+          password: (entry.password ?? "").replace(/\0/g, ""),
+          totp: normalizeTotpValue(entry.totp ?? ""),
+          rt: (entry.rt ?? "").replace(/\0/g, "").trim(),
+        }))
+        .filter((entry) => Boolean(entry.email || entry.password || entry.totp || entry.rt));
+
+      const primaryEntry = cleanedEntries[0] ?? null;
+
       await api.saveProfile({
         id: editing?.id ?? "",
         // An existing profile keeps where it is filed unless changed explicitly in the project selector.
@@ -478,10 +679,12 @@ export function ProfileDialog({
           ? (localProjectId && localProjectId !== "__new__" ? localProjectId : null)
           : fileIn,
         project_name_new: target === "local" && localProjectId === "__new__" ? newProjectName.trim() : undefined,
-        name: name.trim() || accountEmail.trim() || "Untitled",
-        account_email: accountEmail.trim(),
-        account_password: accountPassword,
-        account_totp: accountTotp.replace(/\s+/g, "").trim(),
+        name: name.trim() || primaryEntry?.email || "Untitled",
+        account_email: primaryEntry ? primaryEntry.email : "",
+        account_password: primaryEntry ? (primaryEntry.password ?? "") : "",
+        account_totp: primaryEntry ? (primaryEntry.totp ?? "") : "",
+        account_rt: primaryEntry ? (primaryEntry.rt ?? "") : "",
+        account_entries: cleanedEntries,
         notes,
         status: status.trim(),
         tags: splitList(tags),
@@ -668,109 +871,363 @@ export function ProfileDialog({
                     </div>
                   </div>
                 )}
-                <div className="field">
-                  <label htmlFor="p-quick-paste">{isZh ? "一键粘贴" : "Quick paste"}</label>
-                  <div>
-                    <input
-                      id="p-quick-paste"
-                      value={quickPasteLine}
-                      placeholder={isZh ? "粘贴：邮箱 密码 2FA密钥 [可选代理]，自动拆填下方全部字段" : "Paste: email password 2fa [optional proxy]"}
-                      onChange={(e) => applyQuickPaste(e.target.value)}
-                    />
-                    <p className="hint">{isZh ? "支持空格 / ---- / | / Tab / 逗号分隔，粘贴即自动识别邮箱、密码、2FA 与代理。" : "Auto-splits email, password, 2FA secret, and optional proxy."}</p>
-                  </div>
-                </div>
-                <div className="field">
-                  <label htmlFor="p-account-email">{isZh ? "账号 / 邮箱" : "Account / Email"}</label>
-                  <div>
-                    <div className="fieldInlineRow">
-                      <input
-                        id="p-account-email"
-                        value={accountEmail}
-                        placeholder="example@gmail.com"
-                        onChange={(e) => setAccountEmail(e.target.value)}
-                      />
-                      {accountEmail.trim() && (
-                        <>
-                          <button
-                            type="button"
-                            className="ghost"
-                            onClick={() => copyQuick("email", accountEmail.trim())}
-                          >
-                            {copiedKey === "email" ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")}
-                          </button>
-                          {name.trim() !== accountEmail.trim() && (
-                            <button
-                              type="button"
-                              className="ghost"
-                              title={isZh ? "把当前邮箱设为环境名称" : "Use email as profile name"}
-                              onClick={() => setName(accountEmail.trim())}
-                            >
-                              {isZh ? "设为名称" : "Use as name"}
-                            </button>
-                          )}
-                        </>
-                      )}
+                <div style={{ marginBottom: "var(--s-4)" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontWeight: 600, fontSize: 13 }}>
+                        {isZh ? "多平台账号凭据（账号 / 密码 / 2FA / VT）" : "Platform Accounts (Email / Password / 2FA / VT)"}
+                      </span>
+                      <span
+                        className="mono"
+                        style={{
+                          padding: "1px 7px",
+                          borderRadius: 999,
+                          fontSize: 11,
+                          background: "var(--raised)",
+                          border: "1px solid var(--line-strong)",
+                          color: "var(--text-dim)",
+                        }}
+                      >
+                        {isZh ? `${accountEntries.length} 组` : `${accountEntries.length}`}
+                      </span>
                     </div>
-                  </div>
-                </div>
-                <div className="field">
-                  <label htmlFor="p-account-pass">{isZh ? "账号密码" : "Password"}</label>
-                  <div>
-                    <div className="fieldInlineRow">
-                      <input
-                        id="p-account-pass"
-                        type={showAcctPass ? "text" : "password"}
-                        autoComplete="off"
-                        value={accountPassword}
-                        placeholder={isZh ? "保存于本地 0600 私有文件，列表默认掩码显示" : "Stored locally (0600), masked in table"}
-                        onChange={(e) => setAccountPassword(e.target.value)}
-                      />
+                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+                      {(["Google", "Claude", "GPT"] as const).map((plat) => (
+                        <button
+                          key={plat}
+                          type="button"
+                          style={{
+                            padding: "3px 9px",
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            borderRadius: 6,
+                          }}
+                          title={isZh ? `添加一组 ${plat} 平台账号` : `Add ${plat} account`}
+                          onClick={() => addAccountEntry(plat)}
+                        >
+                          + {plat}
+                        </button>
+                      ))}
                       <button
                         type="button"
-                        className="ghost"
-                        onClick={() => setShowAcctPass((v) => !v)}
+                        style={{
+                          padding: "3px 9px",
+                          fontSize: 11.5,
+                          borderRadius: 6,
+                        }}
+                        onClick={() => addAccountEntry("")}
                       >
-                        {showAcctPass ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Show")}
+                        {isZh ? "+ 添加平台账号" : "+ Add Account"}
                       </button>
-                      {accountPassword && (
-                        <button
-                          type="button"
-                          className="ghost"
-                          onClick={() => copyQuick("pass", accountPassword)}
-                        >
-                          {copiedKey === "pass" ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")}
-                        </button>
-                      )}
                     </div>
                   </div>
-                </div>
-                <div className="field">
-                  <label htmlFor="p-account-totp">{isZh ? "2FA 密钥" : "2FA Secret"}</label>
-                  <div>
-                    <div className="fieldInlineRow">
-                      <input
-                        id="p-account-totp"
-                        className="mono"
-                        autoComplete="off"
-                        value={accountTotp}
-                        placeholder={isZh ? "Base32 密钥或 otpauth:// URI（浏览器内实时显示 6 位验证码）" : "Base32 secret or otpauth:// URI"}
-                        onChange={(e) => setAccountTotp(e.target.value)}
-                      />
-                      {liveTotp && (
-                        <button
-                          type="button"
-                          className="totpLiveBtn"
-                          title={isZh ? "点击复制当前 6 位 2FA 验证码" : "Click to copy live 6-digit 2FA code"}
-                          onClick={() => copyQuick("totp", liveTotp.code)}
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {accountEntries.map((entry, idx) => {
+                      const pwKey = `${entry.id}:pw`;
+                      const rtKey = `${entry.id}:rt`;
+                      const showPw = Boolean(revealedEntryFields[pwKey]);
+                      const showRt = Boolean(revealedEntryFields[rtKey]);
+                      const hasAnyContent = Boolean(
+                        entry.email.trim() || entry.password || entry.totp.trim() || entry.rt.trim(),
+                      );
+                      const stripeColor = platformAccentColor(entry.platform);
+
+                      return (
+                        <div
+                          key={entry.id}
+                          data-account-card={entry.id}
+                          style={{
+                            border: "1px solid var(--line-strong)",
+                            borderLeft: `3px solid ${stripeColor}`,
+                            borderRadius: "var(--r)",
+                            background: "var(--raised)",
+                            padding: "10px 12px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 7,
+                          }}
                         >
-                          {copiedKey === "totp"
-                            ? (isZh ? "已复制" : "Copied")
-                            : `${liveTotp.code.slice(0, 3)} ${liveTotp.code.slice(3)} · ${liveTotp.remaining}s`}
-                        </button>
-                      )}
-                    </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 6,
+                              paddingBottom: 6,
+                              borderBottom: "1px solid var(--line)",
+                            }}
+                          >
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 700,
+                                padding: "2px 7px",
+                                borderRadius: 5,
+                                background: "var(--surface)",
+                                border: "1px solid var(--line)",
+                                color: "var(--text-dim)",
+                              }}
+                            >
+                              {isZh ? `账号 #${idx + 1}` : `Account #${idx + 1}`}
+                            </span>
+                            <div style={{ display: "inline-flex", flexWrap: "wrap", gap: 4 }}>
+                              {PRESET_ACCOUNT_PLATFORMS.map((preset) => {
+                                const active = entry.platform.trim().toLowerCase() === preset.toLowerCase();
+                                return (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    aria-pressed={active}
+                                    style={{
+                                      padding: "2px 7px",
+                                      fontSize: 11,
+                                      fontWeight: active ? 700 : 500,
+                                      borderRadius: 999,
+                                      borderColor: active ? stripeColor : "var(--line)",
+                                      background: active ? "var(--surface)" : "transparent",
+                                      color: active ? "var(--text)" : "var(--text-dim)",
+                                    }}
+                                    onClick={() => updateAccountEntry(entry.id, { platform: preset })}
+                                  >
+                                    {preset}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <input
+                              aria-label={isZh ? `账号 #${idx + 1} 平台名称` : `Account #${idx + 1} platform`}
+                              value={entry.platform}
+                              placeholder={isZh ? "平台名称（如 Google / Claude / GPT）" : "Platform (e.g. Google / Claude)"}
+                              onChange={(e) => updateAccountEntry(entry.id, { platform: e.target.value })}
+                              style={{
+                                width: 170,
+                                flex: "1 1 130px",
+                                maxWidth: 210,
+                                padding: "3px 8px",
+                                fontSize: 12,
+                              }}
+                            />
+                            <div style={{ flex: 1 }} />
+                            {entry.email.trim() && name.trim() !== entry.email.trim() && (
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{ padding: "2px 7px", fontSize: 11.5 }}
+                                title={isZh ? "把该账号邮箱设为环境名称" : "Use this email as profile name"}
+                                onClick={() => setName(entry.email.trim())}
+                              >
+                                {isZh ? "设为环境名称" : "Use as name"}
+                              </button>
+                            )}
+                            {(accountEntries.length > 1 || hasAnyContent) && (
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{
+                                  padding: "2px 7px",
+                                  fontSize: 11.5,
+                                  color: accountEntries.length > 1 ? "#f0a08c" : undefined,
+                                }}
+                                onClick={() => removeOrClearAccountEntry(entry.id)}
+                              >
+                                {accountEntries.length > 1
+                                  ? (isZh ? "移除此账号" : "Remove")
+                                  : (isZh ? "清空" : "Clear")}
+                              </button>
+                            )}
+                          </div>
+
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "82px minmax(0, 1fr)",
+                              alignItems: "center",
+                              gap: "6px 10px",
+                            }}
+                          >
+                            <label
+                              htmlFor={idx === 0 ? "p-quick-paste" : `p-quick-paste-${entry.id}`}
+                              className="muted"
+                              style={{ fontSize: 12 }}
+                            >
+                              {isZh ? "一键粘贴" : "Quick paste"}
+                            </label>
+                            <input
+                              id={idx === 0 ? "p-quick-paste" : `p-quick-paste-${entry.id}`}
+                              value={entry.quickPaste}
+                              placeholder={
+                                isZh
+                                  ? "粘贴：邮箱----密码----2FA----VT [可选代理]（支持多行自动拆分为多组账号）"
+                                  : "Paste: email----password----2fa----vt [optional proxy] (multi-line supported)"
+                              }
+                              onPaste={(e) => {
+                                const clip = e.clipboardData?.getData("text") ?? "";
+                                if (/\r?\n/.test(clip) && parseSmartAccountEntryBatch(clip).length > 1) {
+                                  e.preventDefault();
+                                  applyEntryQuickPaste(entry.id, clip);
+                                }
+                              }}
+                              onChange={(e) => applyEntryQuickPaste(entry.id, e.target.value)}
+                              style={{ padding: "5px 9px", fontSize: 12 }}
+                            />
+
+                            <label
+                              htmlFor={idx === 0 ? "p-account-email" : `p-account-email-${entry.id}`}
+                              className="muted"
+                              style={{ fontSize: 12 }}
+                            >
+                              {isZh ? "账号 / 邮箱" : "Account"}
+                            </label>
+                            <div className="fieldInlineRow">
+                              <input
+                                id={idx === 0 ? "p-account-email" : `p-account-email-${entry.id}`}
+                                value={entry.email}
+                                placeholder="example@gmail.com"
+                                onChange={(e) => updateAccountEntry(entry.id, { email: e.target.value })}
+                                style={{ padding: "5px 9px" }}
+                              />
+                              {entry.email.trim() && (
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  style={{ padding: "4px 8px", fontSize: 12 }}
+                                  onClick={() => copyQuick(`${entry.id}:email`, entry.email.trim())}
+                                >
+                                  {copiedKey === `${entry.id}:email`
+                                    ? (isZh ? "已复制" : "Copied")
+                                    : (isZh ? "复制" : "Copy")}
+                                </button>
+                              )}
+                            </div>
+
+                            <label
+                              htmlFor={idx === 0 ? "p-account-pass" : `p-account-pass-${entry.id}`}
+                              className="muted"
+                              style={{ fontSize: 12 }}
+                            >
+                              {isZh ? "账号密码" : "Password"}
+                            </label>
+                            <div className="fieldInlineRow">
+                              <input
+                                id={idx === 0 ? "p-account-pass" : `p-account-pass-${entry.id}`}
+                                type={showPw ? "text" : "password"}
+                                autoComplete="off"
+                                value={entry.password}
+                                placeholder={isZh ? "保存于本地 0600 私有文件，列表默认掩码显示" : "Stored locally (0600), masked in table"}
+                                onChange={(e) => updateAccountEntry(entry.id, { password: e.target.value })}
+                                style={{ padding: "5px 9px" }}
+                              />
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{ padding: "4px 8px", fontSize: 12 }}
+                                onClick={() => toggleEntryReveal(pwKey)}
+                              >
+                                {showPw ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Show")}
+                              </button>
+                              {entry.password && entry.password !== "••••••••" && (
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  style={{ padding: "4px 8px", fontSize: 12 }}
+                                  onClick={() => copyQuick(`${entry.id}:pass`, entry.password)}
+                                >
+                                  {copiedKey === `${entry.id}:pass`
+                                    ? (isZh ? "已复制" : "Copied")
+                                    : (isZh ? "复制" : "Copy")}
+                                </button>
+                              )}
+                            </div>
+
+                            <label
+                              htmlFor={idx === 0 ? "p-account-totp" : `p-account-totp-${entry.id}`}
+                              className="muted"
+                              style={{ fontSize: 12 }}
+                            >
+                              {isZh ? "2FA 密钥" : "2FA Secret"}
+                            </label>
+                            <div className="fieldInlineRow">
+                              <input
+                                id={idx === 0 ? "p-account-totp" : `p-account-totp-${entry.id}`}
+                                className="mono"
+                                autoComplete="off"
+                                value={entry.totp}
+                                placeholder={isZh ? "Base32 密钥或 otpauth:// URI（右侧实时显示 6 位验证码）" : "Base32 secret or otpauth:// URI"}
+                                onChange={(e) => updateAccountEntry(entry.id, { totp: e.target.value })}
+                                style={{ padding: "5px 9px" }}
+                              />
+                              <EntryLiveTotpButton
+                                secret={entry.totp}
+                                copied={copiedKey === `${entry.id}:totp`}
+                                isZh={isZh}
+                                onCopy={(code) => copyQuick(`${entry.id}:totp`, code)}
+                              />
+                            </div>
+
+                            <label
+                              htmlFor={idx === 0 ? "p-account-rt" : `p-account-rt-${entry.id}`}
+                              className="muted"
+                              style={{ fontSize: 12 }}
+                            >
+                              VT / RT
+                            </label>
+                            <div className="fieldInlineRow">
+                              <input
+                                id={idx === 0 ? "p-account-rt" : `p-account-rt-${entry.id}`}
+                                className="mono"
+                                type={showRt ? "text" : "password"}
+                                autoComplete="off"
+                                value={entry.rt}
+                                placeholder={
+                                  isZh
+                                    ? "Refresh Token / VT / Session Token（如 Google 1//0g…、Claude / GPT Token）"
+                                    : "Refresh Token / VT / Session Token (e.g. Google 1//0g…, Claude / GPT Token)"
+                                }
+                                onChange={(e) => updateAccountEntry(entry.id, { rt: e.target.value })}
+                                style={{ padding: "5px 9px" }}
+                              />
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{ padding: "4px 8px", fontSize: 12 }}
+                                onClick={() => toggleEntryReveal(rtKey)}
+                              >
+                                {showRt ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Show")}
+                              </button>
+                              {entry.rt.trim() && entry.rt !== "••••••••" && (
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  style={{ padding: "4px 8px", fontSize: 12 }}
+                                  onClick={() => copyQuick(`${entry.id}:rt`, entry.rt.trim())}
+                                >
+                                  {copiedKey === `${entry.id}:rt`
+                                    ? (isZh ? "已复制" : "Copied")
+                                    : (isZh ? "复制" : "Copy")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
+                  <p className="hint" style={{ marginTop: 6 }}>
+                    {isZh
+                      ? "支持同一浏览器环境绑定多平台账号（如 Google + Claude + GPT），保存后与云端双向同步，首组账号自动映射为主账号。"
+                      : "Bind multiple platform accounts (e.g. Google + Claude + GPT) per profile; synced bidirectionally with Cloud."}
+                  </p>
                 </div>
                 <div className="field">
                   <label htmlFor="p-status">{t("pd.status")}</label>

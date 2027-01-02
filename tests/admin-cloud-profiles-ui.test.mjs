@@ -148,10 +148,15 @@ test('Cloud Browser Environments search filters both ordinary profiles and Accou
             {
                 id: 'prof-52',
                 serial_number: 52,
-                name: '12/31 Claude + Gemini200',
+                name: '12/31 MultiStack',
                 project_id: 'proj-ph',
                 project_name: '木木菲律宾',
                 account_email: 'johnrexlorejo24@gmail.com',
+                account_entries: [
+                    { id: 'e-g', platform: 'Google', email: 'johnrexlorejo24@gmail.com', has_password: true },
+                    { id: 'e-c', platform: 'Claude', email: 'claude.ops52@anthropic-team.org', has_rt: true },
+                    { id: 'e-o', platform: 'GPT', email: 'gpt.ops52@openai-team.org', has_rt: true }
+                ],
                 notes: 'xjcp q4ui',
                 persona_id: 'win11',
                 proxy_id: 'px-52',
@@ -204,6 +209,16 @@ test('Cloud Browser Environments search filters both ordinary profiles and Accou
         assert.doesNotMatch(els.profilesBody.innerHTML, /johnrexlorejo24@gmail\.com/);
         assert.equal(els.ordinaryCount.textContent, '1/2');
         assert.equal(els.assignedCount.textContent, '0/1');
+    }
+
+    // 2b. Search ordinary profile by secondary account_entries platform ("claude", "gpt") or secondary email
+    for (const q of ['claude', 'GPT', 'claude.ops52@anthropic-team.org', 'gpt.ops52']) {
+        els.filterEnvSearch.value = q;
+        sandbox.renderProfiles();
+        assert.equal(els.lineAProfilesCard.classList.contains('hidden'), false);
+        assert.match(els.profilesBody.innerHTML, /12\/31 MultiStack/);
+        assert.doesNotMatch(els.profilesBody.innerHTML, /jaminaramos53@gmail\.com/);
+        assert.equal(els.ordinaryCount.textContent, '1/2');
     }
 
     // 3. On "accounts" tab with ordinary-only match -> shows cross-list switch button
@@ -266,6 +281,7 @@ test('Ordinary profiles table renders on-demand password & 2FA controls, enforce
     ]);
     const htmlBeforeScript = indexHtml.slice(0, indexHtml.indexOf('<script>'));
     assert.doesNotMatch(htmlBeforeScript, /\bon(?:click|change|input|submit|keydown|keyup)\s*=/i);
+    assert.doesNotMatch(indexHtml, /\bon(?:click|change|input|submit|keydown|keyup)\s*=\s*["']/i);
 
     const revealStart = indexHtml.indexOf('function clearOrdinaryRevealedSecrets()');
     const revealEnd = indexHtml.indexOf("window.addEventListener('beforeunload'");
@@ -327,15 +343,47 @@ test('Ordinary profiles table renders on-demand password & 2FA controls, enforce
         vaultWorkspaces: [],
         profiles: [
             {
+                id: 'prof-multi',
+                serial_number: 40,
+                name: 'MultiPlatformEnv',
+                account_email: 'g40@gmail.com',
+                has_password: true,
+                has_totp: true,
+                has_rt: true,
+                account_entries: [
+                    {
+                        id: 'acct-google',
+                        platform: 'Google',
+                        email: 'g40@gmail.com',
+                        has_password: true,
+                        has_totp: false,
+                        has_rt: true
+                    },
+                    {
+                        id: 'acct-claude',
+                        platform: 'Claude',
+                        email: 'claude40@team.io',
+                        has_password: false,
+                        has_totp: true,
+                        has_rt: true
+                    }
+                ],
+                persona_id: 'macos-m2',
+                proxy_id: 'px-1',
+                permissions: ['view', 'launch', 'edit_profile', 'reveal_secrets']
+            },
+            {
                 id: 'prof-full',
                 serial_number: 30,
                 name: 'FullCredsEnv',
                 account_email: 'full@example.org',
                 has_password: true,
                 has_totp: true,
+                has_rt: true,
                 // Even if legacy/mock objects carry fields, raw values must NEVER render prior to reveal
                 account_password: 'RAW_UNREVEALED_PW_LEAK',
                 account_totp: 'RAW_UNREVEALED_SEED_LEAK',
+                account_rt: 'RAW_UNREVEALED_RT_LEAK',
                 persona_id: 'macos-m2',
                 proxy_id: 'px-1',
                 permissions: ['view', 'launch', 'edit_profile', 'reveal_secrets']
@@ -404,13 +452,26 @@ test('Ordinary profiles table renders on-demand password & 2FA controls, enforce
         api: async (url, opts) => {
             apiCalls.push({ url, body: opts?.body });
             const fields = opts?.body?.fields || [];
+            const entryId = opts?.body?.entryId || 'primary';
             if (url === '/api/profiles/prof-full/reveal') {
                 const resp = {};
                 if (fields.includes('password')) resp.password = 'Revealed#Pw2027';
                 if (fields.includes('totp_code')) resp.totp_code = '482910';
                 if (fields.includes('totp_secret')) resp.totp_secret = 'JBSWY3DPEHPK3PXP';
                 if (fields.includes('otpauth_uri')) resp.otpauth_uri = 'otpauth://totp/Camoufox:full%40example.org?secret=JBSWY3DPEHPK3PXP';
-                return { ok: true, profileId: 'prof-full', fields: resp, totpSecondsRemaining: 27 };
+                if (fields.includes('rt')) resp.rt = '1//0gRevealedGoogleVtToken2027';
+                return { ok: true, profileId: 'prof-full', entryId, fields: resp, totpSecondsRemaining: 27 };
+            }
+            if (url === '/api/profiles/prof-multi/reveal') {
+                const resp = {};
+                if (entryId === 'acct-claude') {
+                    if (fields.includes('totp_code')) resp.totp_code = '918273';
+                    if (fields.includes('rt')) resp.rt = 'sk-ant-sid01-RevealedClaudeVt2027';
+                } else {
+                    if (fields.includes('password')) resp.password = 'MultiGoogle#Pw';
+                    if (fields.includes('rt')) resp.rt = '1//0gMultiGoogleVt';
+                }
+                return { ok: true, profileId: 'prof-multi', entryId, fields: resp, totpSecondsRemaining: 24 };
             }
             throw new Error(`Unexpected API call: ${url}`);
         },
@@ -439,68 +500,102 @@ test('Ordinary profiles table renders on-demand password & 2FA controls, enforce
     // Raw values never leak prior to reveal
     assert.doesNotMatch(initialHtml, /RAW_UNREVEALED_PW_LEAK/);
     assert.doesNotMatch(initialHtml, /RAW_UNREVEALED_SEED_LEAK/);
+    assert.doesNotMatch(initialHtml, /RAW_UNREVEALED_RT_LEAK/);
     assert.doesNotMatch(initialHtml, /Revealed#Pw2027/);
 
     // Split rows to assert each profile's credential cell accurately
     const trList = [...initialHtml.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map((m) => m[1]);
-    assert.equal(trList.length, 4);
+    assert.equal(trList.length, 5);
 
-    // Row 0 (#30 prof-full): badges + 编辑凭据 + 查看密码 + 动态码 + 查看种子
-    assert.match(trList[0], /FullCredsEnv/);
-    assert.match(trList[0], /<span class="pill">密码<\/span>/);
-    assert.match(trList[0], /<span class="pill">2FA<\/span>/);
-    assert.match(trList[0], /data-action="edit-profile-creds" data-id="prof-full"[^>]*>编辑凭据</);
-    assert.match(trList[0], /data-action="ordinary-reveal-secret" data-id="prof-full" data-slot="pw"[^>]*>查看密码</);
-    assert.match(trList[0], /data-action="ordinary-reveal-secret" data-id="prof-full" data-slot="totp_code"[^>]*>动态码</);
-    assert.match(trList[0], /data-action="ordinary-reveal-secret" data-id="prof-full" data-slot="totp_seed"[^>]*>查看种子</);
+    // Row 0 (#40 prof-multi): Google + Claude platform cards with per-entry reveal buttons
+    assert.match(trList[0], /MultiPlatformEnv/);
+    assert.match(trList[0], /Google/);
+    assert.match(trList[0], /Claude/);
+    assert.match(trList[0], /claude40@team\.io/);
+    assert.match(trList[0], /data-action="ordinary-reveal-secret" data-id="prof-multi" data-entry-id="acct-google" data-slot="rt"[^>]*>查看 VT</);
+    assert.match(trList[0], /data-action="ordinary-reveal-secret" data-id="prof-multi" data-entry-id="acct-claude" data-slot="rt"[^>]*>查看 VT</);
 
-    // Row 1 (#20 prof-empty-editable): 未登记账密 + "+ 登记账密/2FA"
-    assert.match(trList[1], /EmptyEditableEnv/);
-    assert.match(trList[1], /未登记账密/);
-    assert.match(trList[1], /data-action="edit-profile-creds" data-id="prof-empty-editable"[^>]*>\+ 登记账密\/2FA</);
+    // Row 1 (#30 prof-full): badges + 管理多账号 / 编辑 + 查看密码 + 动态码 + 查看种子 + 查看 VT
+    assert.match(trList[1], /FullCredsEnv/);
+    assert.match(trList[1], /<span class="pill">密码<\/span>/);
+    assert.match(trList[1], /<span class="pill">2FA<\/span>/);
+    assert.match(trList[1], /<span class="pill">VT<\/span>/);
+    assert.match(trList[1], /data-action="edit-profile-creds" data-id="prof-full"[^>]*>管理多账号 \/ 编辑</);
+    assert.match(trList[1], /data-action="ordinary-reveal-secret" data-id="prof-full" data-entry-id="primary" data-slot="pw"[^>]*>查看密码</);
+    assert.match(trList[1], /data-action="ordinary-reveal-secret" data-id="prof-full" data-entry-id="primary" data-slot="totp_code"[^>]*>动态码</);
+    assert.match(trList[1], /data-action="ordinary-reveal-secret" data-id="prof-full" data-entry-id="primary" data-slot="totp_seed"[^>]*>查看种子</);
+    assert.match(trList[1], /data-action="ordinary-reveal-secret" data-id="prof-full" data-entry-id="primary" data-slot="rt"[^>]*>查看 VT</);
 
-    // Row 2 (#10 prof-masked): badges shown, reveal & edit blocked with "当前授权未开放凭据查看"
-    assert.match(trList[2], /MaskedNoPermEnv/);
-    assert.match(trList[2], /<span class="pill">密码<\/span>/);
-    assert.match(trList[2], /<span class="pill">2FA<\/span>/);
-    assert.match(trList[2], /当前授权未开放凭据查看/);
-    assert.doesNotMatch(trList[2], /ordinary-reveal-secret/);
-    assert.doesNotMatch(trList[2], /edit-profile-creds/);
+    // Row 2 (#20 prof-empty-editable): 未登记账密 + "+ 登记账密/VT"
+    assert.match(trList[2], /EmptyEditableEnv/);
+    assert.match(trList[2], /未登记账密/);
+    assert.match(trList[2], /data-action="edit-profile-creds" data-id="prof-empty-editable"[^>]*>\+ 登记账密\/VT</);
 
-    // Row 3 (#5 prof-empty-readonly): "暂无已存凭据", no registration button
-    assert.match(trList[3], /EmptyReadonlyEnv/);
-    assert.match(trList[3], /暂无已存凭据/);
+    // Row 3 (#10 prof-masked): badges shown, reveal & edit blocked with "当前授权未开放凭据查看"
+    assert.match(trList[3], /MaskedNoPermEnv/);
+    assert.match(trList[3], /<span class="pill">密码<\/span>/);
+    assert.match(trList[3], /<span class="pill">2FA<\/span>/);
+    assert.match(trList[3], /当前授权未开放凭据查看/);
+    assert.doesNotMatch(trList[3], /ordinary-reveal-secret/);
     assert.doesNotMatch(trList[3], /edit-profile-creds/);
 
-    // Reveal password -> calls POST /api/profiles/prof-full/reveal with { fields: ['password'] }
-    await sandbox.revealOrdinaryCredential('prof-full', 'pw');
-    assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0])), { url: '/api/profiles/prof-full/reveal', body: { fields: ['password'] } });
-    assert.match(els.profilesBody.innerHTML, /Revealed#Pw2027/);
-    assert.match(els.profilesBody.innerHTML, /data-action="ordinary-copy-secret" data-id="prof-full" data-slot="pw"/);
-    assert.match(els.profilesBody.innerHTML, /data-action="ordinary-hide-secret" data-id="prof-full" data-slot="pw"/);
+    // Row 4 (#5 prof-empty-readonly): "暂无已存凭据", no registration button
+    assert.match(trList[4], /EmptyReadonlyEnv/);
+    assert.match(trList[4], /暂无已存凭据/);
+    assert.doesNotMatch(trList[4], /edit-profile-creds/);
 
-    // Reveal TOTP dynamic code -> calls POST /api/profiles/prof-full/reveal with { fields: ['totp_code'] } & starts countdown
+    // Reveal password -> calls POST /api/profiles/prof-full/reveal with { fields: ['password'], entryId: 'primary' }
+    await sandbox.revealOrdinaryCredential('prof-full', 'pw');
+    assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0])), {
+        url: '/api/profiles/prof-full/reveal',
+        body: { fields: ['password'], entryId: 'primary' }
+    });
+    assert.match(els.profilesBody.innerHTML, /Revealed#Pw2027/);
+    assert.match(els.profilesBody.innerHTML, /data-action="ordinary-copy-secret" data-id="prof-full" data-entry-id="primary" data-slot="pw"/);
+    assert.match(els.profilesBody.innerHTML, /data-action="ordinary-hide-secret" data-id="prof-full" data-entry-id="primary" data-slot="pw"/);
+
+    // Reveal TOTP dynamic code -> calls POST /api/profiles/prof-full/reveal with { fields: ['totp_code'], entryId: 'primary' } & starts countdown
     await sandbox.revealOrdinaryCredential('prof-full', 'totp_code');
-    assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[1])), { url: '/api/profiles/prof-full/reveal', body: { fields: ['totp_code'] } });
+    assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[1])), {
+        url: '/api/profiles/prof-full/reveal',
+        body: { fields: ['totp_code'], entryId: 'primary' }
+    });
     assert.match(els.profilesBody.innerHTML, /482910/);
-    assert.match(els.profilesBody.innerHTML, /data-ordinary-totp-countdown="prof-full"/);
+    assert.match(els.profilesBody.innerHTML, /data-ordinary-totp-countdown="prof-full::primary"/);
     assert.equal(intervals.length, 1, '1s TOTP countdown ticker should start when totp_code is revealed');
 
-    // Reveal TOTP seed -> calls POST /api/profiles/prof-full/reveal with { fields: ['totp_secret', 'otpauth_uri'] }
+    // Reveal TOTP seed -> calls POST /api/profiles/prof-full/reveal with { fields: ['totp_secret', 'otpauth_uri'], entryId: 'primary' }
     await sandbox.revealOrdinaryCredential('prof-full', 'totp_seed');
     assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[2])), {
         url: '/api/profiles/prof-full/reveal',
-        body: { fields: ['totp_secret', 'otpauth_uri'] }
+        body: { fields: ['totp_secret', 'otpauth_uri'], entryId: 'primary' }
     });
     assert.match(els.profilesBody.innerHTML, /JBSWY3DPEHPK3PXP/);
     assert.match(els.profilesBody.innerHTML, /otpauth:\/\/totp\/Camoufox/);
 
+    // Reveal multi-account Claude VT & Claude live TOTP independently using entryId = 'acct-claude'
+    await sandbox.revealOrdinaryCredential('prof-multi', 'acct-claude', 'rt');
+    assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[3])), {
+        url: '/api/profiles/prof-multi/reveal',
+        body: { fields: ['rt'], entryId: 'acct-claude' }
+    });
+    assert.match(els.profilesBody.innerHTML, /sk-ant-sid01-RevealedClaudeVt2027/);
+    assert.match(els.profilesBody.innerHTML, /vault-secret-rt/);
+    assert.match(els.profilesBody.innerHTML, /复制 VT/);
+
+    await sandbox.revealOrdinaryCredential('prof-multi', 'acct-claude', 'totp_code');
+    assert.match(els.profilesBody.innerHTML, /918273/);
+    assert.match(els.profilesBody.innerHTML, /data-ordinary-totp-countdown="prof-multi::acct-claude"/);
+
     // Hide password & clear session secrets -> removes revealed values and stops ticker
     sandbox.hideOrdinaryCredential('prof-full', 'pw');
     assert.doesNotMatch(els.profilesBody.innerHTML, /Revealed#Pw2027/);
+    sandbox.hideOrdinaryCredential('prof-multi', 'acct-claude', 'rt');
+    assert.doesNotMatch(els.profilesBody.innerHTML, /sk-ant-sid01-RevealedClaudeVt2027/);
     sandbox.clearOrdinaryRevealedSecrets();
     sandbox.renderProfiles();
     assert.doesNotMatch(els.profilesBody.innerHTML, /482910/);
+    assert.doesNotMatch(els.profilesBody.innerHTML, /918273/);
     assert.doesNotMatch(els.profilesBody.innerHTML, /JBSWY3DPEHPK3PXP/);
     assert.equal(intervals.length, 0);
 });
@@ -518,14 +613,16 @@ test('openProfileCredsModal smart-pastes email----pass----totp and posts partial
     const makeInputEl = (id) => {
         const listeners = {};
         const classes = new Set();
+        const isSecretInput = /^mCred(?:Password|Rt)(?:_\d+)?$/.test(id);
         return {
             id,
             value: '',
-            type: id === 'mCredPassword' ? 'password' : 'text',
+            type: isSecretInput ? 'password' : 'text',
             checked: false,
             disabled: false,
             placeholder: '',
             textContent: '',
+            innerHTML: '',
             style: {},
             onclick: null,
             onchange: null,
@@ -535,12 +632,22 @@ test('openProfileCredsModal smart-pastes email----pass----totp and posts partial
                 contains: (c) => classes.has(c)
             },
             addEventListener: (ev, fn) => { listeners[ev] = fn; },
-            trigger: (ev) => { if (listeners[ev]) listeners[ev](); }
+            trigger: (ev, arg) => { if (listeners[ev]) listeners[ev](arg); }
         };
     };
 
     let modalEls = {};
     let lastModalHtml = '';
+    const hydrateModalInputs = (html) => {
+        for (const match of html.matchAll(/id="(mCred[A-Za-z0-9_]+)"/g)) {
+            const id = match[1];
+            if (!modalEls[id]) modalEls[id] = makeInputEl(id);
+        }
+        for (const valMatch of html.matchAll(/<input[^>]*id="(mCred[A-Za-z0-9_]+)"[^>]*value="([^"]*)"/g)) {
+            const [, id, val] = valMatch;
+            if (modalEls[id]) modalEls[id].value = val;
+        }
+    };
     const postedPayloads = [];
     const clearedIds = [];
     let reloadCount = 0;
@@ -557,6 +664,7 @@ test('openProfileCredsModal smart-pastes email----pass----totp and posts partial
                 account_email: '',
                 has_password: false,
                 has_totp: false,
+                has_rt: false,
                 permissions: ['view', 'launch', 'edit_profile', 'reveal_secrets']
             },
             {
@@ -567,6 +675,17 @@ test('openProfileCredsModal smart-pastes email----pass----totp and posts partial
                 account_email: 'old45@gmail.com',
                 has_password: true,
                 has_totp: true,
+                has_rt: true,
+                account_entries: [
+                    {
+                        id: 'entry-g45',
+                        platform: 'Google',
+                        email: 'old45@gmail.com',
+                        has_password: true,
+                        has_totp: true,
+                        has_rt: true
+                    }
+                ],
                 permissions: ['view', 'launch', 'edit_profile', 'reveal_secrets']
             }
         ]
@@ -579,18 +698,20 @@ test('openProfileCredsModal smart-pastes email----pass----totp and posts partial
         openModal: (html) => {
             lastModalHtml = html;
             modalEls = {};
-            for (const id of [
-                'mCredSmartPaste', 'mCredSmartHint', 'mCredEmail', 'mCredPassword',
-                'mCredPwToggle', 'mCredClearPassword', 'mCredTotp', 'mCredClearTotp',
-                'mCredErr', 'mCredSaveBtn'
-            ]) {
-                if (html.includes(`id="${id}"`)) {
-                    modalEls[id] = makeInputEl(id);
-                }
-            }
-            const emailValMatch = html.match(/id="mCredEmail"[^>]*value="([^"]*)"/);
-            if (emailValMatch && modalEls.mCredEmail) {
-                modalEls.mCredEmail.value = emailValMatch[1];
+            hydrateModalInputs(html);
+            if (modalEls.mCredEntriesList) {
+                Object.defineProperty(modalEls.mCredEntriesList, 'innerHTML', {
+                    get() { return lastModalHtml; },
+                    set(nextHtml) {
+                        lastModalHtml = nextHtml;
+                        for (const k of Object.keys(modalEls)) {
+                            if (!['mCredEntriesList', 'mCredQuickToolbar', 'mCredErr', 'mCredSaveBtn', 'mCredModalWrap'].includes(k)) {
+                                delete modalEls[k];
+                            }
+                        }
+                        hydrateModalInputs(nextHtml);
+                    }
+                });
             }
         },
         closeModal: () => {},
@@ -614,75 +735,119 @@ test('openProfileCredsModal smart-pastes email----pass----totp and posts partial
 
     const plain = (v) => JSON.parse(JSON.stringify(v));
 
-    // 1. Unit assertions on parseSmartCredentialPaste formats
+    // 1. Unit assertions on parseSmartCredentialPaste formats (3-column & 4-column with VT/RT)
     assert.deepEqual(
         plain(sandbox.parseSmartCredentialPaste('alice@gmail.com----MyPass-123!----JBSW Y3DP EHPK 3PXP')),
-        { email: 'alice@gmail.com', password: 'MyPass-123!', totp: 'JBSW Y3DP EHPK 3PXP' }
+        { email: 'alice@gmail.com', password: 'MyPass-123!', totp: 'JBSW Y3DP EHPK 3PXP', rt: '' }
+    );
+    assert.deepEqual(
+        plain(sandbox.parseSmartCredentialPaste('alice@gmail.com----MyPass-123!----JBSW Y3DP EHPK 3PXP----1//0gGoogleVtRefreshTokenXYZ')),
+        { email: 'alice@gmail.com', password: 'MyPass-123!', totp: 'JBSW Y3DP EHPK 3PXP', rt: '1//0gGoogleVtRefreshTokenXYZ' }
+    );
+    assert.deepEqual(
+        plain(sandbox.parseSmartCredentialPaste('claude@team.io----ClaudePass!----JBSWY3DPEHPK3PXP----sk-ant-sid01-ClaudeSessionVtToken')),
+        { email: 'claude@team.io', password: 'ClaudePass!', totp: 'JBSWY3DPEHPK3PXP', rt: 'sk-ant-sid01-ClaudeSessionVtToken' }
+    );
+    assert.deepEqual(
+        plain(sandbox.parseSmartCredentialPaste('gpt@team.io----GptPass!--------eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.gptPayload')),
+        { email: 'gpt@team.io', password: 'GptPass!', totp: '', rt: 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.gptPayload' }
     );
     assert.deepEqual(
         plain(sandbox.parseSmartCredentialPaste('bob@gmail.com\tTabPass99\tJBSWY3DPEHPK3PXP')),
-        { email: 'bob@gmail.com', password: 'TabPass99', totp: 'JBSWY3DPEHPK3PXP' }
+        { email: 'bob@gmail.com', password: 'TabPass99', totp: 'JBSWY3DPEHPK3PXP', rt: '' }
     );
     assert.deepEqual(
         plain(sandbox.parseSmartCredentialPaste('carol@gmail.com|PipePass88|otpauth://totp/Google:carol@gmail.com?secret=JBSWY3DPEHPK3PXP')),
-        { email: 'carol@gmail.com', password: 'PipePass88', totp: 'otpauth://totp/Google:carol@gmail.com?secret=JBSWY3DPEHPK3PXP' }
+        { email: 'carol@gmail.com', password: 'PipePass88', totp: 'otpauth://totp/Google:carol@gmail.com?secret=JBSWY3DPEHPK3PXP', rt: '' }
     );
     assert.deepEqual(
         plain(sandbox.parseSmartCredentialPaste('dave@gmail.com,CommaPass77,JBSWY3DPEHPK3PXP')),
-        { email: 'dave@gmail.com', password: 'CommaPass77', totp: 'JBSWY3DPEHPK3PXP' }
+        { email: 'dave@gmail.com', password: 'CommaPass77', totp: 'JBSWY3DPEHPK3PXP', rt: '' }
     );
     assert.deepEqual(
         plain(sandbox.parseSmartCredentialPaste('eve@gmail.com:ColonPass66:JBSWY3DPEHPK3PXP')),
-        { email: 'eve@gmail.com', password: 'ColonPass66', totp: 'JBSWY3DPEHPK3PXP' }
+        { email: 'eve@gmail.com', password: 'ColonPass66', totp: 'JBSWY3DPEHPK3PXP', rt: '' }
     );
     assert.deepEqual(
         plain(sandbox.parseSmartCredentialPaste('frank@gmail.com----Pass44----recovery@outlook.com----JBSWY3DPEHPK3PXP')),
-        { email: 'frank@gmail.com', password: 'Pass44', totp: 'JBSWY3DPEHPK3PXP' }
+        { email: 'frank@gmail.com', password: 'Pass44', totp: 'JBSWY3DPEHPK3PXP', rt: '' }
     );
     assert.equal(sandbox.isBulletMaskValue('••••••••'), true);
     assert.equal(sandbox.isBulletMaskValue('Real*Pass'), false);
 
-    // 2. Smart-pasting in openProfileCredsModal populates all 3 fields & submits clean POST /api/profiles payload
+    // 2. Smart-pasting 4 fields + adding a 2nd platform card (+ Claude) in openProfileCredsModal
     sandbox.openProfileCredsModal('prof-new-creds');
     assert.equal(modalEls.mCredClearPassword, undefined, 'Clear checkbox hidden when has_password is false');
-    modalEls.mCredSmartPaste.value = 'op18@gmail.com----Sup3rS3cret!----JBSW Y3DP EHPK 3PXP';
+    modalEls.mCredPlatform.value = 'Google';
+    modalEls.mCredSmartPaste.value = 'op18@gmail.com----Sup3rS3cret!----JBSW Y3DP EHPK 3PXP----1//0gOp18VtToken';
     modalEls.mCredSmartPaste.trigger('input');
     assert.equal(modalEls.mCredEmail.value, 'op18@gmail.com');
     assert.equal(modalEls.mCredPassword.value, 'Sup3rS3cret!');
     assert.equal(modalEls.mCredTotp.value, 'JBSW Y3DP EHPK 3PXP');
+    assert.equal(modalEls.mCredRt.value, '1//0gOp18VtToken');
 
-    // Toggle password visibility
+    // Toggle password & VT visibility
     modalEls.mCredPwToggle.onclick();
     assert.equal(modalEls.mCredPassword.type, 'text');
     modalEls.mCredPwToggle.onclick();
     assert.equal(modalEls.mCredPassword.type, 'password');
+    modalEls.mCredRtToggle.onclick();
+    assert.equal(modalEls.mCredRt.type, 'text');
+
+    // Click "+ Claude" in quick toolbar to add 2nd card
+    modalEls.mCredQuickToolbar.trigger('click', {
+        target: {
+            closest: (sel) => sel === '[data-action="cred-modal-add-entry"]'
+                ? { dataset: { action: 'cred-modal-add-entry', platform: 'Claude' } }
+                : null
+        }
+    });
+    assert.equal(modalEls.mCredPlatform_1.value, 'Claude');
+    modalEls.mCredSmartPaste_1.value = 'op18-claude@team.io----ClaudePw88!----GEZDGNBVGY3TQOJQ----sk-ant-sid01-ClaudeVt88';
+    modalEls.mCredSmartPaste_1.trigger('input');
+    assert.equal(modalEls.mCredEmail_1.value, 'op18-claude@team.io');
+    assert.equal(modalEls.mCredRt_1.value, 'sk-ant-sid01-ClaudeVt88');
 
     await modalEls.mCredSaveBtn.onclick();
-    assert.deepEqual(plain(postedPayloads[0]), {
-        id: 'prof-new-creds',
-        account_email: 'op18@gmail.com',
-        account_password: 'Sup3rS3cret!',
-        account_totp: 'JBSW Y3DP EHPK 3PXP'
-    });
+    assert.equal(postedPayloads[0].id, 'prof-new-creds');
+    assert.equal(postedPayloads[0].account_email, 'op18@gmail.com');
+    assert.equal(postedPayloads[0].account_password, 'Sup3rS3cret!');
+    assert.equal(postedPayloads[0].account_totp, 'JBSW Y3DP EHPK 3PXP');
+    assert.equal(postedPayloads[0].account_rt, '1//0gOp18VtToken');
+    assert.equal(postedPayloads[0].account_entries.length, 2);
+    assert.equal(postedPayloads[0].account_entries[0].platform, 'Google');
+    assert.equal(postedPayloads[0].account_entries[1].platform, 'Claude');
+    assert.equal(postedPayloads[0].account_entries[1].rt, 'sk-ant-sid01-ClaudeVt88');
     assert.deepEqual(clearedIds, ['prof-new-creds']);
     assert.equal(reloadCount, 1);
     assert.match(lastNotice, /已保存/);
 
-    // 3. Editing existing saved creds: leaving password blank (or bullet mask) keeps password untouched, while checking clear 2FA sends ""
+    // 3. Editing existing saved creds: zero raw secrets in DOM; untouched password & VT send '••••••••' for server preservation, while clear 2FA sends ''
     sandbox.openProfileCredsModal('prof-existing-creds');
     assert.match(lastModalHtml, /已保存密码（留空保持不变）/);
     assert.match(lastModalHtml, /已保存 2FA（留空保持不变）/);
+    assert.match(lastModalHtml, /已保存 VT \/ RT（留空保持不变）/);
     assert.doesNotMatch(lastModalHtml, /••••••••/);
-    modalEls.mCredPassword.value = '••••••••';
     modalEls.mCredClearTotp.checked = true;
     modalEls.mCredClearTotp.onchange();
     await modalEls.mCredSaveBtn.onclick();
     assert.deepEqual(plain(postedPayloads[1]), {
         id: 'prof-existing-creds',
+        account_entries: [
+            {
+                id: 'entry-g45',
+                platform: 'Google',
+                email: 'old45@gmail.com',
+                password: '••••••••',
+                totp: '',
+                rt: '••••••••'
+            }
+        ],
         account_email: 'old45@gmail.com',
-        account_totp: ''
+        account_password: '••••••••',
+        account_totp: '',
+        account_rt: '••••••••'
     });
-    assert.equal('account_password' in postedPayloads[1], false, 'Bullet mask must NEVER be sent as account_password');
 });
 
 // Run after ui:build on TP5. Only the RPC responses are simulated.
@@ -985,6 +1150,7 @@ test('embedded console ordinary profiles support credential registration, smart-
             account_email: '',
             has_password: false,
             has_totp: false,
+            has_rt: false,
             persona_id: 'macos-m2',
             proxy_id: 'px-1',
             proxy: { id: 'px-1', name: 'ph-18', kind: 'socks5', host: '103.218.98.18', port: 1080, country: 'PH', last_ip: '103.218.98.18' },
@@ -1000,6 +1166,7 @@ test('embedded console ordinary profiles support credential registration, smart-
             account_email: 'ops45@gmail.com',
             has_password: true,
             has_totp: true,
+            has_rt: true,
             persona_id: 'win11-rtx3060',
             proxy_id: 'px-2',
             proxy: { id: 'px-2', name: 'ph-45', kind: 'socks5', host: '103.218.98.45', port: 1080, country: 'PH', last_ip: '103.218.98.45' },
@@ -1015,6 +1182,7 @@ test('embedded console ordinary profiles support credential registration, smart-
             account_email: 'locked09@gmail.com',
             has_password: true,
             has_totp: true,
+            has_rt: true,
             persona_id: 'win11',
             proxy_id: 'px-3',
             proxy: { id: 'px-3', name: 'ph-09', kind: 'socks5', host: '103.218.98.9', port: 1080, country: 'PH', last_ip: '103.218.98.9' },
@@ -1022,8 +1190,13 @@ test('embedded console ordinary profiles support credential registration, smart-
             tags: []
         }
     ];
-    const secretsById = new Map([
-        ['p-creds', { password: 'MyLivePw!2027', totp_code: '654321', totp_secret: 'JBSWY3DPEHPK3PXP' }]
+    const secretsByKey = new Map([
+        ['p-creds::primary', {
+            password: 'MyLivePw!2027',
+            totp_code: '654321',
+            totp_secret: 'JBSWY3DPEHPK3PXP',
+            rt: '1//0gOps45LiveVtToken2027'
+        }]
     ]);
     const revealCalls = [];
     const savePayloads = [];
@@ -1065,18 +1238,38 @@ test('embedded console ordinary profiles support credential registration, smart-
             const body = req.postDataJSON();
             savePayloads.push(body);
             const target = profileStore.find((x) => x.id === body.id);
-            if (target) {
-                if (typeof body.account_email === 'string') target.account_email = body.account_email;
-                const curSec = secretsById.get(target.id) || { password: '', totp_code: '888999', totp_secret: '' };
-                if ('account_password' in body) {
-                    curSec.password = body.account_password;
-                    target.has_password = Boolean(body.account_password);
-                }
-                if ('account_totp' in body) {
-                    curSec.totp_secret = body.account_totp;
-                    target.has_totp = Boolean(body.account_totp);
-                }
-                secretsById.set(target.id, curSec);
+            if (target && Array.isArray(body.account_entries)) {
+                const nextEntries = body.account_entries.map((entry, idx) => {
+                    const eid = entry.id || `acct-${idx + 1}`;
+                    const secKey = `${target.id}::${eid}`;
+                    const fallbackPrimary = idx === 0 ? secretsByKey.get(`${target.id}::primary`) : null;
+                    const prevSec = secretsByKey.get(secKey) || fallbackPrimary || { password: '', totp_code: '888999', totp_secret: '', rt: '' };
+                    const nextPw = entry.password === '••••••••' ? prevSec.password : (entry.password || '');
+                    const nextTotp = entry.totp === '••••••••' ? prevSec.totp_secret : (entry.totp || '');
+                    const nextRt = entry.rt === '••••••••' ? prevSec.rt : (entry.rt || '');
+                    secretsByKey.set(secKey, {
+                        password: nextPw,
+                        totp_code: prevSec.totp_code || '888999',
+                        totp_secret: nextTotp,
+                        rt: nextRt
+                    });
+                    if (idx === 0) {
+                        secretsByKey.set(`${target.id}::primary`, secretsByKey.get(secKey));
+                    }
+                    return {
+                        id: eid,
+                        platform: entry.platform || '',
+                        email: entry.email || '',
+                        has_password: Boolean(nextPw),
+                        has_totp: Boolean(nextTotp),
+                        has_rt: Boolean(nextRt)
+                    };
+                });
+                target.account_entries = nextEntries;
+                target.account_email = nextEntries[0]?.email || '';
+                target.has_password = nextEntries.some((e) => e.has_password);
+                target.has_totp = nextEntries.some((e) => e.has_totp);
+                target.has_rt = nextEntries.some((e) => e.has_rt);
             }
             return route.fulfill({ json: { ok: true, profile: target || { id: body.id } } });
         }
@@ -1084,16 +1277,18 @@ test('embedded console ordinary profiles support credential registration, smart-
         if (revealMatch && req.method() === 'POST') {
             const pid = decodeURIComponent(revealMatch[1]);
             const body = req.postDataJSON();
-            revealCalls.push({ pid, fields: body.fields });
-            const sec = secretsById.get(pid) || {};
+            const entryId = body.entryId || 'primary';
+            revealCalls.push({ pid, entryId, fields: body.fields });
+            const sec = secretsByKey.get(`${pid}::${entryId}`) || secretsByKey.get(`${pid}::primary`) || {};
             const fields = {};
             if (body.fields?.includes('password')) fields.password = sec.password || '';
             if (body.fields?.includes('totp_code')) fields.totp_code = sec.totp_code || '654321';
             if (body.fields?.includes('totp_secret')) fields.totp_secret = sec.totp_secret || '';
+            if (body.fields?.includes('rt')) fields.rt = sec.rt || '';
             if (body.fields?.includes('otpauth_uri') && sec.totp_secret) {
                 fields.otpauth_uri = `otpauth://totp/Camoufox:${encodeURIComponent(pid)}?secret=${encodeURIComponent(sec.totp_secret.replace(/\s+/g, ''))}`;
             }
-            return route.fulfill({ json: { ok: true, profileId: pid, fields, totpSecondsRemaining: 28 } });
+            return route.fulfill({ json: { ok: true, profileId: pid, entryId, fields, totpSecondsRemaining: 28 } });
         }
         if (path === '/api/workspaces/accounts') {
             return route.fulfill({ json: { ok: true, viewerId: viewer.id, items: [] } });
@@ -1124,60 +1319,87 @@ test('embedded console ordinary profiles support credential registration, smart-
     await lockedRow.getByText('当前授权未开放凭据查看').waitFor();
     assert.equal(await lockedRow.locator('[data-action="ordinary-reveal-secret"]').count(), 0);
 
-    // 3. On-demand reveal for #45 (p-creds): no raw leak before reveal, then reveal password + live 2FA + seed
+    // 3. On-demand reveal for #45 (p-creds): no raw leak before reveal, then reveal password + live 2FA + seed + VT
     const credsRow = profilesCard.locator('tbody tr').filter({ hasText: '菲律宾-主力号45' });
-    assert.doesNotMatch(await credsRow.innerText(), /MyLivePw!2027|654321|JBSWY3DPEHPK3PXP/);
+    assert.doesNotMatch(await credsRow.innerText(), /MyLivePw!2027|654321|JBSWY3DPEHPK3PXP|1\/\/0gOps45LiveVtToken2027/);
 
     await credsRow.locator('[data-action="ordinary-reveal-secret"][data-slot="pw"]').click();
     await credsRow.getByText('MyLivePw!2027').waitFor();
-    assert.deepEqual(revealCalls[0], { pid: 'p-creds', fields: ['password'] });
+    assert.deepEqual(revealCalls[0], { pid: 'p-creds', entryId: 'primary', fields: ['password'] });
 
     await credsRow.locator('[data-action="ordinary-reveal-secret"][data-slot="totp_code"]').click();
     await credsRow.getByText('654321').waitFor();
-    await credsRow.locator('[data-ordinary-totp-countdown="p-creds"]').waitFor();
-    assert.deepEqual(revealCalls[1], { pid: 'p-creds', fields: ['totp_code'] });
+    await credsRow.locator('[data-ordinary-totp-countdown="p-creds::primary"]').waitFor();
+    assert.deepEqual(revealCalls[1], { pid: 'p-creds', entryId: 'primary', fields: ['totp_code'] });
 
     await credsRow.locator('[data-action="ordinary-reveal-secret"][data-slot="totp_seed"]').click();
     await credsRow.getByText('JBSWY3DPEHPK3PXP', { exact: true }).waitFor();
-    assert.deepEqual(revealCalls[2], { pid: 'p-creds', fields: ['totp_secret', 'otpauth_uri'] });
+    assert.deepEqual(revealCalls[2], { pid: 'p-creds', entryId: 'primary', fields: ['totp_secret', 'otpauth_uri'] });
+
+    await credsRow.locator('[data-action="ordinary-reveal-secret"][data-slot="rt"]').click();
+    await credsRow.getByText('1//0gOps45LiveVtToken2027').waitFor();
+    assert.deepEqual(revealCalls[3], { pid: 'p-creds', entryId: 'primary', fields: ['rt'] });
 
     await credsRow.locator('[data-action="ordinary-hide-secret"][data-slot="pw"]').click();
     assert.doesNotMatch(await credsRow.innerText(), /MyLivePw!2027/);
 
-    // 4. Register credentials on #18 (p-empty) using "+ 登记账密/2FA" & smart paste
+    // 4. Register multi-platform credentials (Google + Claude) on #18 (p-empty) using "+ 登记账密/VT" & 4-field smart paste
     const emptyRow = profilesCard.locator('tbody tr').filter({ hasText: '菲律宾-待登记18' });
-    await emptyRow.getByRole('button', { name: '+ 登记账密/2FA' }).click();
+    await emptyRow.getByRole('button', { name: '+ 登记账密/VT' }).click();
     const modal = consoleFrame.locator('#modalRoot .modal');
-    await modal.getByText('登记 / 编辑环境凭据').waitFor();
-    await modal.locator('#mCredSmartPaste').fill('smart18@gmail.com----SmartPw!88----JBSW Y3DP EHPK 3PXP');
+    await modal.getByText('多平台账号凭据管理').waitFor();
+    await modal.locator('#mCredPlatform').fill('Google');
+    await modal.locator('#mCredSmartPaste').fill('smart18@gmail.com----SmartPw!88----JBSW Y3DP EHPK 3PXP----1//0gSmart18GoogleVt');
     assert.equal(await modal.locator('#mCredEmail').inputValue(), 'smart18@gmail.com');
     assert.equal(await modal.locator('#mCredPassword').inputValue(), 'SmartPw!88');
     assert.equal(await modal.locator('#mCredTotp').inputValue(), 'JBSW Y3DP EHPK 3PXP');
+    assert.equal(await modal.locator('#mCredRt').inputValue(), '1//0gSmart18GoogleVt');
+
+    await modal.locator('[data-action="cred-modal-add-entry"][data-platform="Claude"]').click();
+    assert.equal(await modal.locator('#mCredPlatform_1').inputValue(), 'Claude');
+    await modal.locator('#mCredSmartPaste_1').fill('claude18@team.io----ClaudePw!99----GEZDGNBVGY3TQOJQ----sk-ant-sid01-Claude18Vt');
     await modal.locator('#mCredSaveBtn').click();
 
-    assert.deepEqual(savePayloads[0], {
-        id: 'p-empty',
-        account_email: 'smart18@gmail.com',
-        account_password: 'SmartPw!88',
-        account_totp: 'JBSW Y3DP EHPK 3PXP'
-    });
-    await emptyRow.locator('[data-action="ordinary-reveal-secret"][data-slot="pw"]').waitFor();
-    await emptyRow.locator('[data-action="ordinary-reveal-secret"][data-slot="totp_code"]').waitFor();
+    assert.equal(savePayloads[0].id, 'p-empty');
+    assert.equal(savePayloads[0].account_entries.length, 2);
+    assert.equal(savePayloads[0].account_entries[0].platform, 'Google');
+    assert.equal(savePayloads[0].account_entries[0].rt, '1//0gSmart18GoogleVt');
+    assert.equal(savePayloads[0].account_entries[1].platform, 'Claude');
+    assert.equal(savePayloads[0].account_entries[1].email, 'claude18@team.io');
+    assert.equal(savePayloads[0].account_entries[1].rt, 'sk-ant-sid01-Claude18Vt');
 
-    // 5. Partial edit on #45: keep password unchanged (blank) while clearing saved 2FA -> never sends '••••••••'
+    await emptyRow.getByText('Claude', { exact: true }).waitFor();
+    await emptyRow.locator('[data-action="ordinary-reveal-secret"][data-slot="rt"]').nth(1).click();
+    await emptyRow.getByText('sk-ant-sid01-Claude18Vt').waitFor();
+
+    // 5. Partial edit on #45: keep password & VT unchanged ('••••••••' sent for server preservation) while clearing saved 2FA -> ''
     await credsRow.locator('[data-action="edit-profile-creds"]').first().click();
     await modal.locator('#mCredClearTotp').check();
     await modal.locator('#mCredSaveBtn').click();
     assert.deepEqual(savePayloads[1], {
         id: 'p-creds',
+        account_entries: [
+            {
+                id: 'primary',
+                platform: '',
+                email: 'ops45@gmail.com',
+                password: '••••••••',
+                totp: '',
+                rt: '••••••••'
+            }
+        ],
         account_email: 'ops45@gmail.com',
-        account_totp: ''
+        account_password: '••••••••',
+        account_totp: '',
+        account_rt: '••••••••'
     });
 
-    // 6. Search box #filterEnvSearch filters the newly registered email seamlessly
-    await consoleFrame.locator('#filterEnvSearch').fill('smart18@gmail.com');
+    // 6. Search box #filterEnvSearch filters by secondary platform ("Claude") and secondary email ("claude18@team.io") seamlessly
+    await consoleFrame.locator('#filterEnvSearch').fill('claude18@team.io');
     assert.equal(await profilesCard.locator('tbody tr').count(), 1);
     await profilesCard.getByText('菲律宾-待登记18').waitFor();
+    await consoleFrame.locator('#filterEnvSearch').fill('Claude');
+    assert.equal(await profilesCard.locator('tbody tr').count(), 1);
     await consoleFrame.locator('#btnClearEnvSearch').click();
     assert.equal(await profilesCard.locator('tbody tr').count(), 3);
 

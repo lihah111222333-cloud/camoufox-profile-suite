@@ -13,6 +13,7 @@ import {
   PROFILE_SORT_KEYS,
   PROFILE_SORT_STORAGE_KEY,
   profileSerialNumber,
+  resolveProfileAccountEntries,
   type CloudProfileRow,
   type ProfileSortKey,
 } from "../profileList";
@@ -27,6 +28,36 @@ import { api } from "../api";
 import { computeLiveTotp, type LiveTotp } from "../totp";
 import { IpReputationPill } from "./IpReputationBadge";
 import { isQrSupportedProxyKind } from "../proxyQr";
+
+function accountPlatformPillStyle(platform: string): {
+  background: string;
+  color: string;
+  border: string;
+} {
+  const key = platform.trim().toLowerCase();
+  if (key === "google" || key === "gmail") {
+    return { background: "rgba(59, 130, 246, 0.16)", color: "#93c5fd", border: "1px solid rgba(59, 130, 246, 0.35)" };
+  }
+  if (key === "claude" || key === "anthropic") {
+    return { background: "rgba(217, 119, 87, 0.18)", color: "#fdba74", border: "1px solid rgba(217, 119, 87, 0.4)" };
+  }
+  if (key === "gpt" || key === "chatgpt" || key === "openai") {
+    return { background: "rgba(16, 185, 129, 0.16)", color: "#6ee7b7", border: "1px solid rgba(16, 185, 129, 0.36)" };
+  }
+  if (key === "proton" || key === "protonmail") {
+    return { background: "rgba(139, 92, 246, 0.16)", color: "#c4b5fd", border: "1px solid rgba(139, 92, 246, 0.36)" };
+  }
+  if (key === "github") {
+    return { background: "rgba(148, 163, 184, 0.16)", color: "#cbd5e1", border: "1px solid rgba(148, 163, 184, 0.35)" };
+  }
+  return { background: "rgba(20, 184, 166, 0.14)", color: "#5eead4", border: "1px solid rgba(20, 184, 166, 0.34)" };
+}
+
+function formatRevealedVtPreview(rt: string): string {
+  const s = rt.trim();
+  if (s.length <= 22) return s;
+  return `${s.slice(0, 12)}…${s.slice(-6)}`;
+}
 
 function LiveTotpBadge({
   secret,
@@ -212,11 +243,15 @@ export function ProfileTable({
     setCopiedCell(key);
     window.setTimeout(() => setCopiedCell((cur) => (cur === key ? null : cur)), 1400);
   };
-  const triggerAutofill = async (profileId: string, field: "email" | "password" | "totp") => {
-    const k = `${profileId}:${field}`;
+  const triggerAutofill = async (
+    profileId: string,
+    field: "email" | "password" | "totp" | "rt",
+    entryId?: string,
+  ) => {
+    const k = `${profileId}:${entryId ?? "primary"}:${field}`;
     setAutofillingKey(k);
     try {
-      await api.autofillProfile(profileId, field);
+      await api.autofillProfile(profileId, field, entryId);
     } catch {
       // ignore
     } finally {
@@ -311,8 +346,10 @@ export function ProfileTable({
         return [profileSerialNumber(p), p.name, p.id];
       case "name":
         return [p.name, profileSerialNumber(p)];
-      case "account":
-        return [p.account_email ?? "", p.name];
+      case "account": {
+        const firstEmail = resolveProfileAccountEntries(p)[0]?.email ?? p.account_email ?? "";
+        return [firstEmail, p.name];
+      }
       case "project":
         return [p.project_name, p.name];
       case "proxy": {
@@ -445,7 +482,7 @@ export function ProfileTable({
               </button>
             </div>
           </th>
-          <SortTh k="account" sort={sort}>{isZh ? "账号 / 密码 / 2FA" : "Account / 2FA"}</SortTh>
+          <SortTh k="account" sort={sort}>{isZh ? "账号 / 密码 / 2FA / VT" : "Accounts / 2FA / VT"}</SortTh>
           {/* Only when the list spans projects. Inside one project the column
               would repeat the same value on every row. */}
           {showProject && <SortTh k="project" sort={sort}>{t("col.project")}</SortTh>}
@@ -477,7 +514,38 @@ export function ProfileTable({
                   {p.tags.length > 0 && <div className="tags">{p.tags.map(tag => <span key={tag}>{tag}</span>)}</div>}
                   {p.notes && <div className="muted small" style={{ overflowWrap: "anywhere" }}>{isZh ? "备注: " : "Note: "}{p.notes}</div>}
                 </td>
-                <td>{p.account_email || "—"}</td>
+                <td>
+                  {(() => {
+                    const cloudEntries = resolveProfileAccountEntries(p);
+                    if (cloudEntries.length > 1) {
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                          {cloudEntries.map((ce, cIdx) => {
+                            const pillLabel = ce.platform.trim() || `#${cIdx + 1}`;
+                            const pStyle = accountPlatformPillStyle(ce.platform);
+                            return (
+                              <div key={`${p.id}:cloud:${ce.id || cIdx}`} style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                                <span
+                                  style={{
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    fontSize: 10.5,
+                                    fontWeight: 600,
+                                    ...pStyle,
+                                  }}
+                                >
+                                  {pillLabel}
+                                </span>
+                                <span className="small">{ce.email || "—"}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    }
+                    return p.account_email || cloudEntries[0]?.email || "—";
+                  })()}
+                </td>
                 {showProject && <td>{p.project_name || "—"}</td>}
                 <td className="mono small">{p.proxy_label || "—"}</td>
                 <td>
@@ -670,99 +738,243 @@ export function ProfileTable({
                 )}
               </td>
               <td>
-                {(p.account_email || p.account_password || p.account_totp) ? (
-                  <div className="acctCell">
-                    {p.account_email && (
+                {(() => {
+                  const entries = resolveProfileAccountEntries(p);
+                  const allowSecretReveal = p.origin === "local" || canReveal;
+                  if (entries.length === 0) {
+                    return onEdit && canEdit ? (
                       <button
                         type="button"
-                        className="acctEmailBtn"
-                        title={isZh ? "点击复制账号/邮箱" : "Click to copy account"}
-                        onClick={() => copyCell(`e:${p.id}`, p.account_email!)}
+                        className="acctEmptyBtn"
+                        disabled={busy}
+                        onClick={() => onEdit(p)}
                       >
-                        <span className="acctEmailText">{p.account_email}</span>
-                        {copiedCell === `e:${p.id}` && (
-                          <span className="acctCopied">{isZh ? "已复制" : "Copied"}</span>
-                        )}
+                        {isZh ? "+ 填写账号" : "+ Add account"}
                       </button>
-                    )}
-                    {p.account_password && (
-                      <div className="acctPassRow">
-                        <span className="mono acctPassMask">
-                          {revealedPass.has(p.id) ? p.account_password : "••••••••"}
-                        </span>
+                    ) : (
+                      <span className="dim">—</span>
+                    );
+                  }
+                  const multi = entries.length > 1;
+                  return (
+                    <div className="acctCell" style={{ gap: multi ? 6 : 4, maxWidth: 280 }}>
+                      {entries.map((entry, idx) => {
+                        const entryId = entry.id || `acct-${idx + 1}`;
+                        const entryKey = `${p.id}:${entryId}`;
+                        const pwRevealKey = `${entryKey}:pw`;
+                        const rtRevealKey = `${entryKey}:rt`;
+                        const pwRevealed = revealedPass.has(pwRevealKey);
+                        const rtRevealed = revealedPass.has(rtRevealKey);
+                        const pillLabel = entry.platform.trim() || (multi ? `#${idx + 1}` : "");
+                        const pillStyle = pillLabel ? accountPlatformPillStyle(entry.platform) : null;
+                        const hasRawPw = Boolean(entry.password && entry.password !== "••••••••");
+                        const hasRawTotp = Boolean(entry.totp && entry.totp !== "••••••••");
+                        const hasRawRt = Boolean(entry.rt && entry.rt !== "••••••••");
+
+                        return (
+                          <div
+                            key={entryKey}
+                            style={
+                              multi
+                                ? {
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 3,
+                                    padding: "5px 7px",
+                                    borderRadius: 7,
+                                    border: "1px solid var(--line)",
+                                    background: "color-mix(in srgb, var(--raised) 70%, transparent)",
+                                  }
+                                : { display: "flex", flexDirection: "column", gap: 4 }
+                            }
+                          >
+                            {(pillLabel || entry.email) && (
+                              <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                {pillLabel && pillStyle && (
+                                  <span
+                                    style={{
+                                      flexShrink: 0,
+                                      padding: "1px 6px",
+                                      borderRadius: 999,
+                                      fontSize: 10.5,
+                                      fontWeight: 700,
+                                      lineHeight: 1.4,
+                                      ...pillStyle,
+                                    }}
+                                  >
+                                    {pillLabel}
+                                  </span>
+                                )}
+                                {entry.email && (
+                                  <button
+                                    type="button"
+                                    className="acctEmailBtn"
+                                    style={pillLabel ? { marginLeft: 0, minWidth: 0 } : { minWidth: 0 }}
+                                    title={isZh ? "点击复制账号/邮箱" : "Click to copy account"}
+                                    onClick={() => copyCell(`e:${entryKey}`, entry.email)}
+                                  >
+                                    <span className="acctEmailText">{entry.email}</span>
+                                    {copiedCell === `e:${entryKey}` && (
+                                      <span className="acctCopied">{isZh ? "已复制" : "Copied"}</span>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {entry.password && (
+                              <div className="acctPassRow">
+                                <span className="mono acctPassMask">
+                                  {allowSecretReveal && hasRawPw && pwRevealed ? entry.password : "••••••••"}
+                                </span>
+                                {allowSecretReveal && hasRawPw && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="acctMiniBtn"
+                                      onClick={() => togglePass(pwRevealKey)}
+                                    >
+                                      {pwRevealed ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Show")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="acctMiniBtn"
+                                      onClick={() => copyCell(`p:${entryKey}`, entry.password!)}
+                                    >
+                                      {copiedCell === `p:${entryKey}` ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+
+                            {allowSecretReveal && hasRawTotp && (
+                              <LiveTotpBadge
+                                secret={entry.totp!}
+                                copied={copiedCell === `t:${entryKey}`}
+                                isZh={isZh}
+                                onCopy={(code) => copyCell(`t:${entryKey}`, code)}
+                              />
+                            )}
+
+                            {entry.rt && (
+                              <div className="acctPassRow" style={{ flexWrap: "wrap", rowGap: 3 }}>
+                                <span
+                                  className="mono"
+                                  style={{
+                                    padding: "0 5px",
+                                    borderRadius: 4,
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    background: "rgba(139, 92, 246, 0.16)",
+                                    border: "1px solid rgba(139, 92, 246, 0.35)",
+                                    color: "#c4b5fd",
+                                  }}
+                                >
+                                  VT
+                                </span>
+                                <span
+                                  className="mono acctPassMask"
+                                  style={rtRevealed ? { maxWidth: 140 } : undefined}
+                                  title={allowSecretReveal && hasRawRt && rtRevealed ? entry.rt : undefined}
+                                >
+                                  {allowSecretReveal && hasRawRt && rtRevealed
+                                    ? formatRevealedVtPreview(entry.rt)
+                                    : "••••••••"}
+                                </span>
+                                {allowSecretReveal && hasRawRt && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="acctMiniBtn"
+                                      onClick={() => togglePass(rtRevealKey)}
+                                    >
+                                      {rtRevealed ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Show")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="acctMiniBtn"
+                                      onClick={() => copyCell(`rt:${entryKey}`, entry.rt!)}
+                                    >
+                                      {copiedCell === `rt:${entryKey}`
+                                        ? (isZh ? "已复制" : "Copied")
+                                        : (isZh ? "复制 VT" : "Copy VT")}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+
+                            {open && (entry.email || (allowSecretReveal && (hasRawPw || hasRawTotp || hasRawRt))) && (
+                              <div className="acctAutofillRow">
+                                {entry.email && (
+                                  <button
+                                    type="button"
+                                    className="acctFillBtn"
+                                    disabled={autofillingKey === `${p.id}:${entryId}:email`}
+                                    title={isZh ? "激活该浏览器窗口并自动粘贴账号" : "Focus browser & paste email"}
+                                    onClick={() => void triggerAutofill(p.id, "email", entryId)}
+                                  >
+                                    {isZh ? "⚡填账号" : "Fill Email"}
+                                  </button>
+                                )}
+                                {allowSecretReveal && hasRawPw && (
+                                  <button
+                                    type="button"
+                                    className="acctFillBtn"
+                                    disabled={autofillingKey === `${p.id}:${entryId}:password`}
+                                    title={isZh ? "激活该浏览器窗口并自动粘贴密码" : "Focus browser & paste password"}
+                                    onClick={() => void triggerAutofill(p.id, "password", entryId)}
+                                  >
+                                    {isZh ? "⚡填密码" : "Fill Pass"}
+                                  </button>
+                                )}
+                                {allowSecretReveal && hasRawTotp && (
+                                  <button
+                                    type="button"
+                                    className="acctFillBtn accent"
+                                    disabled={autofillingKey === `${p.id}:${entryId}:totp`}
+                                    title={isZh ? "激活该浏览器窗口并自动粘贴实时 2FA" : "Focus browser & paste live 2FA"}
+                                    onClick={() => void triggerAutofill(p.id, "totp", entryId)}
+                                  >
+                                    {isZh ? "⚡填2FA" : "Fill 2FA"}
+                                  </button>
+                                )}
+                                {allowSecretReveal && hasRawRt && (
+                                  <button
+                                    type="button"
+                                    className="acctFillBtn"
+                                    disabled={autofillingKey === `${p.id}:${entryId}:rt`}
+                                    title={isZh ? "激活该浏览器窗口并自动粘贴 VT / RT" : "Focus browser & paste VT / RT"}
+                                    onClick={() => void triggerAutofill(p.id, "rt", entryId)}
+                                  >
+                                    {isZh ? "⚡填VT" : "Fill VT"}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {onEdit && canEdit && (
                         <button
                           type="button"
-                          className="acctMiniBtn"
-                          onClick={() => togglePass(p.id)}
+                          className="ghost"
+                          disabled={busy}
+                          style={{
+                            alignSelf: "flex-start",
+                            padding: "2px 6px",
+                            fontSize: 11,
+                            marginTop: 1,
+                          }}
+                          onClick={() => onEdit(p)}
                         >
-                          {revealedPass.has(p.id) ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Show")}
+                          {isZh ? "+ 添加/编辑账号" : "+ Add / Edit accounts"}
                         </button>
-                        <button
-                          type="button"
-                          className="acctMiniBtn"
-                          onClick={() => copyCell(`p:${p.id}`, p.account_password!)}
-                        >
-                          {copiedCell === `p:${p.id}` ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")}
-                        </button>
-                      </div>
-                    )}
-                    {p.account_totp && (
-                      <LiveTotpBadge
-                        secret={p.account_totp}
-                        copied={copiedCell === `t:${p.id}`}
-                        isZh={isZh}
-                        onCopy={(code) => copyCell(`t:${p.id}`, code)}
-                      />
-                    )}
-                    {open && (p.account_email || p.account_password || p.account_totp) && (
-                      <div className="acctAutofillRow">
-                        {p.account_email && (
-                          <button
-                            type="button"
-                            className="acctFillBtn"
-                            disabled={autofillingKey === `${p.id}:email`}
-                            title={isZh ? "激活该浏览器窗口并自动粘贴账号" : "Focus browser & paste email"}
-                            onClick={() => void triggerAutofill(p.id, "email")}
-                          >
-                            {isZh ? "⚡填账号" : "Fill Email"}
-                          </button>
-                        )}
-                        {p.account_password && (
-                          <button
-                            type="button"
-                            className="acctFillBtn"
-                            disabled={autofillingKey === `${p.id}:password`}
-                            title={isZh ? "激活该浏览器窗口并自动粘贴密码" : "Focus browser & paste password"}
-                            onClick={() => void triggerAutofill(p.id, "password")}
-                          >
-                            {isZh ? "⚡填密码" : "Fill Pass"}
-                          </button>
-                        )}
-                        {p.account_totp && (
-                          <button
-                            type="button"
-                            className="acctFillBtn accent"
-                            disabled={autofillingKey === `${p.id}:totp`}
-                            title={isZh ? "激活该浏览器窗口并自动粘贴实时 2FA" : "Focus browser & paste live 2FA"}
-                            onClick={() => void triggerAutofill(p.id, "totp")}
-                          >
-                            {isZh ? "⚡填2FA" : "Fill 2FA"}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : onEdit && canEdit ? (
-                  <button
-                    type="button"
-                    className="acctEmptyBtn"
-                    onClick={() => onEdit(p)}
-                  >
-                    {isZh ? "+ 填写账号" : "+ Add account"}
-                  </button>
-                ) : (
-                  <span className="dim">—</span>
-                )}
+                      )}
+                    </div>
+                  );
+                })()}
               </td>
               {showProject && (
                 <td className="muted nowrap">

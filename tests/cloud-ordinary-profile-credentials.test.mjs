@@ -142,6 +142,7 @@ async function createTestHarness({ allowRawSecretReveal = true } = {}) {
     ];
 
     const saveCalls = [];
+    const syncImportCalls = [];
     let nextNewSeq = 100;
 
     const gateway = createCloudGateway({
@@ -156,6 +157,33 @@ async function createTestHarness({ allowRawSecretReveal = true } = {}) {
             if (method === 'projects') return projects;
             if (method === 'proxies') return proxies;
             if (method === 'profiles') return profiles.map((p) => ({ ...p }));
+            if (method === 'export_profile_sync_bundle') {
+                const found = profiles.find((p) => p.id === params.profileId);
+                if (!found) throw new Error('Profile not found');
+                return {
+                    format: 'camoufox-profile-sync-v1',
+                    exportedAt: '2027-01-02T08:00:00.000Z',
+                    profile: structuredClone(found),
+                    project: projects.find((pr) => pr.id === found.project_id) || null,
+                    proxy: proxies.find((px) => px.id === found.proxy_id) || null,
+                    dataArchiveBase64: null,
+                    dataArchiveBytes: 0,
+                    dataArchiveRawBytes: 0
+                };
+            }
+            if (method === 'import_profile_sync_bundle') {
+                syncImportCalls.push(structuredClone(params));
+                const incoming = params.bundle?.profile || {};
+                const idx = incoming.id ? profiles.findIndex((p) => p.id === incoming.id) : -1;
+                if (idx >= 0) {
+                    profiles[idx] = { ...profiles[idx], ...incoming, id: profiles[idx].id };
+                    return { ok: true, profileId: profiles[idx].id, profileName: profiles[idx].name };
+                }
+                nextNewSeq += 1;
+                const createdId = incoming.id || `prof-sync-${nextNewSeq}`;
+                profiles.push({ id: createdId, serial_number: nextNewSeq, ...incoming });
+                return { ok: true, profileId: createdId, profileName: incoming.name || createdId };
+            }
             if (method === 'save_profile') {
                 const incoming = params.profile;
                 saveCalls.push(structuredClone(incoming));
@@ -232,6 +260,7 @@ async function createTestHarness({ allowRawSecretReveal = true } = {}) {
         base,
         profiles,
         saveCalls,
+        syncImportCalls,
         adminCookie,
         api,
         createSubUser,
@@ -698,6 +727,7 @@ test('POST /api/profiles/:id/reveal reveals password and live RFC 6238 TOTP, enf
         assert.ok(spacedAudit);
         assert.deepEqual(spacedAudit.detail, {
             profileId: 'prof-spaced-totp',
+            entryId: 'primary',
             fields: ['password', 'totp_code', 'totp_secret', 'otpauth_uri']
         });
         const auditText = JSON.stringify(audits);
@@ -735,5 +765,387 @@ test('POST /api/profiles/:id/reveal reveals password and live RFC 6238 TOTP, enf
         assert.equal(revLocked.json.error, '当前授权未开放凭据查看');
     } finally {
         await hLocked.close();
+    }
+});
+
+test('Multi-platform account_entries (Google + Claude + GPT) and VT/RT support create, per-entry mask preservation, entryId reveal, and RBAC', async () => {
+    const h = await createTestHarness({ allowRawSecretReveal: true });
+    try {
+        const credEditor = await h.createSubUser('MultiCredEditor', [
+            { project_id: 'proj-a', perms: ['view', 'launch', 'edit_profile', 'reveal_secrets'] }
+        ]);
+        const operatorNoReveal = await h.createSubUser('MultiOperatorNoReveal', [
+            { project_id: 'proj-a', perms: ['view', 'launch', 'edit_profile'] }
+        ]);
+
+        // 1. Legacy single-account profile synthesizes account_entries[0] (id='primary') automatically
+        const initialList = await h.api('GET', '/api/profiles', { cookie: operatorNoReveal.cookie });
+        assert.equal(initialList.status, 200);
+        const legacySpaced = initialList.json.profiles.find((p) => p.id === 'prof-spaced-totp');
+        assert.equal(legacySpaced.has_rt, false);
+        assert.equal(legacySpaced.account_rt, '');
+        assert.equal(Array.isArray(legacySpaced.account_entries), true);
+        assert.equal(legacySpaced.account_entries.length, 1);
+        assert.deepEqual(legacySpaced.account_entries[0], {
+            id: 'primary',
+            platform: '',
+            email: 'alpha.ops@example.com',
+            has_password: true,
+            has_totp: true,
+            has_rt: false,
+            password: '••••••••',
+            totp: '••••••••',
+            rt: ''
+        });
+
+        // 2. Create multi-platform profile (Google + Claude + GPT + blank unfilled card that should be dropped)
+        const createMulti = await h.api('POST', '/api/profiles', {
+            cookie: h.adminCookie,
+            body: {
+                name: 'AI全栈多账号环境',
+                project_id: 'proj-a',
+                proxy_id: 'px-us-1',
+                account_entries: [
+                    {
+                        id: 'entry-google',
+                        platform: 'Google',
+                        email: 'g.stack@gmail.com',
+                        password: 'GOOGLE_PW_SECRET_01!',
+                        totp: 'jbsw y3dp ehpk 3pxp',
+                        rt: '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA'
+                    },
+                    {
+                        id: 'entry-claude',
+                        platform: 'Claude',
+                        email: 'claude.pro@team.example',
+                        password: 'CLAUDE_PW_SECRET_02!',
+                        totp: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+                        rt: 'sk-ant-sid01-CLAUDE_SESSION_VT_SECRET_BBB'
+                    },
+                    {
+                        id: 'entry-gpt',
+                        platform: 'GPT',
+                        email: 'gpt.plus@team.example',
+                        password: '',
+                        totp: '',
+                        rt: 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.GPT_VT_SECRET_CCC'
+                    },
+                    {
+                        id: 'entry-unfilled',
+                        platform: 'GitHub',
+                        email: '   ',
+                        password: '',
+                        totp: '',
+                        rt: ''
+                    }
+                ]
+            }
+        });
+        assert.equal(createMulti.status, 201, createMulti.text);
+        const multiId = createMulti.json.profile.id;
+        const storedMulti = h.profiles.find((p) => p.id === multiId);
+        assert.equal(storedMulti.account_entries.length, 3, 'Blank card with only platform must be pruned');
+        // Primary entry [0] mirrors onto top-level account_email / account_password / account_totp / account_rt
+        assert.equal(storedMulti.account_email, 'g.stack@gmail.com');
+        assert.equal(storedMulti.account_password, 'GOOGLE_PW_SECRET_01!');
+        assert.equal(storedMulti.account_totp, 'JBSWY3DPEHPK3PXP');
+        assert.equal(storedMulti.account_rt, '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA');
+
+        // 3. Sub-user WITHOUT reveal_secrets sees accurate has_password/has_totp/has_rt flags & platforms/emails,
+        //    while ALL raw passwords, TOTPs, and VTs are masked
+        const maskedList = await h.api('GET', '/api/profiles', { cookie: operatorNoReveal.cookie });
+        assert.equal(maskedList.status, 200);
+        for (const rawSecret of [
+            'GOOGLE_PW_SECRET_01!',
+            'CLAUDE_PW_SECRET_02!',
+            '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA',
+            'sk-ant-sid01-CLAUDE_SESSION_VT_SECRET_BBB',
+            'GPT_VT_SECRET_CCC'
+        ]) {
+            assert.equal(maskedList.text.includes(rawSecret), false, `Masked response leaked ${rawSecret}`);
+        }
+        const maskedMulti = maskedList.json.profiles.find((p) => p.id === multiId);
+        assert.equal(maskedMulti.has_password, true);
+        assert.equal(maskedMulti.has_totp, true);
+        assert.equal(maskedMulti.has_rt, true);
+        assert.equal(maskedMulti.account_rt, '••••••••');
+        assert.deepEqual(
+            maskedMulti.account_entries.map((e) => ({
+                id: e.id,
+                platform: e.platform,
+                email: e.email,
+                has_password: e.has_password,
+                has_totp: e.has_totp,
+                has_rt: e.has_rt,
+                password: e.password,
+                totp: e.totp,
+                rt: e.rt
+            })),
+            [
+                {
+                    id: 'entry-google',
+                    platform: 'Google',
+                    email: 'g.stack@gmail.com',
+                    has_password: true,
+                    has_totp: true,
+                    has_rt: true,
+                    password: '••••••••',
+                    totp: '••••••••',
+                    rt: '••••••••'
+                },
+                {
+                    id: 'entry-claude',
+                    platform: 'Claude',
+                    email: 'claude.pro@team.example',
+                    has_password: true,
+                    has_totp: true,
+                    has_rt: true,
+                    password: '••••••••',
+                    totp: '••••••••',
+                    rt: '••••••••'
+                },
+                {
+                    id: 'entry-gpt',
+                    platform: 'GPT',
+                    email: 'gpt.plus@team.example',
+                    has_password: false,
+                    has_totp: false,
+                    has_rt: true,
+                    password: '',
+                    totp: '',
+                    rt: '••••••••'
+                }
+            ]
+        );
+
+        // 4. Reject invalid Base32 TOTP in secondary entry with clear message naming the platform
+        const badClaudeTotp = await h.api('POST', '/api/profiles', {
+            cookie: credEditor.cookie,
+            body: {
+                id: multiId,
+                account_entries: [
+                    {
+                        id: 'entry-google',
+                        platform: 'Google',
+                        email: 'g.stack@gmail.com',
+                        password: '••••••••',
+                        totp: '••••••••',
+                        rt: '••••••••'
+                    },
+                    {
+                        id: 'entry-claude',
+                        platform: 'Claude',
+                        email: 'claude.pro@team.example',
+                        password: '••••••••',
+                        totp: '0000-INVALID-SEED!',
+                        rt: '••••••••'
+                    }
+                ]
+            }
+        });
+        assert.equal(badClaudeTotp.status, 400);
+        assert.match(badClaudeTotp.json.error, /Claude/);
+        assert.match(badClaudeTotp.json.error, /2FA 密钥格式无效/);
+
+        // 5. Per-entry.id bullet-mask preservation on credential-only update:
+        //    - Keep Google secrets via '••••••••'
+        //    - Update Claude VT while keeping Claude password & TOTP via '••••••••'
+        //    - Clear GPT VT to '' and add a brand-new Proton entry where accidental '••••••••' is stripped to ''
+        const partialMultiEdit = await h.api('POST', '/api/profiles', {
+            cookie: credEditor.cookie,
+            body: {
+                id: multiId,
+                account_entries: [
+                    {
+                        id: 'entry-google',
+                        platform: 'Google',
+                        email: 'g.stack@gmail.com',
+                        password: '••••••••',
+                        totp: '••••••••',
+                        rt: '••••••••'
+                    },
+                    {
+                        id: 'entry-claude',
+                        platform: 'Claude',
+                        email: 'claude.pro@team.example',
+                        password: '••••••••',
+                        totp: '••••••••',
+                        rt: 'sk-ant-sid01-CLAUDE_ROTATED_VT_999'
+                    },
+                    {
+                        id: 'entry-gpt',
+                        platform: 'GPT',
+                        email: 'gpt.plus@team.example',
+                        password: '',
+                        totp: '',
+                        rt: ''
+                    },
+                    {
+                        id: 'entry-proton-new',
+                        platform: 'Proton',
+                        email: 'proton@pm.me',
+                        password: '••••••••',
+                        totp: '',
+                        rt: '••••••••'
+                    }
+                ]
+            }
+        });
+        assert.equal(partialMultiEdit.status, 200, partialMultiEdit.text);
+        const afterPartial = h.profiles.find((p) => p.id === multiId);
+        assert.equal(afterPartial.account_entries.length, 4);
+        assert.equal(afterPartial.account_entries[0].password, 'GOOGLE_PW_SECRET_01!');
+        assert.equal(afterPartial.account_entries[0].totp, 'JBSWY3DPEHPK3PXP');
+        assert.equal(afterPartial.account_entries[0].rt, '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA');
+        assert.equal(afterPartial.account_entries[1].password, 'CLAUDE_PW_SECRET_02!');
+        assert.equal(afterPartial.account_entries[1].totp, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+        assert.equal(afterPartial.account_entries[1].rt, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+        assert.equal(afterPartial.account_entries[2].rt, '');
+        assert.equal(afterPartial.account_entries[3].password, '', 'Unmatched new entry must never store literal bullet mask');
+        assert.equal(afterPartial.account_entries[3].rt, '');
+
+        // 6. Legacy top-level edit (e.g. openProfileModal renaming profile without sending account_entries)
+        //    updates primary fields while preserving secondary entries (Claude, GPT, Proton)!
+        const topLevelRename = await h.api('POST', '/api/profiles', {
+            cookie: h.adminCookie,
+            body: {
+                id: multiId,
+                name: 'AI全栈多账号环境-V2',
+                project_id: 'proj-a',
+                proxy_id: 'px-us-1',
+                account_email: 'g.stack@gmail.com',
+                account_password: '••••••••',
+                account_totp: '••••••••',
+                account_rt: '••••••••'
+            }
+        });
+        assert.equal(topLevelRename.status, 200, topLevelRename.text);
+        const afterTopRename = h.profiles.find((p) => p.id === multiId);
+        assert.equal(afterTopRename.name, 'AI全栈多账号环境-V2');
+        assert.equal(afterTopRename.account_entries.length, 4);
+        assert.equal(afterTopRename.account_entries[1].platform, 'Claude');
+        assert.equal(afterTopRename.account_entries[1].rt, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+
+        // 7. POST /api/profiles/:id/reveal per entryId (Google vs Claude vs unknown entryId + RBAC 403)
+        const forbiddenRtReveal = await h.api('POST', `/api/profiles/${multiId}/reveal`, {
+            cookie: operatorNoReveal.cookie,
+            body: { entryId: 'entry-claude', fields: ['rt'] }
+        });
+        assert.equal(forbiddenRtReveal.status, 403);
+
+        const missingEntryReveal = await h.api('POST', `/api/profiles/${multiId}/reveal`, {
+            cookie: credEditor.cookie,
+            body: { entryId: 'entry-does-not-exist', fields: ['rt'] }
+        });
+        assert.equal(missingEntryReveal.status, 404);
+        assert.equal(missingEntryReveal.json.error, '未找到指定的平台账号条目');
+
+        const revealGooglePrimary = await h.api('POST', `/api/profiles/${multiId}/reveal`, {
+            cookie: credEditor.cookie,
+            body: { entryId: 'primary', fields: ['password', 'rt'] }
+        });
+        assert.equal(revealGooglePrimary.status, 200, revealGooglePrimary.text);
+        assert.equal(revealGooglePrimary.json.entryId, 'entry-google');
+        assert.equal(revealGooglePrimary.json.fields.password, 'GOOGLE_PW_SECRET_01!');
+        assert.equal(revealGooglePrimary.json.fields.rt, '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA');
+
+        const revealClaude = await h.api('POST', `/api/profiles/${multiId}/reveal`, {
+            cookie: credEditor.cookie,
+            body: { entryId: 'entry-claude', fields: ['password', 'totp_code', 'otpauth_uri', 'rt', 'refresh_token', 'vt'] }
+        });
+        assert.equal(revealClaude.status, 200, revealClaude.text);
+        assert.equal(revealClaude.json.entryId, 'entry-claude');
+        assert.equal(revealClaude.json.fields.password, 'CLAUDE_PW_SECRET_02!');
+        assert.equal(revealClaude.json.fields.rt, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+        assert.equal(revealClaude.json.fields.refresh_token, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+        assert.equal(revealClaude.json.fields.vt, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+        assert.match(revealClaude.json.fields.totp_code, /^\d{6}$/);
+        assert.match(revealClaude.json.fields.otpauth_uri, /Claude%3Aclaude\.pro%40team\.example/);
+
+        // 8. Verify audit log includes entryId and leaks ZERO VT/password/TOTP secrets
+        const audits = h.gateway.cloudDb.listAudit({ limit: 50 });
+        const claudeRevealAudit = audits.find(
+            (a) => a.action === 'profile.credentials.reveal'
+                && a.target === multiId
+                && a.detail?.entryId === 'entry-claude'
+        );
+        assert.ok(claudeRevealAudit);
+        const serializedAudits = JSON.stringify(audits);
+        for (const secret of [
+            'GOOGLE_PW_SECRET_01!',
+            'CLAUDE_PW_SECRET_02!',
+            '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA',
+            'sk-ant-sid01-CLAUDE_SESSION_VT_SECRET_BBB',
+            'sk-ant-sid01-CLAUDE_ROTATED_VT_999',
+            'GPT_VT_SECRET_CCC'
+        ]) {
+            assert.equal(serializedAudits.includes(secret), false, `Audit leaked secret: ${secret}`);
+        }
+
+        // 9. Sync Pull & Push enforce reveal_secrets RBAC on account_rt and account_entries
+        const pullNoReveal = await h.api('POST', '/api/sync/pull-profile', {
+            cookie: operatorNoReveal.cookie,
+            body: { profileId: multiId, acquireLease: false, metadataOnly: true }
+        });
+        assert.equal(pullNoReveal.status, 200, pullNoReveal.text);
+        assert.equal(pullNoReveal.json.bundle.profile.account_password, '');
+        assert.equal(pullNoReveal.json.bundle.profile.account_totp, '');
+        assert.equal(pullNoReveal.json.bundle.profile.account_rt, '');
+        assert.deepEqual(
+            pullNoReveal.json.bundle.profile.account_entries.map((e) => [e.platform, e.email, e.password, e.totp, e.rt]),
+            [
+                ['Google', 'g.stack@gmail.com', '', '', ''],
+                ['Claude', 'claude.pro@team.example', '', '', ''],
+                ['GPT', 'gpt.plus@team.example', '', '', ''],
+                ['Proton', 'proton@pm.me', '', '', '']
+            ]
+        );
+
+        const pullWithReveal = await h.api('POST', '/api/sync/pull-profile', {
+            cookie: credEditor.cookie,
+            body: { profileId: multiId, acquireLease: false, metadataOnly: true }
+        });
+        assert.equal(pullWithReveal.status, 200, pullWithReveal.text);
+        assert.equal(pullWithReveal.json.bundle.profile.account_rt, '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA');
+        assert.equal(pullWithReveal.json.bundle.profile.account_entries[1].rt, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+
+        // Sub-user WITHOUT reveal_secrets pushing bundle cannot overwrite or wipe existing account_rt or account_entries secrets
+        const pushNoReveal = await h.api('POST', '/api/sync/push-profile', {
+            cookie: operatorNoReveal.cookie,
+            body: {
+                mode: 'upsert',
+                bundle: {
+                    format: 'camoufox-profile-sync-v1',
+                    profile: {
+                        id: multiId,
+                        name: 'AI全栈多账号环境-V3',
+                        project_id: 'proj-a',
+                        proxy_id: 'px-us-1',
+                        account_rt: 'HIJACK_RT_ATTEMPT',
+                        account_entries: [
+                            {
+                                id: 'entry-google',
+                                platform: 'Google',
+                                email: 'g.stack@gmail.com',
+                                password: 'HIJACK_GOOGLE_PW',
+                                totp: 'JBSWY3DPEHPK3PXP',
+                                rt: 'HIJACK_GOOGLE_RT'
+                            }
+                        ]
+                    },
+                    proxy: { id: 'px-us-1', kind: 'socks5', host: '198.51.100.25', port: 1080 }
+                }
+            }
+        });
+        assert.equal(pushNoReveal.status, 200, pushNoReveal.text);
+        const afterPushNoReveal = h.profiles.find((p) => p.id === multiId);
+        assert.equal(afterPushNoReveal.name, 'AI全栈多账号环境-V3');
+        assert.equal(afterPushNoReveal.account_password, 'GOOGLE_PW_SECRET_01!');
+        assert.equal(afterPushNoReveal.account_rt, '1//0gGOOGLE_VT_REFRESH_TOKEN_SECRET_AAA');
+        const keptClaude = afterPushNoReveal.account_entries.find((e) => e.id === 'entry-claude');
+        assert.ok(keptClaude, 'Omitted secret-bearing Claude entry must be preserved when pusher lacks reveal_secrets');
+        assert.equal(keptClaude.rt, 'sk-ant-sid01-CLAUDE_ROTATED_VT_999');
+    } finally {
+        await h.close();
     }
 });

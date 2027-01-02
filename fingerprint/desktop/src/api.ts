@@ -150,6 +150,52 @@ export type Origin = "local" | "team" | "shared";
 
 export type LocalProfileCommit = { ok: true; cleanup_pending?: boolean };
 
+export interface ProfileAccountEntry {
+  id: string;
+  platform: string; // e.g. "Google", "Claude", "GPT", or ""
+  email: string;
+  password?: string;
+  totp?: string;
+  rt?: string;
+  has_password?: boolean;
+  has_totp?: boolean;
+  has_rt?: boolean;
+}
+
+export function resolveProfileAccountEntries(
+  p?: Pick<Profile, "account_email" | "account_password" | "account_totp" | "account_rt" | "account_entries"> | null,
+): ProfileAccountEntry[] {
+  if (!p) return [];
+  if (Array.isArray(p.account_entries) && p.account_entries.length > 0) {
+    return p.account_entries
+      .filter((e) => Boolean(e && (e.email || e.password || e.totp || e.rt)))
+      .map((e, idx) => ({
+        id: (e.id && String(e.id).trim()) || `acct-${idx + 1}`,
+        platform: typeof e.platform === "string" ? e.platform : "",
+        email: e.email ?? "",
+        password: e.password ?? "",
+        totp: e.totp ?? "",
+        rt: e.rt ?? "",
+        ...(e.has_password !== undefined ? { has_password: e.has_password } : {}),
+        ...(e.has_totp !== undefined ? { has_totp: e.has_totp } : {}),
+        ...(e.has_rt !== undefined ? { has_rt: e.has_rt } : {}),
+      }));
+  }
+  if (p.account_email || p.account_password || p.account_totp || p.account_rt) {
+    return [
+      {
+        id: "primary",
+        platform: "",
+        email: p.account_email ?? "",
+        password: p.account_password ?? "",
+        totp: p.account_totp ?? "",
+        rt: p.account_rt ?? "",
+      },
+    ];
+  }
+  return [];
+}
+
 export interface Profile {
   id: string;
   deleted_at?: string | null;
@@ -179,6 +225,13 @@ export interface Profile {
   account_password?: string;
   /** Primary account 2FA TOTP Base32 secret (or otpauth:// URI) stored in 0600 local state. */
   account_totp?: string;
+  /** Primary account Refresh Token / VT / Session Token stored in 0600 local state. */
+  account_rt?: string;
+  /** Multi-platform account credentials bound to this browser profile (Google, Claude, GPT, etc.). */
+  account_entries?: ProfileAccountEntry[];
+  has_password?: boolean;
+  has_totp?: boolean;
+  has_rt?: boolean;
   /** Round-tripped by the editor; both were absent from the row until 12.09.2026,
    *  and the editor wrote the absence back on every save. */
   notes?: string;
@@ -1806,22 +1859,36 @@ export const api = {
     cmd("launch_many", { ids }),
   stopMany: (ids: string[]): Promise<{ ok: boolean; stopped: number; total: number }> =>
     cmd("stop_many", { ids }),
-  autofillProfile: (profileId: string, field: "email" | "password" | "totp"): Promise<{ ok: boolean; field: string }> =>
-    cmd("autofill_profile", { profileId, field }),
+  autofillProfile: (
+    profileId: string,
+    field: "email" | "password" | "totp" | "rt",
+    entryId?: string,
+  ): Promise<{ ok: boolean; field: string }> =>
+    cmd("autofill_profile", { profileId, field, ...(entryId ? { entryId } : {}) }),
   translateProfilePage: (
     profileId: string,
     targetLang = "zh-CN",
   ): Promise<{ ok: boolean; mode: string; translatedCount: number; pageCount?: number; failedPageCount?: number; partial?: boolean }> =>
     cmd("translate_profile_page", { profileId, targetLang }),
   importAccountsBatch: (payload: {
-    items: { email: string; password: string; totp: string; proxyLine?: string; name?: string }[];
+    items: {
+      email: string;
+      password: string;
+      totp: string;
+      rt?: string;
+      account_rt?: string;
+      platform?: string;
+      account_entries?: ProfileAccountEntry[];
+      proxyLine?: string;
+      name?: string;
+    }[];
     projectId?: string | null;
     projectNameNew?: string;
     defaultProxyId?: string | null;
     startUrls?: string[];
     autoGeo?: boolean;
   }): Promise<{
-    created: { id: string; email: string; country: string | null; timezone: string | null; hasTotp: boolean }[];
+    created: { id: string; email: string; country: string | null; timezone: string | null; hasTotp: boolean; hasRt?: boolean }[];
     failed: { index: number; email: string; error: string }[];
   }> => cmd("import_accounts_batch", payload),
 
@@ -2504,6 +2571,11 @@ export interface CloudSyncProfile {
   running: boolean;
   local_session_active?: boolean;
   account_email: string | null;
+  account_rt?: string | null;
+  account_entries?: ProfileAccountEntry[];
+  has_password?: boolean;
+  has_totp?: boolean;
+  has_rt?: boolean;
 }
 
 export interface CloudSyncListResult {

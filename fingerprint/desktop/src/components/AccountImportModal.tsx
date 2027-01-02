@@ -3,7 +3,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { api, type LocalProxy, type Project } from "../api";
-import { isLikelyTotpSecret, parseAccountBatch } from "../totp";
+import { parseSmartAccountEntryBatch } from "../profileList";
+import { isLikelyTotpSecret } from "../totp";
 import { Select } from "./Select";
 
 export function AccountImportModal({
@@ -33,7 +34,7 @@ export function AccountImportModal({
     void api.proxies("local").then(setProxies).catch(() => setProxies([]));
   }, []);
 
-  const parsed = useMemo(() => parseAccountBatch(text), [text]);
+  const parsed = useMemo(() => parseSmartAccountEntryBatch(text), [text]);
 
   const runImport = async () => {
     if (parsed.length === 0) return;
@@ -45,6 +46,22 @@ export function AccountImportModal({
           email: row.email,
           password: row.password,
           totp: row.totp,
+          ...(row.rt ? { rt: row.rt, account_rt: row.rt } : {}),
+          ...(row.platform ? { platform: row.platform } : {}),
+          ...(row.rt || row.platform
+            ? {
+                account_entries: [
+                  {
+                    id: "acct-1",
+                    platform: row.platform || "",
+                    email: row.email,
+                    password: row.password,
+                    totp: row.totp,
+                    rt: row.rt || "",
+                  },
+                ],
+              }
+            : {}),
           proxyLine: row.proxyLine || undefined,
         })),
         projectId: targetProject && targetProject !== "__new__" ? targetProject : null,
@@ -71,24 +88,26 @@ export function AccountImportModal({
 
   return (
     <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" style={{ maxWidth: 820 }}>
+      <div className="modal" role="dialog" aria-modal="true" style={{ maxWidth: 860 }}>
         <div className="modalHead">
-          <h2>{isZh ? "批量导入账号（账号 + 密码 + 2FA）" : "Batch Import Accounts (Email + Password + 2FA)"}</h2>
+          <h2>{isZh ? "批量导入账号（账号 + 密码 + 2FA + 可选 VT/RT）" : "Batch Import Accounts (Email + Password + 2FA + Optional VT/RT)"}</h2>
         </div>
 
         <div className="modalBody" style={{ display: "grid", gap: 14, padding: "16px 20px" }}>
           <div>
             <label style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>
-              {isZh ? "每行一条，支持空格 / Tab / ---- / | / 逗号分隔，可附带代理（ip:port:user:pass）" : "One account per line (space, tab, ----, |, or comma separated; optional proxy)"}
+              {isZh
+                ? "每行一条：邮箱----密码----2FA----VT（支持 ---- / Tab / 空格 / | / 逗号分隔，可选 [平台] 前缀与行内代理 ip:port:user:pass）"
+                : "One per line: email----password----2fa----vt (----, tab, space, |, or comma separated; optional [Platform] & proxy)"}
             </label>
             <textarea
               rows={6}
               value={text}
               onChange={(e) => setText(e.target.value)}
               placeholder={
-                "alice@example.com MyPass123456 JBSWY3DPEHPK3PXP\n" +
-                "203.0.113.10:1080:proxyuser:proxypass bob@example.com Pass987654 JBSWY3DPEHPK3PXP\n" +
-                "charlie@example.com----Pass123----JBSWY3DPEHPK3PXP"
+                "alice@example.com----MyPass123456----JBSWY3DPEHPK3PXP----1//0gRefreshTokenXYZ\n" +
+                "[Claude] bob@example.com----Pass987654----JBSWY3DPEHPK3PXP----sk-ant-sid01-token\n" +
+                "203.0.113.10:1080:proxyuser:proxypass charlie@example.com Pass123 JBSWY3DPEHPK3PXP"
               }
               style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }}
             />
@@ -166,6 +185,7 @@ export function AccountImportModal({
                       <th>{isZh ? "账号 / 邮箱" : "Email / Account"}</th>
                       <th>{isZh ? "密码" : "Password"}</th>
                       <th>2FA</th>
+                      <th>VT / RT</th>
                       <th>{isZh ? "行内代理" : "Inline Proxy"}</th>
                     </tr>
                   </thead>
@@ -173,12 +193,52 @@ export function AccountImportModal({
                     {parsed.map((row, idx) => (
                       <tr key={idx}>
                         <td className="muted">{idx + 1}</td>
-                        <td className="mono">{row.email || "—"}</td>
+                        <td className="mono">
+                          {row.platform && (
+                            <span
+                              style={{
+                                display: "inline-block",
+                                marginRight: 6,
+                                padding: "0 6px",
+                                borderRadius: 999,
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                background: "rgba(59, 130, 246, 0.16)",
+                                border: "1px solid rgba(59, 130, 246, 0.35)",
+                                color: "#93c5fd",
+                              }}
+                            >
+                              {row.platform}
+                            </span>
+                          )}
+                          {row.email || "—"}
+                        </td>
                         <td className="mono muted">{row.password ? "••••••••" : "—"}</td>
                         <td>
                           {row.totp ? (
                             <span className={isLikelyTotpSecret(row.totp) ? "totpBadgeOk" : "muted small"}>
                               {isLikelyTotpSecret(row.totp) ? (isZh ? "✓ 有效 TOTP" : "✓ TOTP") : row.totp.slice(0, 10)}
+                            </span>
+                          ) : (
+                            <span className="dim">—</span>
+                          )}
+                        </td>
+                        <td>
+                          {row.rt ? (
+                            <span
+                              className="mono"
+                              style={{
+                                display: "inline-block",
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                background: "rgba(139, 92, 246, 0.16)",
+                                border: "1px solid rgba(139, 92, 246, 0.35)",
+                                color: "#c4b5fd",
+                              }}
+                            >
+                              {isZh ? "✓ 含 VT" : "✓ VT"}
                             </span>
                           ) : (
                             <span className="dim">—</span>
